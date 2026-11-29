@@ -1363,7 +1363,7 @@
             const auto profile = connectedProfile();
             name = profile ? profile->name : connected ? "PostgreSQL session" : "PostgreSQL";
             if (connected) {
-                const auto fields = Database::connectionFields(sourceUri);
+                const auto fields = sessionFields();
                 detail = "PostgreSQL" + (serverVersion.empty() ? std::string() : " " + serverVersion.substr(0, serverVersion.find_first_of(" .("))) +
                     " · " + (fields.host.empty() ? std::string("local socket") : fields.host) + " / " + fields.database +
                     (tunnel ? " · SSH" : "");

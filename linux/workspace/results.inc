@@ -468,7 +468,7 @@
             const auto meta = browsing ? std::to_string(count) + (displayed.truncated ? "+" : "") + (count == 1 ? " row" : " rows") +
                 (index > 0 ? " · page " + std::to_string(index + 1) : "") :
                 std::string(relationTitles[static_cast<int>(page)]) + " · " + std::to_string(count);
-            rememberTableTab(Database::connectionFields(sourceUri).database + " / " + relation.schema, relation.name,
+            rememberTableTab(sessionFields().database + " / " + relation.schema, relation.name,
                 relationKind(relation), meta);
             if (browsing) {
                 auto text = "Page " + std::to_string(index + 1) + " · " + std::to_string(displayed.rows.size()) +

@@ -277,7 +277,7 @@
         if (auto heading = static_cast<GtkWidget*>(g_object_get_data(G_OBJECT(database), "title"))) {
             const auto profile = connectedProfile();
             const auto name = !connected ? std::string("Not connected") :
-                profile ? profile->name : Database::connectionFields(sourceUri).database;
+                profile ? profile->name : sessionFields().database;
             gtk_label_set_text(GTK_LABEL(heading), name.c_str());
         }
         if (!connected || homeFactsGeneration == homeRequest) return;

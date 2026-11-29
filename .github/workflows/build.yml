@@ -370,7 +370,12 @@ jobs:
       - name: Run MySQL and MariaDB fixture checks
         run: |
           set -euo pipefail
-          brew install mysql@8.4 mariadb@11.4
+          # Both formulae ship the same client headers, so linking the second one fails. The fixture script uses
+          # each keg by its own prefix, so tolerate the link step and check the servers are really installed.
+          brew install mysql@8.4
+          brew install mariadb@11.4 || true
+          test -x "$(brew --prefix mysql@8.4)/bin/mysqld"
+          test -x "$(brew --prefix mariadb@11.4)/bin/mariadbd"
           bash .github/fixtures/mysql-macos.sh "$MAC_APP"
       - name: Run packaged ArangoDB HTTP fixture checks
         run: |

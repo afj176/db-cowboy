@@ -148,6 +148,16 @@
         return {std::move(catalogue), std::move(extensions), std::move(credential), std::move(transport)};
     }
 
+    // The connected database's address fields for labels. sourceUri can still be empty while a session is restored,
+    // so fall back to the live address, and never let a label throw out of a GTK callback.
+    Database::ConnectionFields sessionFields() const {
+        for (const auto* address : {&sourceUri, &uri}) {
+            if (address->empty()) continue;
+            try { return Database::connectionFields(*address); } catch (const std::exception&) {}
+        }
+        return {};
+    }
+
     void finishConnecting(const std::string& address, const SavedConnection* profile, PreparedConnection prepared, bool recordRecent = true) {
         const auto id = profile ? profile->id : std::string{};
         const bool switched = activeProfile != id;
