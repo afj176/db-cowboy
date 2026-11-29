@@ -1,0 +1,284 @@
+using System.Data;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using MySqlConnector;
+
+namespace DbCowboy;
+
+public sealed partial class MainWindow
+{
+    const string MySqlRoute = "MySQL and MariaDB";
+    MySqlWorkspace? mySqlSession;
+    string mySqlEngine = "MySQL / MariaDB";
+    CancellationTokenSource? mySqlOperation;
+    Action? runMySqlQuery;
+
+    FrameworkElement BuildMySqlWorkspace()
+    {
+        var endpoint = new PasswordBox
+        {
+            Header = "Connection URI", PlaceholderText = "mysql://user@localhost:3306/warehouse", MinWidth = 340
+        };
+        var connect = Button("Connect", accent: true);
+        var disconnect = Button("Disconnect");
+        var refresh = Button("Refresh schema");
+        var schema = new ListView { Height = 330, SelectionMode = ListViewSelectionMode.Single };
+        AutomationProperties.SetName(schema, "MySQL and MariaDB tables and views");
+        var editor = new TextBox
+        {
+            Header = "SQL query", PlaceholderText = "SELECT * FROM shipments LIMIT 100;", AcceptsReturn = true,
+            TextWrapping = TextWrapping.Wrap, FontFamily = new FontFamily("Consolas"), MinHeight = 80, MaxHeight = 180
+        };
+        var output = new ResultGrid
+        {
+            Height = 320, InitialTitle = "SQL workspace", InitialMessage = "Choose a table or run a SELECT query."
+        };
+        var heading = Text("Results", 15);
+        var versionPair = new ComboBox { Header = "Row comparison", MinWidth = 230 };
+        var comparison = new ResultGrid { Height = 160, InitialTitle = "Changed columns" };
+        output.Inspect += InspectCell;
+        comparison.Inspect += InspectCell;
+        var comparisonNote = Text("", 12);
+        var comparisonPanel = Stack(versionPair, comparisonNote, comparison);
+        comparisonPanel.Visibility = Visibility.Collapsed;
+        MySqlWorkspace.History? historySnapshot = null;
+        var identity = Text("Disconnected", 13);
+        var notice = Text("Enter a MySQL or MariaDB connection URI.", 13);
+        notice.Name = "MySqlWorkspaceNotice";
+        var browse = Button("Rows");
+        var columns = Button("Columns");
+        var indexes = Button("Indexes");
+        var foreignKeys = Button("Foreign keys");
+        var history = Button("Version history");
+        var previous = Button("Previous page");
+        var next = Button("Next page");
+        var run = Button("Run", accent: true);
+        var plan = Button("Explain plan");
+        var digests = Button("Statement digests");
+        var cancel = Button("Cancel");
+        var copyCsv = Button("Copy CSV");
+        var export = Button("Export visible rows");
+        int page = 0;
+        bool changingRelations = false, paging = false, more = false;
+
+        void ShowResult(DataTable table)
+        {
+            historySnapshot = null;
+            comparisonPanel.Visibility = Visibility.Collapsed;
+            versionPair.ItemsSource = null;
+            comparison.Show(new DataTable());
+            output.Show(table);
+        }
+
+        versionPair.SelectionChanged += (_, _) =>
+        {
+            var selectedIndex = versionPair.SelectedIndex;
+            if (historySnapshot is not { } snapshot || selectedIndex < 0 || selectedIndex >= snapshot.Pairs.Count) return;
+            var differences = snapshot.Difference(snapshot.Pairs[selectedIndex]);
+            comparison.Show(differences);
+            comparisonNote.Text = differences.Rows.Count == 0 ? "No data columns changed." : "";
+        };
+
+        void Controls()
+        {
+            bool idle = mySqlOperation is null, connected = mySqlSession is not null;
+            bool selected = connected && schema.SelectedItem is MySqlWorkspace.Relation;
+            endpoint.IsEnabled = idle;
+            connect.Content = connected ? "Switch connection" : "Connect";
+            connect.IsEnabled = idle && !string.IsNullOrWhiteSpace(endpoint.Password);
+            disconnect.IsEnabled = refresh.IsEnabled = schema.IsEnabled = editor.IsEnabled = digests.IsEnabled = idle && connected;
+            browse.IsEnabled = columns.IsEnabled = idle && selected;
+            indexes.IsEnabled = foreignKeys.IsEnabled = idle && connected && schema.SelectedItem is MySqlWorkspace.Relation { HasTableMetadata: true };
+            var versioned = connected && schema.SelectedItem is MySqlWorkspace.Relation { HasVersionHistory: true };
+            history.Visibility = versioned ? Visibility.Visible : Visibility.Collapsed;
+            history.IsEnabled = idle && versioned;
+            versionPair.IsEnabled = idle && historySnapshot is { Pairs.Count: > 0 };
+            previous.IsEnabled = idle && selected && paging && page > 0;
+            next.IsEnabled = idle && selected && paging && more;
+            run.IsEnabled = plan.IsEnabled = idle && connected && !string.IsNullOrWhiteSpace(editor.Text);
+            cancel.Visibility = idle ? Visibility.Collapsed : Visibility.Visible;
+            copyCsv.IsEnabled = idle && output.Table is { Columns.Count: > 0 };
+            export.IsEnabled = copyCsv.IsEnabled;
+        }
+
+        void ShowSchema(MySqlWorkspace.Overview catalog)
+        {
+            var previousName = (schema.SelectedItem as MySqlWorkspace.Relation)?.Name;
+            changingRelations = true;
+            schema.ItemsSource = catalog.Relations;
+            schema.SelectedItem = catalog.Relations.FirstOrDefault(relation => relation.Name == previousName);
+            changingRelations = false;
+            mySqlEngine = catalog.Engine;
+            identity.Text = $"{catalog.Engine} · {mySqlSession!.Identity}";
+            notice.Text = $"{catalog.Relations.Count:N0} tables and views · {catalog.Version}";
+            paging = more = false;
+            heading.Text = "Results";
+            ShowResult(new DataTable());
+            UpdateTitleConnection();
+        }
+
+        async Task Work(string message, Func<CancellationToken, Task> operation)
+        {
+            if (mySqlOperation is not null) return;
+            using var token = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            mySqlOperation = token;
+            notice.Text = message;
+            Controls();
+            try { await operation(token.Token); }
+            catch (OperationCanceledException) { notice.Text = "SQL operation stopped."; }
+            catch (MySqlException ex) when (ex.Number is 1044 or 1045 or 1049)
+            { notice.Text = "Check the database name, credentials, and permissions."; }
+            catch (MySqlException ex) when (ex.Number is 1064 or 1146 or 1054)
+            { notice.Text = ex.Message; }
+            catch (MySqlException) { notice.Text = "Could not complete the read. Check the endpoint, TLS, and database permissions."; }
+            catch (ArgumentException ex) { notice.Text = ex.Message; }
+            catch (InvalidOperationException ex) { notice.Text = ex.Message; }
+            finally
+            {
+                mySqlOperation = null;
+                Controls();
+            }
+        }
+
+        Task ReadTable(int target, bool showStructure) => Work(showStructure ? "Reading columns…" : "Reading rows…", async token =>
+        {
+            if (mySqlSession is not { } session || schema.SelectedItem is not MySqlWorkspace.Relation relation) return;
+            var result = showStructure ? await session.Structure(relation, token) : await session.Browse(relation, target, token);
+            token.ThrowIfCancellationRequested();
+            ShowResult(result.Table);
+            page = target;
+            paging = !showStructure;
+            more = result.More;
+            heading.Text = showStructure ? $"{relation.Name} · Columns" : $"{relation.Name} · Page {page + 1:N0}";
+            notice.Text = $"{result.Table.Rows.Count:N0} {(showStructure ? "columns" : "rows")}" + (result.More ? " · Preview limited" : "");
+        });
+
+        Task ShowMetadata(string title, string empty, string units,
+            Func<MySqlWorkspace, MySqlWorkspace.Relation, CancellationToken, Task<MySqlWorkspace.Result>> read) =>
+            Work($"Reading {title.ToLowerInvariant()}…", async token =>
+            {
+                if (mySqlSession is not { } session || schema.SelectedItem is not MySqlWorkspace.Relation { HasTableMetadata: true } relation) return;
+                var result = await read(session, relation, token);
+                token.ThrowIfCancellationRequested();
+                paging = more = false;
+                heading.Text = $"{relation.Name} · {title}";
+                ShowResult(result.Table);
+                notice.Text = result.Table.Rows.Count == 0 ? empty : $"{result.Table.Rows.Count:N0} {units}" + (result.More ? " · Preview limited" : "");
+            });
+
+        Task Query(bool explain) => Work(explain ? "Planning query…" : "Running query…", async token =>
+        {
+            if (mySqlSession is not { } session || string.IsNullOrWhiteSpace(editor.Text)) return;
+            var result = await session.Query(editor.Text, explain, token);
+            token.ThrowIfCancellationRequested();
+            paging = false;
+            ShowResult(result.Table);
+            heading.Text = explain ? "Query plan" : "Query results";
+            notice.Text = $"{result.Table.Rows.Count:N0} rows" + (result.More ? " · Preview limited" : "");
+        });
+
+        endpoint.PasswordChanged += (_, _) => Controls();
+        history.Click += async (_, _) => await Work("Reading row versions…", async token =>
+        {
+            if (mySqlSession is not { } session || schema.SelectedItem is not MySqlWorkspace.Relation { HasVersionHistory: true } relation)
+                return;
+            var result = await session.VersionHistory(relation, token);
+            token.ThrowIfCancellationRequested();
+            paging = more = false;
+            ShowResult(result.Preview.Table);
+            historySnapshot = result;
+            comparisonPanel.Visibility = Visibility.Visible;
+            versionPair.Visibility = comparison.Visibility = result.Pairs.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+            comparisonNote.Text = result.Pairs.Count == 0 ? "No adjacent versions of the same row in this preview." : "";
+            var rows = result.Preview.Table.Rows;
+            var start = result.Preview.Table.Columns.Count - 2;
+            versionPair.ItemsSource = result.Pairs.Select(pair => $"Version {pair.Older + 1} → {pair.Newer + 1} · {rows[pair.Newer][start]}").ToArray();
+            versionPair.SelectedIndex = result.Pairs.Count == 0 ? -1 : 0;
+            heading.Text = relation.Name + " · Version history";
+            notice.Text = $"Showing {rows.Count:N0} row versions" + (result.Preview.More ? " · Preview limited" : "");
+        });
+        digests.Click += async (_, _) => await Work("Reading statement digests…", async token =>
+        {
+            if (mySqlSession is not { } session) return;
+            var result = await session.StatementDigests(token);
+            token.ThrowIfCancellationRequested();
+            paging = more = false;
+            ShowResult(result.Table);
+            heading.Text = "Statement digests by total time";
+            notice.Text = result.Table.Rows.Count == 0 ? "No statement digests have been collected for this database."
+                : $"Showing {result.Table.Rows.Count:N0} statement digests" + (result.More ? " · Preview limited" : "");
+        });
+        editor.TextChanged += (_, _) => Controls();
+        connect.Click += async (_, _) => await Work("Opening connection…", async token =>
+        {
+            var session = new MySqlWorkspace(endpoint.Password.Trim());
+            var catalog = await session.Discover(token);
+            token.ThrowIfCancellationRequested();
+            mySqlSession = session;
+            endpoint.Password = "";
+            editor.Text = "";
+            schema.SelectedIndex = -1;
+            ShowSchema(catalog);
+        });
+        disconnect.Click += (_, _) =>
+        {
+            mySqlSession = null;
+            endpoint.Password = "";
+            schema.ItemsSource = null;
+            editor.Text = "";
+            ShowResult(new DataTable());
+            identity.Text = "Disconnected";
+            notice.Text = "Enter a MySQL or MariaDB connection URI.";
+            heading.Text = "Results";
+            paging = more = false;
+            UpdateTitleConnection();
+            Controls();
+        };
+        refresh.Click += async (_, _) => await Work("Refreshing schema…", async token =>
+        {
+            if (mySqlSession is not { } session) return;
+            var catalog = await session.Discover(token);
+            token.ThrowIfCancellationRequested();
+            ShowSchema(catalog);
+        });
+        schema.SelectionChanged += async (_, _) =>
+        {
+            Controls();
+            if (changingRelations || mySqlOperation is not null || schema.SelectedItem is null) return;
+            paging = false;
+            heading.Text = "Results";
+            ShowResult(new DataTable());
+            await ReadTable(0, false);
+        };
+        browse.Click += async (_, _) => await ReadTable(0, false);
+        columns.Click += async (_, _) => await ReadTable(0, true);
+        indexes.Click += async (_, _) => await ShowMetadata("Indexes", "No indexes are visible for this table.", "index terms",
+            (session, relation, token) => session.Indexes(relation, token));
+        foreignKeys.Click += async (_, _) => await ShowMetadata("Foreign keys", "No foreign keys are visible for this table.", "column mappings",
+            (session, relation, token) => session.ForeignKeys(relation, token));
+        previous.Click += async (_, _) => await ReadTable(page - 1, false);
+        next.Click += async (_, _) => await ReadTable(page + 1, false);
+        run.Click += async (_, _) => await Query(false);
+        plan.Click += async (_, _) => await Query(true);
+        cancel.Click += (_, _) => mySqlOperation?.Cancel();
+        copyCsv.Click += (_, _) => { if (copyCsv.IsEnabled) CopyResultCsv(output, notice); };
+        export.Click += (_, _) => Export(output.VisibleTable);
+        runMySqlQuery = async () => { if (run.IsEnabled) await Query(false); };
+        Controls();
+
+        var workbench = new Grid { ColumnSpacing = 16 };
+        workbench.ColumnDefinitions.Add(new() { Width = new GridLength(220) });
+        workbench.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        workbench.Children.Add(Surface(Stack(Eyebrow("Tables and views"), refresh, schema), 12));
+        var queryPane = Surface(Stack(new WrapRow([browse, columns, indexes, foreignKeys, history]), editor, Row(run, plan, digests, cancel), heading, Row(previous, next, copyCsv, export), output, comparisonPanel), 12);
+        Grid.SetColumn(queryPane, 1);
+        workbench.Children.Add(queryPane);
+        return new ScrollViewer
+        {
+            Content = Stack(PageHeader(Display("MySQL and MariaDB", 30), identity, Pill("Read-only", Tone.Good)),
+                Surface(Row(endpoint, connect, disconnect), 12), notice, workbench)
+        };
+    }
+}

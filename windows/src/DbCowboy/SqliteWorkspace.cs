@@ -1,0 +1,313 @@
+using System.Data;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+using Microsoft.Data.Sqlite;
+using SQLitePCL;
+using static SQLitePCL.raw;
+
+namespace DbCowboy;
+
+internal sealed class SqliteWorkspace
+{
+    public const int PageSize = 100;
+    internal sealed record Relation(string Name, string Kind, string Definition)
+    {
+        public override string ToString() => $"{Name} · {Kind}";
+    }
+
+    internal sealed record Overview(string SQLiteVersion, string JournalMode, long FileBytes, IReadOnlyList<Relation> Relations);
+    internal sealed record Result(DataTable Table, bool MoreRows);
+    sealed class Authorization { public bool Denied; }
+    public string FilePath { get; }
+    readonly string openedPath;
+    readonly (uint Volume, uint High, uint Low) openedIdentity;
+
+    public SqliteWorkspace(string path)
+    {
+        FilePath = Path.GetFullPath(path);
+        if (!File.Exists(FilePath)) throw new ArgumentException("Choose an existing SQLite database file.");
+        openedPath = File.ResolveLinkTarget(FilePath, returnFinalTarget: true)?.FullName ?? FilePath;
+        openedIdentity = Identity(FilePath);
+    }
+
+    public bool ProtectsExportDestination(string destination)
+    {
+        var fullDestination = Path.GetFullPath(destination);
+        var targetIdentity = File.Exists(fullDestination) ? Identity(fullDestination) : ((uint, uint, uint)?)null;
+        if (targetIdentity == openedIdentity) return true;
+        foreach (var suffix in new[] { "", "-wal", "-shm", "-journal" })
+        {
+            if (string.Equals(FilePath + suffix, fullDestination, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(openedPath + suffix, fullDestination, StringComparison.OrdinalIgnoreCase) ||
+                (targetIdentity.HasValue && File.Exists(openedPath + suffix) && Identity(openedPath + suffix) == targetIdentity.Value))
+                return true;
+        }
+        return false;
+    }
+
+    void RequireOriginalFile()
+    {
+        if (!File.Exists(FilePath) || Identity(FilePath) != openedIdentity)
+            throw new InvalidOperationException("The SQLite file changed on disk. Reopen it to continue.");
+    }
+
+    static (uint Volume, uint High, uint Low) Identity(string path)
+    {
+        using var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        if (!GetFileInformationByHandle(handle, out var information))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        return (information.Volume, information.IndexHigh, information.IndexLow);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct FileInformation
+    {
+        public uint Attributes, CreatedLow, CreatedHigh, AccessLow, AccessHigh, WriteLow, WriteHigh, Volume,
+            SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileInformation information);
+
+    public Overview Discover(CancellationToken token) => Read(token, database =>
+    {
+        var relations = new List<Relation>();
+        using (var command = Command(database,
+            """
+            SELECT name, type, coalesce(sql, '')
+            FROM main.sqlite_schema
+            WHERE type IN ('table', 'view') AND substr(name, 1, 7) <> 'sqlite_'
+            ORDER BY name COLLATE NOCASE, name
+            """))
+        using (var rows = command.ExecuteReader())
+            while (rows.Read()) relations.Add(new Relation(rows.GetString(0), rows.GetString(1), rows.GetString(2)));
+        using var journal = Command(database, "PRAGMA main.journal_mode");
+        return new Overview(database.ServerVersion, (string?)journal.ExecuteScalar() ?? "", new FileInfo(FilePath).Length, relations);
+    });
+
+    public Result Browse(Relation relation, int page, CancellationToken token) => Read(token, database =>
+    {
+        if (page < 0) throw new ArgumentOutOfRangeException(nameof(page));
+        var columns = ReadStructure(database, relation.Name);
+        var keys = columns.Rows.Cast<DataRow>().Where(row => ((long)row["PK"]) > 0)
+            .OrderBy(row => (long)row["PK"]).Select(row => Identifier((string)row["Column"])).ToArray();
+        var order = keys.Length == 0 ? "" : $" ORDER BY {string.Join(", ", keys)}";
+        using var command = Command(database, $"SELECT * FROM main.{Identifier(relation.Name)}{order} LIMIT $limit OFFSET $offset");
+        command.Parameters.AddWithValue("$limit", PageSize + 1);
+        command.Parameters.AddWithValue("$offset", (long)page * PageSize);
+        return Materialize(command, PageSize);
+    });
+
+    public DataTable Structure(Relation relation, CancellationToken token) =>
+        Read(token, database => ReadStructure(database, relation.Name));
+
+    public Result Indexes(Relation relation, CancellationToken token) => Read(token, database =>
+    {
+        var table = MetadataTable("Index", "Position", "Column or expression", "Order", "Collation", "Unique", "Origin", "Partial");
+        using var transaction = database.BeginTransaction(deferred: true);
+        using var list = Command(database, $"PRAGMA main.index_list({Identifier(relation.Name)})");
+        list.Transaction = transaction;
+        using var indexes = list.ExecuteReader();
+        while (indexes.Read())
+        {
+            token.ThrowIfCancellationRequested();
+            var name = indexes.GetString(1);
+            var origin = indexes.GetString(3) switch { "pk" => "Primary key", "u" => "Unique constraint", _ => "Explicit" };
+            using var terms = Command(database, $"PRAGMA main.index_xinfo({Identifier(name)})");
+            terms.Transaction = transaction;
+            using var columns = terms.ExecuteReader();
+            while (columns.Read())
+            {
+                if (!columns.GetBoolean(5)) continue;
+                if (table.Rows.Count == 2000) return new Result(table, true);
+                var term = columns.IsDBNull(2) ? (columns.GetInt32(1) == -1 ? "(rowid)" : "(expression)") : columns.GetString(2);
+                table.Rows.Add(name, columns.GetInt32(0) + 1, term, columns.GetBoolean(3) ? "DESC" : "ASC",
+                    columns.IsDBNull(4) ? DBNull.Value : columns.GetString(4), indexes.GetBoolean(2) ? "Yes" : "No", origin,
+                    indexes.GetBoolean(4) ? "Yes" : "No");
+            }
+        }
+        return new Result(table, false);
+    });
+
+    public Result ForeignKeys(Relation relation, CancellationToken token) => Read(token, database =>
+    {
+        var table = MetadataTable("Constraint", "Position", "Column", "Target table", "Target column", "On update", "On delete");
+        using var command = Command(database, $"PRAGMA main.foreign_key_list({Identifier(relation.Name)})");
+        using var rows = command.ExecuteReader();
+        while (rows.Read())
+        {
+            if (table.Rows.Count == 2000) return new Result(table, true);
+            table.Rows.Add(rows.GetInt32(0), rows.GetInt32(1) + 1, rows.GetString(3), rows.GetString(2),
+                rows.IsDBNull(4) ? "(parent primary key)" : rows.GetString(4), rows.GetString(5), rows.GetString(6));
+        }
+        return new Result(table, false);
+    });
+
+    static DataTable MetadataTable(params string[] columns)
+    {
+        var table = new DataTable { Locale = CultureInfo.InvariantCulture };
+        foreach (var name in columns) table.Columns.Add(name, typeof(string));
+        return table;
+    }
+
+    public Result CheckIntegrity(CancellationToken token) => Read(token, database =>
+    {
+        using var command = Command(database, "PRAGMA main.integrity_check(21)");
+        var result = Materialize(command, 20);
+        if (result.Table.Rows.Count == 0) throw new InvalidOperationException("SQLite returned no integrity result.");
+        return result;
+    });
+
+    public Result Query(string sql, bool explain, CancellationToken token) => Read(token, database =>
+    {
+        if (string.IsNullOrWhiteSpace(sql) || sql.Contains('\0'))
+            throw new ArgumentException("Enter one SQLite SELECT statement.");
+        if (Encoding.UTF8.GetByteCount(sql) > 128 * 1024)
+            throw new ArgumentException("SQLite query text exceeds 128 KB.");
+        var authorization = new Authorization();
+        if (sqlite3_set_authorizer(database.Handle!, (strdelegate_authorizer)AuthorizeRead, authorization) != SQLITE_OK)
+            throw new InvalidOperationException("Could not enable SQLite read-only query restrictions.");
+        var statement = explain ? $"EXPLAIN QUERY PLAN {sql}" : sql;
+        try
+        {
+            RequireSingleStatement(database.Handle!, statement);
+            using var command = Command(database, statement);
+            return Materialize(command, 200);
+        }
+        catch (SqliteException) when (authorization.Denied)
+        {
+            throw new ArgumentException("The read-only SQLite workspace allows SELECT and EXPLAIN. Write and configuration commands are disabled.");
+        }
+    });
+
+    static int AuthorizeRead(object context, int action, string first, string second, string database, string origin)
+    {
+        if (action is SQLITE_SELECT or SQLITE_READ or SQLITE_RECURSIVE ||
+            (action == SQLITE_FUNCTION && !string.Equals(second, "load_extension", StringComparison.OrdinalIgnoreCase)))
+            return SQLITE_OK;
+        ((Authorization)context).Denied = true;
+        return SQLITE_DENY;
+    }
+
+    static void RequireSingleStatement(sqlite3 handle, string text)
+    {
+        var result = sqlite3_prepare_v2(handle, Encoding.UTF8.GetBytes(text), out var statement, out var tail);
+        using (statement)
+        {
+            SqliteException.ThrowExceptionForRC(result, handle);
+            if (statement is null || statement.IsInvalid || sqlite3_stmt_readonly(statement) == 0)
+                throw new ArgumentException("Enter one SQLite SELECT statement.");
+        }
+        if (!tail.IsEmpty)
+        {
+            var next = sqlite3_prepare_v2(handle, tail, out var extra);
+            using (extra)
+            {
+                if (next != SQLITE_OK || extra is { IsInvalid: false })
+                    throw new ArgumentException("Run one SQLite statement at a time.");
+            }
+        }
+    }
+
+    static DataTable ReadStructure(SqliteConnection database, string relation)
+    {
+        using var command = Command(database, $"PRAGMA main.table_xinfo({Identifier(relation)})");
+        using var reader = command.ExecuteReader();
+        var table = new DataTable { Locale = CultureInfo.InvariantCulture };
+        table.Columns.Add("Column", typeof(string));
+        table.Columns.Add("Declared type", typeof(string));
+        table.Columns.Add("NOT NULL", typeof(bool));
+        table.Columns.Add("Default", typeof(string));
+        table.Columns.Add("PK", typeof(long));
+        table.Columns.Add("Storage", typeof(string));
+        while (reader.Read())
+        {
+            var storage = reader.GetInt32(6) switch { 1 => "Hidden", 2 => "Virtual generated", 3 => "Stored generated", _ => "Stored" };
+            table.Rows.Add(reader.GetString(1), reader.GetString(2), reader.GetBoolean(3),
+                reader.IsDBNull(4) ? DBNull.Value : reader.GetString(4), reader.GetInt64(5), storage);
+        }
+        return table;
+    }
+
+    static Result Materialize(SqliteCommand command, int maximum)
+    {
+        var table = new DataTable { Locale = CultureInfo.InvariantCulture };
+        using var reader = command.ExecuteReader();
+        var aliases = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int column = 0; column < reader.FieldCount; column++)
+        {
+            var title = reader.GetName(column);
+            if (title.Length == 0) title = $"Column {column + 1}";
+            var name = title;
+            for (int suffix = 2; !aliases.Add(name); suffix++) name = $"{title} ({suffix})";
+            table.Columns.Add(name, typeof(string));
+        }
+
+        while (reader.Read())
+        {
+            if (table.Rows.Count == maximum) return new Result(table, true);
+            var values = new object[reader.FieldCount];
+            for (var column = 0; column < values.Length; column++)
+            {
+                if (reader.IsDBNull(column)) values[column] = DBNull.Value;
+                else if (reader.GetFieldType(column) == typeof(byte[]))
+                {
+                    var bytes = sqlite3_column_blob(reader.Handle!, column);
+                    var preview = bytes[..Math.Min(bytes.Length, 32)];
+                    values[column] = $"X'{Convert.ToHexString(preview)}'{(bytes.Length > preview.Length ? "…" : "")} · {bytes.Length} bytes";
+                }
+                else if (Convert.ToString(reader.GetValue(column), CultureInfo.InvariantCulture) is { } value)
+                {
+                    var length = Math.Min(value.Length, 800);
+                    if (length < value.Length && char.IsHighSurrogate(value[length - 1])) length--;
+                    values[column] = value.Length == length ? value : $"{value[..length]}…";
+                }
+                else values[column] = "";
+            }
+            table.Rows.Add(values);
+        }
+        return new Result(table, false);
+    }
+
+    T Read<T>(CancellationToken token, Func<SqliteConnection, T> read)
+    {
+        token.ThrowIfCancellationRequested();
+        RequireOriginalFile();
+        using var database = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = FilePath,
+            Mode = SqliteOpenMode.ReadOnly,
+            Cache = SqliteCacheMode.Private,
+            Pooling = false,
+            DefaultTimeout = 5
+        }.ToString());
+        database.Open();
+        RequireOriginalFile();
+        using (var setup = Command(database, "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON"))
+            setup.ExecuteNonQuery();
+        sqlite3_limit(database.Handle!, SQLITE_LIMIT_LENGTH, 16 * 1024 * 1024);
+        sqlite3_progress_handler(database.Handle!, 2_000, _ => token.IsCancellationRequested ? 1 : 0, null!);
+        try
+        {
+            var result = read(database);
+            token.ThrowIfCancellationRequested();
+            return result;
+        }
+        catch (SqliteException) when (token.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(token);
+        }
+    }
+
+    static SqliteCommand Command(SqliteConnection connection, string sql)
+    {
+        var command = connection.CreateCommand();
+        command.CommandText = sql;
+        return command;
+    }
+
+    static string Identifier(string name) => $"\"{name.Replace("\"", "\"\"")}\"";
+}

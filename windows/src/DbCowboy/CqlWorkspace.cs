@@ -1,0 +1,237 @@
+using System.Collections;
+using System.Data;
+using System.Globalization;
+using System.Net.Security;
+using System.Security.Authentication;
+using Cassandra;
+
+namespace DbCowboy;
+
+internal sealed class CqlWorkspace
+{
+    internal sealed record Endpoint(string Host, int Port, string Keyspace, string User, string Password, bool Tls, string Engine);
+    internal sealed record Table(string Name, int DefaultTtl, int GraceSeconds)
+    {
+        public override string ToString() => Name;
+    }
+    internal sealed record Catalogue(string Version, string ClusterName, IReadOnlyList<Table> Tables);
+    internal sealed record Page(DataTable Rows, byte[]? Continuation);
+    private readonly Endpoint endpoint;
+    public string Identity => $"{(endpoint.Host.Contains(':') ? $"[{endpoint.Host}]" : endpoint.Host)}:{endpoint.Port}/{endpoint.Keyspace}";
+    public string Engine => endpoint.Engine;
+
+    public CqlWorkspace(string address) { endpoint = Parse(address); }
+
+    internal static Endpoint Parse(string address)
+    {
+        if (!Uri.TryCreate(address, UriKind.Absolute, out var uri) || uri.Scheme is not ("cassandra" or "scylla") ||
+            uri.HostNameType == UriHostNameType.Unknown || uri.Port is 0 or > 65535 || uri.Fragment.Length != 0 ||
+            uri.Query is not ("" or "?tls=verify-full" or "?tls=disable"))
+            throw new ArgumentException("Enter a cassandra:// or scylla:// connection URI.");
+        var credentials = uri.UserInfo.Split(':', 2);
+        var user = Uri.UnescapeDataString(credentials[0]);
+        var password = credentials.Length > 1 ? Uri.UnescapeDataString(credentials[1]) : "";
+        var path = uri.AbsolutePath;
+        var keyspace = path.StartsWith('/') ? Uri.UnescapeDataString(path[1..]) : "";
+        if (keyspace.Length == 0 || keyspace.Contains('/') || keyspace.Any(char.IsControl) ||
+            user.Any(char.IsControl) || password.Contains('\0') || (user.Length == 0 && password.Length > 0))
+            throw new ArgumentException("Include a keyspace and any CQL credentials in the URI.");
+        if (uri.Query == "?tls=disable" && !uri.IsLoopback) throw new ArgumentException("Use verified TLS for a remote CQL endpoint.");
+        return new Endpoint(uri.IdnHost.Trim('[', ']'), uri.Port < 0 ? 9042 : uri.Port, keyspace, user, password,
+            !uri.IsLoopback || uri.Query == "?tls=verify-full", uri.Scheme == "scylla" ? "ScyllaDB" : "Cassandra");
+    }
+
+    async Task<T> Read<T>(Func<ISession, Task<T>> operation, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var builder = Cluster.Builder().AddContactPoint(endpoint.Host).WithPort(endpoint.Port)
+            .WithMaxProtocolVersion((byte)4)
+            .WithSocketOptions(new SocketOptions().SetConnectTimeoutMillis(5_000).SetReadTimeoutMillis(10_000));
+        if (endpoint.User.Length > 0) builder.WithCredentials(endpoint.User, endpoint.Password);
+        if (endpoint.Tls)
+            builder.WithSSL(new SSLOptions(SslProtocols.Tls12 | SslProtocols.Tls13, true,
+                (_, _, _, error) => error == SslPolicyErrors.None).SetHostNameResolver(_ => endpoint.Host));
+        using var cluster = builder.Build();
+        using var session = await cluster.ConnectAsync().WaitAsync(token).ConfigureAwait(false);
+        return await operation(session).ConfigureAwait(false);
+    }
+
+    static string Identifier(string name) => $"\"{name.Replace("\"", "\"\"")}\"";
+
+    public Task<Catalogue> Discover(CancellationToken token) => Read(async session =>
+    {
+        var check = await Execute(session, new SimpleStatement("SELECT keyspace_name FROM system_schema.keyspaces WHERE keyspace_name = ?",
+            endpoint.Keyspace), token).ConfigureAwait(false);
+        if (!check.Any()) throw new ArgumentException("The requested keyspace is unavailable.");
+        var local = (await Execute(session, new SimpleStatement("SELECT cluster_name, release_version FROM system.local"), token)
+            .ConfigureAwait(false)).First();
+        var version = local.GetValue<string>("release_version");
+        if (Engine == "ScyllaDB")
+        {
+            version = "Cassandra compatibility " + version;
+            try
+            {
+                var release = (await Execute(session, new SimpleStatement("SELECT version FROM system.versions WHERE key = 'local'"), token)
+                    .ConfigureAwait(false)).FirstOrDefault();
+                if (release?.GetValue<string>("version") is { Length: > 0 } native) version = native;
+            }
+            catch (Exception error) when (error is UnauthorizedException or InvalidQueryException)
+            {
+                // A read-only account may have access only to the Cassandra compatibility release.
+            }
+        }
+        var tables = await Execute(session, new SimpleStatement(
+            "SELECT table_name, default_time_to_live, gc_grace_seconds FROM system_schema.tables WHERE keyspace_name = ?", endpoint.Keyspace),
+            token).ConfigureAwait(false);
+        return new Catalogue(version, local.GetValue<string>("cluster_name") ?? "",
+            tables.Select(row => new Table(row.GetValue<string>("table_name"), row.GetValue<int>("default_time_to_live"),
+                row.GetValue<int>("gc_grace_seconds"))).OrderBy(table => table.Name, StringComparer.Ordinal).ToArray());
+    }, token);
+
+    public Task<Page> Columns(Table table, byte[]? paging, CancellationToken token) => Metadata(table,
+        "SELECT column_name, kind, position, type, clustering_order FROM system_schema.columns WHERE keyspace_name = ? AND table_name = ?", paging, token);
+
+    public Task<Page> Indexes(Table table, byte[]? paging, CancellationToken token) => Metadata(table,
+        """SELECT index_name AS "Index", kind AS "Kind", options AS "Target and options" FROM system_schema.indexes WHERE keyspace_name = ? AND table_name = ?""",
+        paging, token);
+
+    Task<Page> Metadata(Table table, string query, byte[]? paging, CancellationToken token) => Read(async session =>
+    {
+        var result = await Execute(session, Paged(query, paging, endpoint.Keyspace, table.Name), token).ConfigureAwait(false);
+        return Materialize(result);
+    }, token);
+
+    public Task<Page> Browse(Table table, byte[]? paging, CancellationToken token) => Read(async session =>
+        Materialize(await Execute(session, Paged($"SELECT * FROM {Identifier(endpoint.Keyspace)}.{Identifier(table.Name)}", paging), token)
+            .ConfigureAwait(false)), token);
+
+    public Task<Page> Query(string sql, byte[]? paging, CancellationToken token)
+    {
+        Validate(sql);
+        return Read(async session =>
+        {
+            await Execute(session, new SimpleStatement($"USE {Identifier(endpoint.Keyspace)}"), token).ConfigureAwait(false);
+            return Materialize(await Execute(session, Paged(sql, paging), token).ConfigureAwait(false));
+        }, token);
+    }
+
+    static SimpleStatement Paged(string sql, byte[]? paging, params object[] values)
+    {
+        var statement = new SimpleStatement(sql, values);
+        statement.SetPageSize(100).SetAutoPage(false);
+        if (paging is { Length: > 0 }) statement.SetPagingState(paging);
+        return statement;
+    }
+
+    static Task<RowSet> Execute(ISession session, SimpleStatement statement, CancellationToken token) =>
+        session.ExecuteAsync(statement.SetConsistencyLevel(ConsistencyLevel.LocalOne)).WaitAsync(token);
+
+    static Page Materialize(RowSet rows)
+    {
+        var table = new DataTable { Locale = CultureInfo.InvariantCulture };
+        var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var column in rows.Columns)
+        {
+            var name = column.Name;
+            for (int suffix = 2; !used.Add(name); suffix++) name = $"{column.Name} ({suffix})";
+            table.Columns.Add(name, typeof(string));
+        }
+        foreach (var row in rows)
+        {
+            var values = new object[table.Columns.Count];
+            for (var index = 0; index < values.Length; index++)
+                values[index] = row.IsNull(index) ? DBNull.Value : Display(row.GetValue<object>(index), 0);
+            table.Rows.Add(values);
+        }
+        return new Page(table, rows.PagingState);
+    }
+
+    static string Display(object? value, int depth)
+    {
+        if (depth > 4) return "…";
+        if (value is byte[] bytes)
+            return $"0x{Convert.ToHexString(bytes.AsSpan(0, Math.Min(bytes.Length, 32)))}{(bytes.Length > 32 ? "…" : "")} · {bytes.Length} bytes";
+        if (value is IDictionary map)
+        {
+            var entries = new List<string>();
+            var iterator = map.GetEnumerator();
+            using var disposal = iterator as IDisposable;
+            while (entries.Count < 12 && iterator.MoveNext())
+                entries.Add($"{Display(iterator.Key, depth + 1)}: {Display(iterator.Value, depth + 1)}");
+            return "{" + string.Join(", ", entries) + (map.Count > 12 ? ", …}" : "}");
+        }
+        if (value is IEnumerable sequence && value is not string)
+        {
+            var items = sequence.Cast<object?>().Take(13).Select(item => Display(item, depth + 1)).ToArray();
+            return "[" + string.Join(", ", items.Take(12)) + (items.Length == 13 ? ", …]" : "]");
+        }
+        var text = value switch
+        {
+            DateTimeOffset date => date.ToString("O", CultureInfo.InvariantCulture),
+            DateTime date => date.ToString("O", CultureInfo.InvariantCulture),
+            IFormattable form => form.ToString(null, CultureInfo.InvariantCulture),
+            _ => value?.ToString() ?? "NULL"
+        };
+        if (text.Length > 2400) text = char.IsHighSurrogate(text[2399]) ? text[..2399] + "…" : text[..2400] + "…";
+        return text.Replace("\0", "\\0", StringComparison.Ordinal);
+    }
+
+    internal static void Validate(string source)
+    {
+        const string message = "Run one read-only CQL SELECT statement.";
+        if (string.IsNullOrWhiteSpace(source) || source.Length > 128 * 1024 || source.Contains('\0')) throw new ArgumentException(message);
+        var started = false;
+        var ended = false;
+        for (int index = 0; index < source.Length;)
+        {
+            var remaining = source.AsSpan(index);
+            var character = source[index];
+            if (character is '\t' or '\r' or '\n' or ' ' or '\f') { index++; continue; }
+            if (remaining.StartsWith("--") || remaining.StartsWith("//"))
+            {
+                while (index < source.Length && source[index] is not ('\n' or '\r')) index++;
+                continue;
+            }
+            if (remaining.StartsWith("/*"))
+            {
+                var close = source.IndexOf("*/", index + 2, StringComparison.Ordinal);
+                if (close < 0) throw new ArgumentException(message);
+                index = close + 2;
+                continue;
+            }
+            if (ended) throw new ArgumentException(message);
+            if (!started)
+            {
+                if (!remaining.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase) ||
+                    (remaining.Length > 6 && (char.IsLetterOrDigit(remaining[6]) || remaining[6] == '_')))
+                    throw new ArgumentException(message);
+                index += 6;
+                started = true;
+                continue;
+            }
+            if (character == ';') { ended = true; index++; continue; }
+            if (remaining.StartsWith("$$"))
+            {
+                var end = source.IndexOf("$$", index + 2, StringComparison.Ordinal);
+                if (end < 0) throw new ArgumentException(message);
+                index = end + 2;
+                continue;
+            }
+            if (character is '\'' or '"')
+            {
+                bool closed = false;
+                for (++index; index < source.Length;)
+                {
+                    if (source[index++] != character) continue;
+                    if (index < source.Length && source[index] == character) { index++; continue; }
+                    closed = true;
+                    break;
+                }
+                if (!closed) throw new ArgumentException(message);
+                continue;
+            }
+            index++;
+        }
+        if (!started) throw new ArgumentException(message);
+    }
+}

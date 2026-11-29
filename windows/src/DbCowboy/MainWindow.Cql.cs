@@ -1,0 +1,247 @@
+using System.Data;
+using Cassandra;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+
+namespace DbCowboy;
+
+public sealed partial class MainWindow
+{
+    const string CqlRoute = "Cassandra and ScyllaDB";
+    CqlWorkspace? cqlSession;
+    CancellationTokenSource? cqlOperation;
+    Action? runCqlQuery;
+
+    enum CqlPageMove { First, Previous, Next }
+    enum CqlReadMode { Rows, Columns, Indexes, Query }
+
+    FrameworkElement BuildCqlWorkspace()
+    {
+        var endpoint = new PasswordBox { Header = "Connection URI", PlaceholderText = "cassandra://user@localhost:9042/warehouse", MinWidth = 340 };
+        var identity = Text("Disconnected", 13);
+        var notice = Text("Enter a Cassandra or ScyllaDB connection URI.", 13);
+        notice.Name = "CqlWorkspaceNotice";
+        var details = Text("Tables", 15);
+        var heading = Text("Results", 15);
+        var tables = new ListView { Height = 315, SelectionMode = ListViewSelectionMode.Single };
+        AutomationProperties.SetName(tables, "CQL tables");
+        var editor = new TextBox
+        {
+            Header = "CQL query", PlaceholderText = "SELECT * FROM shipments WHERE depot = 'western';",
+            AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, FontFamily = new FontFamily("Consolas"), MinHeight = 83
+        };
+        var output = new ResultGrid { Height = 325, InitialTitle = "CQL workspace", InitialMessage = "Choose a table or run a SELECT query." };
+        output.Inspect += InspectCell;
+        var connect = Button("Connect", accent: true);
+        var disconnect = Button("Disconnect");
+        var refresh = Button("Refresh schema");
+        var rows = Button("Rows");
+        var columns = Button("Columns and keys");
+        var indexes = Button("Indexes");
+        var run = Button("Run", accent: true);
+        var previous = Button("Previous page");
+        var next = Button("Next page");
+        var copyCsv = Button("Copy CSV");
+        var export = Button("Export visible rows");
+        var cancel = Button("Cancel");
+        CqlWorkspace.Table? tableAddress = null;
+        string? queryAddress = null;
+        byte[]? continuation = null;
+        byte[]? pageStart = null;
+        var previousStarts = new List<byte[]?>();
+        var activeMode = CqlReadMode.Rows;
+        int page = 0;
+        bool replacing = false;
+
+        bool SameResultSource() => queryAddress is not null ? queryAddress == editor.Text :
+            tableAddress is not null && ReferenceEquals(tableAddress, tables.SelectedItem);
+
+        void UpdateControls()
+        {
+            bool idle = cqlOperation is null, connected = cqlSession is not null, selected = tables.SelectedItem is CqlWorkspace.Table;
+            endpoint.IsEnabled = idle;
+            connect.Content = connected ? "Switch connection" : "Connect";
+            connect.IsEnabled = idle && !string.IsNullOrWhiteSpace(endpoint.Password);
+            disconnect.IsEnabled = refresh.IsEnabled = tables.IsEnabled = editor.IsEnabled = idle && connected;
+            rows.IsEnabled = columns.IsEnabled = indexes.IsEnabled = idle && connected && selected;
+            run.IsEnabled = idle && connected && !string.IsNullOrWhiteSpace(editor.Text);
+            previous.IsEnabled = idle && previousStarts.Count > 0 && SameResultSource();
+            next.IsEnabled = idle && continuation is { Length: > 0 } && SameResultSource();
+            copyCsv.IsEnabled = idle && output.Table is { Columns.Count: > 0 };
+            export.IsEnabled = copyCsv.IsEnabled;
+            cancel.Visibility = idle ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        void ClearResults()
+        {
+            tableAddress = null;
+            queryAddress = null;
+            continuation = null;
+            pageStart = null;
+            previousStarts.Clear();
+            page = 0;
+            activeMode = CqlReadMode.Rows;
+            output.Show(new DataTable());
+            heading.Text = "Results";
+        }
+
+        async Task Work(string message, Func<CancellationToken, Task> action)
+        {
+            if (cqlOperation is not null) return;
+            using var token = new CancellationTokenSource(TimeSpan.FromSeconds(18));
+            cqlOperation = token;
+            notice.Text = message;
+            UpdateControls();
+            try { await action(token.Token); }
+            catch (OperationCanceledException) { notice.Text = "CQL operation stopped."; }
+            catch (DriverException) when (token.IsCancellationRequested) { notice.Text = "CQL operation stopped."; }
+            catch (NoHostAvailableException) { notice.Text = "Could not connect. Check the endpoint, credentials and TLS settings."; }
+            catch (UnauthorizedException) { notice.Text = "The CQL account cannot read the requested data."; }
+            catch (QueryValidationException ex) { notice.Text = ex.Message; }
+            catch (DriverException) { notice.Text = "The CQL server could not complete the read."; }
+            catch (ArgumentException ex) { notice.Text = ex.Message; }
+            finally
+            {
+                cqlOperation = null;
+                UpdateControls();
+            }
+        }
+
+        void ShowCatalog(CqlWorkspace.Catalogue catalogue)
+        {
+            replacing = true;
+            tables.ItemsSource = catalogue.Tables;
+            tables.SelectedIndex = -1;
+            replacing = false;
+            ClearResults();
+            details.Text = "Tables";
+            identity.Text = $"{cqlSession!.Engine} · {cqlSession.Identity}";
+            notice.Text = string.Join(" · ", new[] { $"{catalogue.Tables.Count:N0} tables", catalogue.ClusterName, catalogue.Version }
+                .Where(part => part.Length > 0));
+            UpdateTitleConnection();
+        }
+
+        Task Read(CqlReadMode mode, CqlPageMove move = CqlPageMove.First) => Work("Reading CQL…", async token =>
+        {
+            if (cqlSession is not { } session) return;
+            var source = editor.Text;
+            var selected = tables.SelectedItem as CqlWorkspace.Table;
+            if (move != CqlPageMove.First && (mode != activeMode || !SameResultSource())) return;
+            if (move == CqlPageMove.Next && continuation is not { Length: > 0 }) return;
+            if (move == CqlPageMove.Previous && previousStarts.Count == 0) return;
+            var paging = move == CqlPageMove.Next ? continuation : move == CqlPageMove.Previous ? previousStarts[^1] : null;
+            var response = mode switch
+            {
+                CqlReadMode.Query => await session.Query(source, paging, token),
+                CqlReadMode.Columns when selected is not null => await session.Columns(selected, paging, token),
+                CqlReadMode.Indexes when selected is not null => await session.Indexes(selected, paging, token),
+                CqlReadMode.Rows when selected is not null => await session.Browse(selected, paging, token),
+                _ => null
+            };
+            if (response is null) return;
+            token.ThrowIfCancellationRequested();
+            switch (move)
+            {
+                case CqlPageMove.Next:
+                    if (previousStarts.Count == 100) previousStarts.RemoveAt(0);
+                    previousStarts.Add(pageStart);
+                    page++;
+                    break;
+                case CqlPageMove.Previous:
+                    previousStarts.RemoveAt(previousStarts.Count - 1);
+                    page--;
+                    break;
+                default:
+                    previousStarts.Clear();
+                    page = 1;
+                    break;
+            }
+            pageStart = paging;
+            continuation = response.Continuation;
+            activeMode = mode;
+            tableAddress = mode == CqlReadMode.Query ? null : selected;
+            queryAddress = mode == CqlReadMode.Query ? source : null;
+            var title = mode switch
+            {
+                CqlReadMode.Columns => $"{selected!.Name} · Columns and keys",
+                CqlReadMode.Indexes => $"{selected!.Name} · Indexes",
+                CqlReadMode.Query => "CQL results",
+                _ => selected!.Name
+            };
+            heading.Text = $"{title} · Page {page:N0}";
+            output.Show(response.Rows);
+            var units = mode == CqlReadMode.Columns ? "columns" : mode == CqlReadMode.Indexes ? "indexes" : "rows";
+            notice.Text = mode == CqlReadMode.Indexes && page == 1 && response.Rows.Rows.Count == 0 && continuation is not { Length: > 0 }
+                ? "No secondary indexes are visible for this table."
+                : $"{response.Rows.Rows.Count:N0} {units}" + (continuation is { Length: > 0 } ? $" · More {units} available" : "");
+        });
+
+        endpoint.PasswordChanged += (_, _) => UpdateControls();
+        editor.TextChanged += (_, _) => UpdateControls();
+        connect.Click += async (_, _) => await Work("Opening CQL connection…", async token =>
+        {
+            var nextSession = new CqlWorkspace(endpoint.Password.Trim());
+            var catalogue = await nextSession.Discover(token);
+            token.ThrowIfCancellationRequested();
+            cqlSession = nextSession;
+            endpoint.Password = "";
+            editor.Text = "";
+            ShowCatalog(catalogue);
+        });
+        disconnect.Click += (_, _) =>
+        {
+            cqlSession = null;
+            endpoint.Password = "";
+            tables.ItemsSource = null;
+            editor.Text = "";
+            details.Text = "Tables";
+            identity.Text = "Disconnected";
+            ClearResults();
+            notice.Text = "Enter a Cassandra or ScyllaDB connection URI.";
+            UpdateTitleConnection();
+            UpdateControls();
+        };
+        refresh.Click += async (_, _) => await Work("Refreshing CQL schema…", async token =>
+        {
+            if (cqlSession is not { } session) return;
+            var catalogue = await session.Discover(token);
+            token.ThrowIfCancellationRequested();
+            ShowCatalog(catalogue);
+        });
+        tables.SelectionChanged += async (_, _) =>
+        {
+            if (replacing || cqlOperation is not null) return;
+            ClearResults();
+            UpdateControls();
+            if (tables.SelectedItem is not CqlWorkspace.Table selected) { details.Text = "Tables"; return; }
+            details.Text = $"{selected.Name} · {(selected.DefaultTtl == 0 ? "No default TTL" : $"{selected.DefaultTtl:N0} s default TTL")} · {selected.GraceSeconds:N0} s GC grace";
+            await Read(CqlReadMode.Rows);
+        };
+        rows.Click += async (_, _) => await Read(CqlReadMode.Rows);
+        columns.Click += async (_, _) => await Read(CqlReadMode.Columns);
+        indexes.Click += async (_, _) => await Read(CqlReadMode.Indexes);
+        run.Click += async (_, _) => await Read(CqlReadMode.Query);
+        previous.Click += async (_, _) => await Read(activeMode, CqlPageMove.Previous);
+        next.Click += async (_, _) => await Read(activeMode, CqlPageMove.Next);
+        copyCsv.Click += (_, _) => { if (copyCsv.IsEnabled) CopyResultCsv(output, notice); };
+        export.Click += (_, _) => Export(output.VisibleTable);
+        cancel.Click += (_, _) => cqlOperation?.Cancel();
+        runCqlQuery = async () => { if (run.IsEnabled) await Read(CqlReadMode.Query); };
+        UpdateControls();
+
+        var workspace = new Grid { ColumnSpacing = 16 };
+        workspace.ColumnDefinitions.Add(new() { Width = new GridLength(215) });
+        workspace.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        workspace.Children.Add(Surface(Stack(Eyebrow("Tables"), refresh, tables), 12));
+        var detail = Surface(Stack(details, new WrapRow([rows, columns, indexes]), editor, Row(run, cancel), heading, Row(previous, next, copyCsv, export), output), 12);
+        Grid.SetColumn(detail, 1);
+        workspace.Children.Add(detail);
+        return new ScrollViewer
+        {
+            Content = Stack(PageHeader(Display("Cassandra and ScyllaDB", 30), identity, Pill("Read-only", Tone.Good)),
+                Surface(Row(endpoint, connect, disconnect), 12), notice, workspace)
+        };
+    }
+}

@@ -1,0 +1,570 @@
+#pragma once
+
+#include "workspace_shortcut.hpp"
+
+#include "arango_workspace.hpp"
+
+#include <gtk/gtk.h>
+#include <functional>
+#include <optional>
+
+class ArangoView {
+    struct Work { std::function<void(GCancellable*)> perform; std::function<void()> show; std::string error; };
+    GtkWindow* window;
+    GApplication* app;
+    GtkWidget *address{}, *identity{}, *notice{}, *collections{}, *graphs{}, *documents{}, *inspector{}, *heading{};
+    GtkWidget *connect{}, *disconnect{}, *refresh{}, *loadGraphs{}, *field{}, *filter{}, *browse{}, *previous{}, *next{}, *copy{}, *cancel{};
+    GtkWidget *documentPanel{}, *graphPanel{}, *graphContent{}, *edgeEndpoints{}, *previousRead{};
+    std::shared_ptr<const ArangoWorkspace> session;
+    std::vector<ArangoWorkspace::Collection> collectionEntries;
+    std::vector<ArangoWorkspace::Graph> graphEntries;
+    ArangoWorkspace::Page preview;
+    std::unique_ptr<GCancellable, decltype(&g_object_unref)> operation{nullptr, g_object_unref};
+    std::optional<std::string> fieldUsed;
+    std::string filterUsed;
+    bool changing = false;
+    unsigned page = 0;
+
+    static GtkWidget* caption(const std::string& text) {
+        auto widget = gtk_label_new(text.c_str());
+        gtk_label_set_xalign(GTK_LABEL(widget), 0);
+        gtk_label_set_ellipsize(GTK_LABEL(widget), PANGO_ELLIPSIZE_END);
+        return widget;
+    }
+    static void set(GtkWidget* label, const std::string& text) { gtk_label_set_text(GTK_LABEL(label), text.c_str()); }
+    static std::string text(GtkWidget* entry) { return gtk_editable_get_text(GTK_EDITABLE(entry)); }
+    static int selected(GtkWidget* list) {
+        auto row = gtk_list_box_get_selected_row(GTK_LIST_BOX(list));
+        return row ? gtk_list_box_row_get_index(row) : -1;
+    }
+    static GtkWidget* scroll(GtkWidget* view, int height) {
+        auto widget = gtk_scrolled_window_new();
+        gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(widget), height);
+        gtk_widget_set_vexpand(widget, true);
+        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(widget), view);
+        return widget;
+    }
+    GtkWidget* button(GtkWidget* row, const char* title, GCallback action) {
+        auto widget = gtk_button_new_with_label(title);
+        gtk_box_append(GTK_BOX(row), widget);
+        g_signal_connect_swapped(widget, "clicked", action, this);
+        return widget;
+    }
+    static void clear(GtkWidget* list) {
+        while (auto row = gtk_widget_get_first_child(list)) gtk_list_box_remove(GTK_LIST_BOX(list), row);
+    }
+    void showText(const std::string& value) const {
+        gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(inspector)), value.c_str(), value.size());
+    }
+
+    void controls() const {
+        const bool idle = !operation, live = session != nullptr, chosen = selected(collections) >= 0;
+        const bool sameFilter = text(field) == fieldUsed && text(filter) == filterUsed;
+        gtk_widget_set_sensitive(address, idle);
+        gtk_button_set_label(GTK_BUTTON(connect), live ? "Switch connection" : "Connect");
+        gtk_widget_set_sensitive(connect, idle && !text(address).empty());
+        for (auto item : {disconnect, refresh, loadGraphs, collections, graphs})
+            gtk_widget_set_sensitive(item, idle && live);
+        for (auto item : {field, filter, browse}) gtk_widget_set_sensitive(item, idle && chosen);
+        gtk_widget_set_sensitive(previous, idle && chosen && page > 0 && sameFilter);
+        gtk_widget_set_sensitive(next, idle && chosen && preview.more && sameFilter);
+        gtk_widget_set_visible(previousRead, chosen && fieldUsed.has_value() && !sameFilter);
+        gtk_widget_set_sensitive(copy, idle && selected(documents) >= 0);
+        gtk_widget_set_sensitive(edgeEndpoints, idle);
+        gtk_widget_set_visible(cancel, !idle);
+        const bool hasGraph = selected(graphs) >= 0;
+        gtk_widget_set_visible(documentPanel, !hasGraph);
+        gtk_widget_set_visible(graphPanel, hasGraph);
+        gtk_widget_set_sensitive(graphPanel, idle);
+    }
+
+    void work(const char* message, std::function<void(GCancellable*)> perform, std::function<void()> show) {
+        if (operation) return;
+        operation.reset(g_cancellable_new());
+        controls();
+        set(notice, message);
+        g_application_hold(app);
+        auto task = g_task_new(window, operation.get(), +[](GObject*, GAsyncResult* output, gpointer context) {
+            auto view = static_cast<ArangoView*>(context);
+            const auto work = static_cast<Work*>(g_task_get_task_data(G_TASK(output)));
+            const bool visible = gtk_widget_get_visible(GTK_WIDGET(view->window));
+            if (visible) {
+                if (g_cancellable_is_cancelled(view->operation.get())) set(view->notice, "ArangoDB operation stopped.");
+                else if (!work->error.empty()) set(view->notice, work->error);
+                else work->show();
+            }
+            view->operation.reset();
+            if (visible) view->controls();
+            g_application_release(view->app);
+        }, this);
+        g_task_set_task_data(task, new Work{std::move(perform), std::move(show), {}}, +[](gpointer data) {
+            delete static_cast<Work*>(data);
+        });
+        g_task_run_in_thread(task, +[](GTask* task, gpointer, gpointer data, GCancellable* cancel) {
+            auto work = static_cast<Work*>(data);
+            try { if (!g_cancellable_is_cancelled(cancel)) work->perform(cancel); }
+            catch (const std::exception& error) { work->error = error.what(); }
+            g_task_return_boolean(task, true);
+        });
+        g_object_unref(task);
+    }
+
+    void showDocuments(ArangoWorkspace::Page data) {
+        clear(documents);
+        preview = std::move(data);
+        showText("");
+        for (const auto& item : preview.documents) gtk_list_box_append(GTK_LIST_BOX(documents), caption(item.name));
+        if (!preview.documents.empty())
+            gtk_list_box_select_row(GTK_LIST_BOX(documents), gtk_list_box_get_row_at_index(GTK_LIST_BOX(documents), 0));
+        else showSelectedDocument();
+    }
+
+    void clearPreview() {
+        page = 0;
+        fieldUsed.reset();
+        set(heading, "Documents");
+        showDocuments({});
+    }
+
+    void showCollections(std::vector<ArangoWorkspace::Collection> data) {
+        changing = true;
+        clear(collections);
+        collectionEntries = std::move(data);
+        for (const auto& item : collectionEntries)
+            gtk_list_box_append(GTK_LIST_BOX(collections), caption(item.name + (item.edge ? " · Edges" : " · Documents")));
+        changing = false;
+        clearPreview();
+        set(notice, std::to_string(collectionEntries.size()) + " collections");
+        graph();
+    }
+
+    void open() {
+        struct Connected { std::shared_ptr<const ArangoWorkspace> session; std::vector<ArangoWorkspace::Collection> entries; };
+        auto result = std::make_shared<Connected>();
+        work("Opening ArangoDB…", [result, address = text(address)](GCancellable* cancel) {
+            result->session = std::make_shared<const ArangoWorkspace>(address);
+            result->entries = result->session->collections(cancel);
+        }, [this, result] {
+            session = std::move(result->session);
+            gtk_editable_set_text(GTK_EDITABLE(address), "");
+            set(identity, session->name());
+            clear(graphs);
+            graphEntries.clear();
+            showCollections(std::move(result->entries));
+        });
+    }
+
+    void presentPage(ArangoWorkspace::Page result, const ArangoWorkspace::Collection& entry, unsigned target,
+                     const std::string& attribute, const std::string& value) {
+        fieldUsed = attribute;
+        filterUsed = value;
+        page = target;
+        showDocuments(std::move(result));
+        set(heading, entry.name + (entry.edge ? " · Edges" : " · Documents") + " · Page " + std::to_string(page + 1));
+        set(notice, std::to_string(preview.documents.size()) + " documents on this page" +
+            (preview.more ? " · More documents available" : ""));
+    }
+
+    void read(unsigned target) {
+        if (!session || selected(collections) < 0) return;
+        auto result = std::make_shared<ArangoWorkspace::Page>();
+        auto entry = collectionEntries.at(selected(collections));
+        auto attribute = text(field), value = text(filter);
+        work("Reading documents…", [result, current = session, entry, attribute, value, target](GCancellable* cancel) {
+            *result = current->browse(entry, target, attribute, value, cancel);
+        }, [this, result, entry, target, attribute, value] {
+            presentPage(std::move(*result), entry, target, attribute, value);
+        });
+    }
+
+    GtkListBoxRow* collectionRow(const std::string_view name) const {
+        const auto found = std::ranges::find(collectionEntries, name, &ArangoWorkspace::Collection::name);
+        return found == collectionEntries.end() ? nullptr :
+            gtk_list_box_get_row_at_index(GTK_LIST_BOX(collections), std::distance(collectionEntries.begin(), found));
+    }
+
+    void selectCollection(GtkListBoxRow* row, const char* attribute, const std::string& value) {
+        changing = true;
+        gtk_list_box_unselect_all(GTK_LIST_BOX(graphs));
+        gtk_list_box_select_row(GTK_LIST_BOX(collections), row);
+        changing = false;
+        gtk_editable_set_text(GTK_EDITABLE(field), attribute);
+        gtk_editable_set_text(GTK_EDITABLE(filter), value.c_str());
+    }
+
+    void openCollection(GtkListBoxRow* row) {
+        if (changing || operation) return;
+        if (!row) {
+            clearPreview();
+            controls();
+            return;
+        }
+        selectCollection(row, "", "");
+        clearPreview();
+        read(0);
+    }
+
+    void followEdge(const ArangoWorkspace::EdgeEndpoint& endpoint) {
+        const auto target = std::ranges::find(collectionEntries, endpoint.collection, &ArangoWorkspace::Collection::name);
+        if (!session || target == collectionEntries.end()) return;
+        auto result = std::make_shared<ArangoWorkspace::Page>();
+        const auto value = endpoint.filterValue();
+        work("Opening ArangoDB document…", [result, current = session, entry = *target, value](GCancellable* cancel) {
+            *result = current->browse(entry, 0, "_id", value, cancel);
+        }, [this, result, entry = *target, identifier = endpoint.identifier, value] {
+            if (result->documents.empty()) {
+                set(notice, "Document " + identifier + " is unavailable. The edge is still open.");
+                return;
+            }
+            selectCollection(collectionRow(entry.name), "_id", value);
+            presentPage(std::move(*result), entry, 0, "_id", value);
+        });
+    }
+
+    void showSelectedDocument() {
+        while (auto child = gtk_widget_get_first_child(edgeEndpoints)) gtk_box_remove(GTK_BOX(edgeEndpoints), child);
+        const auto index = selected(documents);
+        if (index < 0 || static_cast<size_t>(index) >= preview.documents.size()) {
+            showText("");
+            gtk_widget_set_visible(edgeEndpoints, false);
+            controls();
+            return;
+        }
+        const auto& document = preview.documents[index];
+        showText(document.json);
+        const auto add = [this](const char* role, const std::optional<ArangoWorkspace::EdgeEndpoint>& target) {
+            if (!target) return;
+            auto row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+            gtk_box_append(GTK_BOX(row), caption(role));
+            auto link = gtk_button_new_with_label(target->identifier.c_str());
+            gtk_widget_add_css_class(link, "flat");
+            const auto accessName = std::string(role) + ", " + target->identifier;
+            gtk_accessible_update_property(GTK_ACCESSIBLE(link), GTK_ACCESSIBLE_PROPERTY_LABEL, accessName.c_str(), -1);
+            const bool available = collectionRow(target->collection) != nullptr;
+            gtk_widget_set_sensitive(link, available);
+            gtk_widget_set_tooltip_text(link, available ? "Open document" : "Collection unavailable on this connection.");
+            g_object_set_data_full(G_OBJECT(link), "edge-endpoint", new ArangoWorkspace::EdgeEndpoint(*target),
+                +[](gpointer data) { delete static_cast<ArangoWorkspace::EdgeEndpoint*>(data); });
+            g_signal_connect(link, "clicked", G_CALLBACK(+[](GtkButton* button, gpointer data) {
+                auto view = static_cast<ArangoView*>(data);
+                const auto endpoint = static_cast<const ArangoWorkspace::EdgeEndpoint*>(g_object_get_data(G_OBJECT(button), "edge-endpoint"));
+                view->followEdge(*endpoint);
+            }), this);
+            gtk_box_append(GTK_BOX(row), link);
+            gtk_box_append(GTK_BOX(edgeEndpoints), row);
+        };
+        add("From", document.from);
+        add("To", document.to);
+        gtk_widget_set_visible(edgeEndpoints, document.from || document.to);
+        controls();
+    }
+
+    void graphCollections(GtkWidget* section, const std::string& role, const std::vector<std::string>& names) {
+        gtk_box_append(GTK_BOX(section), caption(role));
+        for (const auto& name : names) {
+            auto link = gtk_button_new_with_label(name.c_str());
+            gtk_widget_set_halign(link, GTK_ALIGN_START);
+            gtk_widget_add_css_class(link, "flat");
+            g_object_set_data_full(G_OBJECT(link), "arango-collection", g_strdup(name.c_str()), g_free);
+            const auto accessName = role + ", " + name;
+            gtk_accessible_update_property(GTK_ACCESSIBLE(link), GTK_ACCESSIBLE_PROPERTY_LABEL, accessName.c_str(), -1);
+            const bool available = collectionRow(name) != nullptr;
+            gtk_widget_set_sensitive(link, available);
+            gtk_widget_set_tooltip_text(link, available ? "Browse collection" : "Collection unavailable on this connection.");
+            g_signal_connect(link, "clicked", G_CALLBACK(+[](GtkButton* source, gpointer data) {
+                auto view = static_cast<ArangoView*>(data);
+                if (view->operation) return;
+                const auto name = static_cast<const char*>(g_object_get_data(G_OBJECT(source), "arango-collection"));
+                view->openCollection(view->collectionRow(name));
+            }), this);
+            gtk_box_append(GTK_BOX(section), link);
+        }
+    }
+
+    void graph() {
+        if (changing) return;
+        while (auto child = gtk_widget_get_first_child(graphContent)) gtk_box_remove(GTK_BOX(graphContent), child);
+        if (selected(graphs) < 0) {
+            if (selected(collections) < 0) set(heading, "Documents");
+            controls();
+            return;
+        }
+        changing = true;
+        gtk_list_box_unselect_all(GTK_LIST_BOX(collections));
+        changing = false;
+        clearPreview();
+        const auto& chosen = graphEntries.at(selected(graphs));
+        for (const auto& edge : chosen.edges) {
+            auto section = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+            graphCollections(section, "Edge collection", {edge.collection});
+            graphCollections(section, "From", edge.from);
+            graphCollections(section, "To", edge.to);
+            gtk_box_append(GTK_BOX(graphContent), section);
+        }
+        if (!chosen.orphanCollections.empty()) graphCollections(graphContent, "Orphan vertex collections", chosen.orphanCollections);
+        if (chosen.edges.empty() && chosen.orphanCollections.empty())
+            gtk_box_append(GTK_BOX(graphContent), caption("No collections are declared for this graph."));
+        set(heading, chosen.name + " · Named graph");
+        controls();
+    }
+
+public:
+    bool verifyGraphNavigation() {
+        showCollections({{"depots", false}, {"routes", true}, {"shipments", false}});
+        graphEntries = {{"registry", {{"routes", {"shipments"}, {"warehouses"}}}, {"depots"}}};
+        gtk_list_box_append(GTK_LIST_BOX(graphs), caption("registry"));
+        gtk_list_box_select_row(GTK_LIST_BOX(graphs), gtk_list_box_get_row_at_index(GTK_LIST_BOX(graphs), 0));
+        const auto edge = gtk_widget_get_first_child(graphContent);
+        const auto orphan = gtk_widget_get_last_child(graphContent);
+        if (!GTK_IS_BOX(edge) || !GTK_IS_BUTTON(orphan) || !gtk_widget_get_visible(graphPanel) ||
+            gtk_widget_get_visible(documentPanel) || std::string_view(gtk_button_get_label(GTK_BUTTON(orphan))) != "depots")
+            return false;
+        const auto destination = gtk_widget_get_last_child(edge);
+        if (!GTK_IS_BUTTON(destination) || gtk_widget_get_sensitive(destination)) return false;
+        g_signal_emit_by_name(orphan, "clicked");
+        if (selected(collections) != 0 || selected(graphs) >= 0 ||
+            !gtk_widget_get_visible(documentPanel) || gtk_widget_get_visible(graphPanel)) return false;
+        openCollection(collectionRow("routes"));
+        showDocuments({{{"audit", "{}", ArangoWorkspace::EdgeEndpoint{"shipments", "shipments/001"},
+            ArangoWorkspace::EdgeEndpoint{"warehouses", "warehouses/western"}}}});
+        const auto from = gtk_widget_get_last_child(gtk_widget_get_first_child(edgeEndpoints));
+        const auto to = gtk_widget_get_last_child(gtk_widget_get_last_child(edgeEndpoints));
+        if (!GTK_IS_BUTTON(from) || !gtk_widget_get_sensitive(from) || !GTK_IS_BUTTON(to) || gtk_widget_get_sensitive(to)) return false;
+        g_signal_emit_by_name(from, "clicked");
+        return selected(collections) == 1 && text(field).empty() && gtk_widget_get_visible(edgeEndpoints);
+    }
+
+    bool verifyRejectedSwitch(const auto& awaitOperation) {
+        auto current = std::make_shared<const ArangoWorkspace>("http://cowboy@127.0.0.1/fixture");
+        session = current;
+        gtk_list_box_select_row(GTK_LIST_BOX(graphs), gtk_list_box_get_row_at_index(GTK_LIST_BOX(graphs), 0));
+        gtk_editable_set_text(GTK_EDITABLE(address), "http://127.0.0.1:0/");
+        if (!gtk_widget_get_sensitive(connect) || g_strcmp0(gtk_button_get_label(GTK_BUTTON(connect)), "Switch connection") != 0)
+            return false;
+        gtk_window_set_focus(window, nullptr);
+        open();
+        if (!awaitOperation([this] { return operation != nullptr; })) return false;
+        const bool retained = session == current &&
+            selected(graphs) == 0 && graphEntries.size() == 1 && graphEntries.front().name == "registry" &&
+            gtk_widget_get_visible(graphPanel) &&
+            g_str_has_prefix(gtk_label_get_text(GTK_LABEL(notice)), "Enter a valid ArangoDB");
+        g_signal_emit_by_name(disconnect, "clicked");
+        return retained;
+    }
+
+    bool verifyLiveEdge(const auto& awaitOperation, const char* fixture) {
+        if (!g_regex_match_simple(R"(\Ahttp://cowboy_reader:cowboy-arango-fixture@127\.0\.0\.1:[0-9]+/cowboy_arango_fixture\z)",
+                                  fixture, G_REGEX_DEFAULT, G_REGEX_MATCH_DEFAULT)) return false;
+        const auto wait = [&] { return awaitOperation([this] { return operation != nullptr; }); };
+        const auto edgeButton = [this] {
+            auto row = gtk_widget_get_last_child(edgeEndpoints);
+            return row ? gtk_widget_get_last_child(row) : nullptr;
+        };
+        gtk_editable_set_text(GTK_EDITABLE(address), fixture);
+        g_signal_emit_by_name(connect, "clicked");
+        if (!wait() || !session) return false;
+        auto routes = collectionRow("routes");
+        if (!routes) return false;
+        gtk_list_box_select_row(GTK_LIST_BOX(collections), routes);
+        if (!wait() || preview.documents.size() != 2) return false;
+        const auto missing = std::ranges::find_if(preview.documents, [](const auto& document) {
+            return document.to && document.to->identifier == "warehouses/missing";
+        });
+        if (missing == preview.documents.end()) return false;
+        auto list = GTK_LIST_BOX(documents);
+        gtk_list_box_select_row(list, gtk_list_box_get_row_at_index(list, std::distance(preview.documents.begin(), missing)));
+        auto destination = edgeButton();
+        if (!GTK_IS_BUTTON(destination) || !gtk_widget_get_sensitive(destination)) return false;
+        g_signal_emit_by_name(destination, "clicked");
+        if (!wait() || gtk_list_box_get_selected_row(GTK_LIST_BOX(collections)) != routes ||
+            !text(field).empty() || preview.documents.size() != 2 || edgeButton() != destination ||
+            g_strcmp0(gtk_label_get_text(GTK_LABEL(notice)), "Document warehouses/missing is unavailable. The edge is still open.") != 0)
+            return false;
+        const auto available = std::ranges::find_if(preview.documents, [](const auto& document) {
+            return document.to && document.to->identifier == "warehouses/western";
+        });
+        if (available == preview.documents.end()) return false;
+        gtk_list_box_select_row(list, gtk_list_box_get_row_at_index(list, std::distance(preview.documents.begin(), available)));
+        destination = edgeButton();
+        if (!GTK_IS_BUTTON(destination) || !gtk_widget_get_sensitive(destination)) return false;
+        g_signal_emit_by_name(destination, "clicked");
+        if (!wait() || preview.documents.size() != 1 || preview.documents.front().name != "western" ||
+            text(field) != "_id" || text(filter) != R"("warehouses/western")") return false;
+
+        const auto click = [&](GtkWidget* button) {
+            if (!gtk_widget_is_sensitive(button)) return false;
+            g_signal_emit_by_name(button, "clicked");
+            return wait();
+        };
+        gtk_list_box_select_row(GTK_LIST_BOX(collections), collectionRow("shipments"));
+        if (!wait() || preview.documents.size() != 50 || !click(next) || page != 1) return false;
+        const auto secondPage = [this] {
+            return preview.documents.size() == 3 && preview.documents.front().name == "051" && preview.documents.back().name == "053";
+        };
+        gtk_editable_set_text(GTK_EDITABLE(field), "state");
+        gtk_editable_set_text(GTK_EDITABLE(filter), "[");
+        if (!gtk_widget_get_visible(previousRead) || gtk_widget_is_sensitive(previous) || gtk_widget_is_sensitive(next) ||
+            !click(browse) || !secondPage() || !gtk_widget_get_visible(previousRead) ||
+            !g_str_has_prefix(gtk_label_get_text(GTK_LABEL(notice)), "Check the JSON value")) return false;
+        gtk_editable_set_text(GTK_EDITABLE(filter), R"("received")");
+        if (!click(browse) || page != 0 || gtk_widget_get_visible(previousRead) ||
+            preview.documents.size() != 1 || preview.documents.front().name != "001") return false;
+        gtk_editable_set_text(GTK_EDITABLE(filter), R"("unknown")");
+        if (!click(browse) || !preview.documents.empty() || gtk_widget_get_visible(previousRead)) return false;
+        gtk_editable_set_text(GTK_EDITABLE(filter), R"("received")");
+        const bool emptyMarked = gtk_widget_get_visible(previousRead);
+        g_signal_emit_by_name(disconnect, "clicked");
+        return emptyMarked && !gtk_widget_get_visible(previousRead);
+    }
+
+    ArangoView(GtkWindow* window, GApplication* app) : window(window), app(app) {}
+    void show() {
+        gtk_window_set_icon_name(window, "com.dbcowboy.App");
+        auto layout = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+        for (auto side : {gtk_widget_set_margin_top, gtk_widget_set_margin_bottom, gtk_widget_set_margin_start, gtk_widget_set_margin_end})
+            side(layout, 16);
+        auto header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+        auto title = caption("ArangoDB");
+        gtk_widget_add_css_class(title, "title-2");
+        gtk_box_append(GTK_BOX(header), title);
+        identity = caption("Disconnected");
+        gtk_widget_set_hexpand(identity, true);
+        gtk_box_append(GTK_BOX(header), identity);
+        gtk_box_append(GTK_BOX(header), caption("Read-only"));
+        gtk_box_append(GTK_BOX(layout), header);
+        auto connection = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        address = gtk_password_entry_new();
+        g_object_set(address, "placeholder-text", "http://user@localhost:8529/warehouse", nullptr);
+        gtk_widget_set_hexpand(address, true);
+        gtk_box_append(GTK_BOX(connection), address);
+        connect = button(connection, "Connect", G_CALLBACK(+[](ArangoView* view) { view->open(); }));
+        gtk_widget_add_css_class(connect, "suggested-action");
+        disconnect = button(connection, "Disconnect", G_CALLBACK(+[](ArangoView* view) {
+            view->session.reset();
+            gtk_editable_set_text(GTK_EDITABLE(view->address), "");
+            clear(view->graphs);
+            view->graphEntries.clear();
+            view->showCollections({});
+            set(view->identity, "Disconnected");
+            set(view->notice, "Enter an ArangoDB connection URI.");
+            view->controls();
+        }));
+        cancel = button(connection, "Cancel", G_CALLBACK(+[](ArangoView* view) { g_cancellable_cancel(view->operation.get()); }));
+        gtk_box_append(GTK_BOX(layout), connection);
+        notice = caption("Enter an ArangoDB connection URI.");
+        gtk_label_set_ellipsize(GTK_LABEL(notice), PANGO_ELLIPSIZE_NONE);
+        gtk_label_set_wrap(GTK_LABEL(notice), true);
+        gtk_box_append(GTK_BOX(layout), notice);
+        auto split = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
+        gtk_paned_set_position(GTK_PANED(split), 240);
+        gtk_widget_set_vexpand(split, true);
+        auto explorer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+        gtk_box_append(GTK_BOX(explorer), caption("Collections"));
+        refresh = button(explorer, "Refresh collections", G_CALLBACK(+[](ArangoView* view) {
+            if (!view->session) return;
+            auto result = std::make_shared<std::vector<ArangoWorkspace::Collection>>();
+            view->work("Refreshing collections…", [result, session = view->session](GCancellable* cancel) {
+                *result = session->collections(cancel);
+            }, [view, result] { view->showCollections(std::move(*result)); });
+        }));
+        collections = gtk_list_box_new();
+        gtk_box_append(GTK_BOX(explorer), scroll(collections, 125));
+        gtk_box_append(GTK_BOX(explorer), caption("Graphs"));
+        loadGraphs = button(explorer, "Load graphs", G_CALLBACK(+[](ArangoView* view) {
+            if (!view->session) return;
+            auto result = std::make_shared<std::vector<ArangoWorkspace::Graph>>();
+            view->work("Reading named graphs…", [result, session = view->session](GCancellable* cancel) {
+                *result = session->graphs(cancel);
+            }, [view, result] {
+                const auto index = selected(view->graphs);
+                const auto previous = index < 0 ? std::string{} : view->graphEntries.at(index).name;
+                view->changing = true;
+                clear(view->graphs);
+                view->graphEntries = std::move(*result);
+                for (const auto& graph : view->graphEntries) gtk_list_box_append(GTK_LIST_BOX(view->graphs), caption(graph.name));
+                const auto retained = std::ranges::find(view->graphEntries, previous, &ArangoWorkspace::Graph::name);
+                if (retained != view->graphEntries.end()) {
+                    const auto row = gtk_list_box_get_row_at_index(GTK_LIST_BOX(view->graphs),
+                        std::distance(view->graphEntries.begin(), retained));
+                    gtk_list_box_select_row(GTK_LIST_BOX(view->graphs), row);
+                }
+                view->changing = false;
+                view->graph();
+                set(view->notice, std::to_string(view->graphEntries.size()) + " named graphs");
+            });
+        }));
+        graphs = gtk_list_box_new();
+        gtk_box_append(GTK_BOX(explorer), scroll(graphs, 96));
+        gtk_paned_set_start_child(GTK_PANED(split), explorer);
+        auto details = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+        gtk_widget_set_margin_start(details, 12);
+        heading = caption("Documents");
+        gtk_box_append(GTK_BOX(details), heading);
+        documentPanel = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+        auto tools = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        field = gtk_entry_new();
+        filter = gtk_entry_new();
+        gtk_entry_set_placeholder_text(GTK_ENTRY(field), "Filter field");
+        gtk_entry_set_placeholder_text(GTK_ENTRY(filter), "JSON value");
+        gtk_box_append(GTK_BOX(tools), field);
+        gtk_box_append(GTK_BOX(tools), filter);
+        browse = button(tools, "Browse", G_CALLBACK(+[](ArangoView* view) { view->read(0); }));
+        gtk_box_append(GTK_BOX(documentPanel), tools);
+        auto paging = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        previous = button(paging, "Previous page", G_CALLBACK(+[](ArangoView* view) {
+            if (gtk_widget_is_sensitive(view->previous)) view->read(view->page - 1);
+        }));
+        next = button(paging, "Next page", G_CALLBACK(+[](ArangoView* view) {
+            if (gtk_widget_is_sensitive(view->next)) view->read(view->page + 1);
+        }));
+        copy = button(paging, "Copy JSON", G_CALLBACK(+[](ArangoView* view) {
+            const auto index = selected(view->documents);
+            if (index < 0) return;
+            gdk_clipboard_set_text(gtk_widget_get_clipboard(GTK_WIDGET(view->window)), view->preview.documents.at(index).json.c_str());
+            set(view->notice, "Document copied.");
+        }));
+        gtk_box_append(GTK_BOX(documentPanel), paging);
+        previousRead = caption("Previous read · Browse to apply the edited filter.");
+        gtk_widget_add_css_class(previousRead, "dim-label");
+        gtk_label_set_wrap(GTK_LABEL(previousRead), true);
+        gtk_box_append(GTK_BOX(documentPanel), previousRead);
+        documents = gtk_list_box_new();
+        gtk_box_append(GTK_BOX(documentPanel), scroll(documents, 120));
+        edgeEndpoints = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+        gtk_widget_set_visible(edgeEndpoints, false);
+        gtk_box_append(GTK_BOX(documentPanel), edgeEndpoints);
+        inspector = gtk_text_view_new();
+        gtk_text_view_set_editable(GTK_TEXT_VIEW(inspector), false);
+        gtk_text_view_set_monospace(GTK_TEXT_VIEW(inspector), true);
+        gtk_box_append(GTK_BOX(documentPanel), scroll(inspector, 180));
+        gtk_box_append(GTK_BOX(details), documentPanel);
+        graphContent = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+        graphPanel = scroll(graphContent, 120);
+        gtk_box_append(GTK_BOX(details), graphPanel);
+        gtk_paned_set_end_child(GTK_PANED(split), details);
+        gtk_box_append(GTK_BOX(layout), split);
+        for (auto entry : {address, field, filter})
+            g_signal_connect_swapped(entry, "changed", G_CALLBACK(+[](ArangoView* view) { view->controls(); }), this);
+        g_signal_connect_swapped(graphs, "row-selected", G_CALLBACK(+[](ArangoView* view) { view->graph(); }), this);
+        g_signal_connect_swapped(documents, "row-selected", G_CALLBACK(+[](ArangoView* view) {
+            view->showSelectedDocument();
+        }), this);
+        g_signal_connect(collections, "row-selected", G_CALLBACK(+[](GtkListBox*, GtkListBoxRow* row, gpointer data) {
+            auto view = static_cast<ArangoView*>(data);
+            view->openCollection(row);
+        }), this);
+        g_signal_connect(window, "close-request", G_CALLBACK(+[](GtkWindow*, gpointer data) -> gboolean {
+            auto view = static_cast<ArangoView*>(data);
+            if (!view->operation) {
+                gtk_editable_set_text(GTK_EDITABLE(view->address), "");
+                return false;
+            }
+            g_cancellable_cancel(view->operation.get());
+            return true;
+        }), this);
+        gtk_window_set_child(window, layout);
+        bindWorkspaceShortcuts(window, browse, cancel);
+        controls();
+        gtk_window_present(window);
+    }
+};

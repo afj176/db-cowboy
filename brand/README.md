@@ -2,7 +2,7 @@
 
 <img src="graphics/rowdy-hero.png" alt="Rowdy, a database cylinder in a copper cowboy hat, tipping his hat" width="200" align="right">
 
-DB Cowboy is a native Windows workspace for PostgreSQL: SQL tabs, table editing, extensions and a lab for pgvector embeddings. It is a serious everyday tool, and the identity lets it be a little mischievous as well. The cowboy is the database itself, a cylinder in a swept copper hat, and the tagline says who is in charge: **Your data. Your frontier.**
+DB Cowboy is a native database workspace for Windows, macOS and Linux. PostgreSQL workspaces include SQL tabs, table editing, extensions and a lab for pgvector embeddings. MongoDB, Redis and the other engines have their own read-only workspaces. The cowboy is the database itself, a cylinder in a swept copper hat. **Your data. Your frontier.**
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="logo-kit/png/brand-reversed-1024w.png">
@@ -17,7 +17,9 @@ Two smaller characters keep him company. **Dash** is an index: an amber diamond 
 
 <img src="characters/01-rowdy.png" alt="Rowdy" width="96"> <img src="characters/02-dash.png" alt="Dash" width="96"> <img src="characters/03-dot.png" alt="Dot" width="96">
 
-Where Rowdy appears in the app:
+The [Survey Office designs](../designs/) show the approved application icon and the PostgreSQL, MongoDB and Redis working surfaces. The [Rowdy pose set](../mascots/) includes ten transparent PNGs for onboarding, inspection, empty states and installation.
+
+Where Rowdy appears in the Windows edition:
 
 - **Home.** The full-body Rowdy tips his hat beside the tagline. There is a light and a dark drawing, and he steps aside when the window gets narrow.
 - **Empty states.** A mascot mood sits above a short title and one next step. "Got you" invites a start ("Your first connection starts here"), "Wait, what?" marks an empty list or a search with no match, and "I'm done" appears when something could not be read. A fourth mood, "That's good", ships with the app and has no page yet.
@@ -119,7 +121,7 @@ The cowboy lives in the drawing and the tagline, not in the buttons. Errors are 
 | `characters` | Rowdy, Dash and Dot on round backdrops, 512 px |
 | `graphics` | Rowdy's full-body drawing for light and dark backgrounds, the profile picture, a 1500 × 500 header, and 1200 × 630 and 1080 × 1080 share images |
 
-The app keeps its own copies of the art it shows, including the mascot art, in [`src/DbCowboy/Assets`](../src/DbCowboy/Assets). The website is in [`site`](../site).
+The app keeps its own copies of the art it shows, including the mascot art, in [`windows/src/DbCowboy/Assets`](../windows/src/DbCowboy/Assets). The website is in [`site`](../site).
 
 ## Licence
 

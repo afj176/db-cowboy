@@ -1,0 +1,401 @@
+import CCql
+import Foundation
+
+struct CqlWorkspace: Sendable {
+    private struct DriverFailure: LocalizedError {
+        let code: CassError
+        var errorDescription: String? { String(cString: cass_error_desc(code)) }
+    }
+    struct Failure: LocalizedError {
+        let errorDescription: String?
+        init(_ message: String) { errorDescription = message }
+    }
+    struct Table: Identifiable, Sendable {
+        let name: String
+        let ttl: String
+        let graceSeconds: String
+        var id: String { name }
+    }
+    struct Catalogue: Sendable {
+        let cluster: String
+        let version: String
+        let tables: [Table]
+    }
+    struct Page: Sendable {
+        var rows = QueryResult()
+        var next: Data?
+    }
+    enum Mode: Sendable { case rows, columns, indexes, query }
+
+    private let host: String
+    private let port: Int
+    private let keyspace: String
+    private let user: String
+    private let password: String
+    private let tls: Bool
+    let engine: String
+
+    var identity: String { "\(host.contains(":") ? "[\(host)]" : host):\(port)/\(keyspace)" }
+
+    init(_ address: String) throws {
+        guard let parts = URLComponents(string: address), let scheme = parts.scheme?.lowercased(),
+              ["cassandra", "scylla"].contains(scheme), let rawHost = parts.host, !rawHost.isEmpty,
+              !rawHost.contains(","), parts.fragment == nil, parts.path.hasPrefix("/"),
+              !parts.path.dropFirst().isEmpty, !parts.path.dropFirst().contains("/"),
+              (1...65535).contains(parts.port ?? 9042),
+              ["", "tls=verify-full", "tls=disable"].contains(parts.percentEncodedQuery ?? ""),
+              !parts.path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              !(parts.user ?? "").unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              !(parts.password ?? "").contains("\0"),
+              !(parts.user ?? "").isEmpty || (parts.password ?? "").isEmpty else {
+            throw Failure("Enter a cassandra:// or scylla:// connection URI with a keyspace.")
+        }
+        host = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        let local = host == "localhost" || host == "::1" || host == "127.0.0.1"
+        guard local || parts.percentEncodedQuery != "tls=disable" else {
+            throw Failure("Remote CQL endpoints require verified TLS.")
+        }
+        port = parts.port ?? 9042
+        keyspace = String(parts.path.dropFirst())
+        user = parts.user ?? ""
+        password = parts.password ?? ""
+        tls = !local || parts.percentEncodedQuery == "tls=verify-full"
+        engine = scheme == "scylla" ? "ScyllaDB" : "Cassandra"
+    }
+
+    private static func require(_ code: CassError) throws {
+        guard code == CASS_OK else { throw DriverFailure(code: code) }
+    }
+
+    private static func wait(_ pending: OpaquePointer, statement: Bool = false) throws {
+        while cass_future_wait_timed(pending, 50_000) == cass_false { try Task.checkCancellation() }
+        try Task.checkCancellation()
+        let code = cass_future_error_code(pending)
+        if statement, code == CASS_ERROR_SERVER_INVALID_QUERY || code == CASS_ERROR_SERVER_SYNTAX_ERROR {
+            var message: UnsafePointer<CChar>?
+            var length = 0
+            cass_future_error_message(pending, &message, &length)
+            let detail = string(message, length)
+            if !detail.isEmpty { throw Failure(detail) }
+        }
+        try require(code)
+    }
+
+    private static func configureTLS(_ cluster: OpaquePointer) throws {
+        guard let ssl = cass_ssl_new() else { throw Failure("Unable to initialize CQL TLS.") }
+        defer { cass_ssl_free(ssl) }
+        #if os(macOS)
+        let path = "/etc/ssl/cert.pem"
+        #else
+        let path = "/etc/ssl/certs/ca-certificates.crt"
+        #endif
+        let source = try String(contentsOfFile: path, encoding: .utf8)
+        let marker = "-----END CERTIFICATE-----"
+        var trusted = 0
+        for block in source.components(separatedBy: marker) {
+            guard let start = block.range(of: "-----BEGIN CERTIFICATE-----")?.lowerBound else { continue }
+            let pem = String(block[start...]) + marker + "\n"
+            try require(cass_ssl_add_trusted_cert_n(ssl, pem, pem.utf8.count))
+            trusted += 1
+        }
+        guard trusted > 0 else { throw Failure("The system CA bundle is empty.") }
+        cass_ssl_set_verify_flags(ssl, Int32(CASS_SSL_VERIFY_PEER_CERT.rawValue | CASS_SSL_VERIFY_PEER_IDENTITY.rawValue))
+        cass_cluster_set_ssl(cluster, ssl)
+    }
+
+    private func connect<T>(_ operation: (OpaquePointer) throws -> T) throws -> T {
+        try Task.checkCancellation()
+        guard let cluster = cass_cluster_new() else { throw Failure("Unable to initialize the CQL driver.") }
+        defer { cass_cluster_free(cluster) }
+        try Self.require(cass_cluster_set_contact_points(cluster, host))
+        try Self.require(cass_cluster_set_port(cluster, Int32(port)))
+        try Self.require(cass_cluster_set_protocol_version(cluster, 4))
+        var ip = CassInet()
+        if cass_inet_from_string(host, &ip) == CASS_OK { cass_cluster_set_whitelist_filtering(cluster, host) }
+        cass_cluster_set_connect_timeout(cluster, 5_000)
+        cass_cluster_set_request_timeout(cluster, 10_000)
+        if !user.isEmpty { cass_cluster_set_credentials(cluster, user, password) }
+        if tls { try Self.configureTLS(cluster) }
+        guard let session = cass_session_new() else { throw Failure("Unable to initialize the CQL session.") }
+        defer { cass_session_free(session) }
+        guard let pending = cass_session_connect(session, cluster) else { throw Failure("Unable to connect to CQL.") }
+        defer { cass_future_free(pending) }
+        try Self.wait(pending)
+        return try operation(session)
+    }
+
+    private func identifier(_ name: String) -> String {
+        "\"" + name.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+    }
+
+    private static func string(_ chars: UnsafePointer<CChar>?, _ length: Int) -> String {
+        guard let chars else { return "" }
+        let data = UnsafeRawBufferPointer(start: chars, count: min(length, 2400))
+        return String(decoding: data, as: UTF8.self).replacingOccurrences(of: "\0", with: "\\0") +
+            (length > 2400 ? "…" : "")
+    }
+
+    private static func display(_ value: OpaquePointer?, depth: Int = 0) -> String {
+        guard let value, cass_value_is_null(value) == cass_false else { return "NULL" }
+        guard depth < 4 else { return "…" }
+        let type = cass_value_type(value)
+        var text: UnsafePointer<CChar>?
+        var length = 0
+        if type == CASS_VALUE_TYPE_ASCII || type == CASS_VALUE_TYPE_TEXT || type == CASS_VALUE_TYPE_VARCHAR {
+            if cass_value_get_string(value, &text, &length) == CASS_OK { return string(text, length) }
+        }
+        var tiny: Int8 = 0, small: Int16 = 0, int: Int32 = 0, date: UInt32 = 0, large: Int64 = 0
+        var single: Float = 0, double: Double = 0, flag = cass_false
+        var uuid = CassUuid(), inet = CassInet()
+        if cass_value_get_int8(value, &tiny) == CASS_OK { return String(tiny) }
+        if cass_value_get_int16(value, &small) == CASS_OK { return String(small) }
+        if cass_value_get_int32(value, &int) == CASS_OK { return String(int) }
+        if cass_value_get_uint32(value, &date) == CASS_OK { return String(cass_date_time_to_epoch(date, 0)) }
+        if cass_value_get_int64(value, &large) == CASS_OK { return String(large) }
+        if cass_value_get_float(value, &single) == CASS_OK { return String(single) }
+        if cass_value_get_double(value, &double) == CASS_OK { return String(double) }
+        if cass_value_get_bool(value, &flag) == CASS_OK { return flag == cass_true ? "true" : "false" }
+        if cass_value_get_uuid(value, &uuid) == CASS_OK {
+            var buffer = [CChar](repeating: 0, count: Int(CASS_UUID_STRING_LENGTH))
+            cass_uuid_string(uuid, &buffer)
+            return String(cString: buffer)
+        }
+        if cass_value_get_inet(value, &inet) == CASS_OK {
+            var buffer = [CChar](repeating: 0, count: Int(CASS_INET_STRING_LENGTH))
+            cass_inet_string(inet, &buffer)
+            return String(cString: buffer)
+        }
+        let iterator: OpaquePointer?
+        switch type {
+        case CASS_VALUE_TYPE_LIST, CASS_VALUE_TYPE_SET: iterator = cass_iterator_from_collection(value)
+        case CASS_VALUE_TYPE_MAP: iterator = cass_iterator_from_map(value)
+        case CASS_VALUE_TYPE_TUPLE: iterator = cass_iterator_from_tuple(value)
+        case CASS_VALUE_TYPE_UDT: iterator = cass_iterator_fields_from_user_type(value)
+        default: iterator = nil
+        }
+        if let iterator {
+            defer { cass_iterator_free(iterator) }
+            var items: [String] = []
+            while cass_iterator_next(iterator) == cass_true {
+                if items.count == 12 { items.append("…"); break }
+                switch type {
+                case CASS_VALUE_TYPE_MAP:
+                    items.append(display(cass_iterator_get_map_key(iterator), depth: depth + 1) + ": " +
+                                 display(cass_iterator_get_map_value(iterator), depth: depth + 1))
+                case CASS_VALUE_TYPE_UDT:
+                    guard cass_iterator_get_user_type_field_name(iterator, &text, &length) == CASS_OK else { continue }
+                    items.append(string(text, length) + ": " +
+                                 display(cass_iterator_get_user_type_field_value(iterator), depth: depth + 1))
+                default: items.append(display(cass_iterator_get_value(iterator), depth: depth + 1))
+                }
+            }
+            let map = type == CASS_VALUE_TYPE_MAP || type == CASS_VALUE_TYPE_UDT
+            return (map ? "{" : "[") + items.joined(separator: ", ") + (map ? "}" : "]")
+        }
+        var bytes: UnsafePointer<UInt8>?
+        if cass_value_get_bytes(value, &bytes, &length) == CASS_OK {
+            let prefix = UnsafeBufferPointer(start: bytes, count: bytes == nil ? 0 : min(length, 32))
+            return "0x" + prefix.map { String(format: "%02X", $0) }.joined() + (length > 32 ? "…" : "") + " · \(length) bytes"
+        }
+        return "CQL type \(type.rawValue)"
+    }
+
+    private static func execute(_ session: OpaquePointer, _ source: String, bindings: [String] = [], token: Data? = nil) throws -> Page {
+        guard let statement = cass_statement_new_n(source, source.utf8.count, bindings.count) else {
+            throw Failure("Unable to initialize the CQL statement.")
+        }
+        defer { cass_statement_free(statement) }
+        try require(cass_statement_set_paging_size(statement, 100))
+        try require(cass_statement_set_consistency(statement, CASS_CONSISTENCY_LOCAL_ONE))
+        for (index, value) in bindings.enumerated() {
+            try require(cass_statement_bind_string_n(statement, index, value, value.utf8.count))
+        }
+        if let token {
+            try token.withUnsafeBytes { bytes in
+                try require(cass_statement_set_paging_state_token(statement, bytes.bindMemory(to: CChar.self).baseAddress, bytes.count))
+            }
+        }
+        guard let pending = cass_session_execute(session, statement) else { throw Failure("Unable to execute CQL.") }
+        defer { cass_future_free(pending) }
+        try wait(pending, statement: true)
+        guard let result = cass_future_get_result(pending) else { throw Failure("CQL returned no result.") }
+        defer { cass_result_free(result) }
+        var page = Page()
+        for index in 0..<cass_result_column_count(result) {
+            var name: UnsafePointer<CChar>?
+            var size = 0
+            try require(cass_result_column_name(result, index, &name, &size))
+            page.rows.columns.append(string(name, size))
+        }
+        if let iterator = cass_iterator_from_result(result) {
+            defer { cass_iterator_free(iterator) }
+            while cass_iterator_next(iterator) == cass_true {
+                try Task.checkCancellation()
+                var nulls = Set<Int>()
+                let row = cass_iterator_get_row(iterator)
+                page.rows.rows.append(page.rows.columns.indices.map { index in
+                    let value = cass_row_get_column(row, index)
+                    if cass_value_is_null(value) == cass_true { nulls.insert(index) }
+                    return display(value)
+                })
+                page.rows.nullColumns.append(nulls)
+            }
+        }
+        if cass_result_has_more_pages(result) == cass_true {
+            var bytes: UnsafePointer<CChar>?
+            var size = 0
+            try require(cass_result_paging_state_token(result, &bytes, &size))
+            if let bytes { page.next = Data(bytes: bytes, count: size) }
+        }
+        return page
+    }
+
+    func discover() throws -> Catalogue {
+        try connect { session in
+            let key = try Self.execute(session, "SELECT keyspace_name FROM system_schema.keyspaces WHERE keyspace_name = ?", bindings: [keyspace])
+            guard !key.rows.rows.isEmpty else { throw Failure("The requested keyspace is unavailable.") }
+            let local = try Self.execute(session, "SELECT cluster_name, release_version FROM system.local")
+            guard let server = local.rows.rows.first else { throw Failure("CQL returned no node metadata.") }
+            let cluster = local.rows.isNull(row: 0, column: 0) ? "" : server[0]
+            var version = server[1]
+            if engine == "ScyllaDB" {
+                version = "Cassandra compatibility \(version)"
+                do {
+                    let release = try Self.execute(session, "SELECT version FROM system.versions WHERE key = 'local'")
+                    if let row = release.rows.rows.first, !release.rows.isNull(row: 0, column: 0) { version = row[0] }
+                } catch let failure as DriverFailure where
+                    failure.code == CASS_ERROR_SERVER_UNAUTHORIZED || failure.code == CASS_ERROR_SERVER_INVALID_QUERY {
+                } catch is Failure {
+                    // execute(…statement: true) reports INVALID_QUERY as Failure; the release name is optional.
+                }
+            }
+            var tables: [Table] = []
+            var token: Data?
+            repeat {
+                let page = try Self.execute(session, "SELECT table_name, default_time_to_live, gc_grace_seconds FROM system_schema.tables WHERE keyspace_name = ?",
+                                            bindings: [keyspace], token: token)
+                tables.append(contentsOf: page.rows.rows.map { Table(name: $0[0], ttl: $0[1], graceSeconds: $0[2]) })
+                token = page.next
+            } while token != nil
+            return Catalogue(cluster: cluster, version: version, tables: tables.sorted { $0.name < $1.name })
+        }
+    }
+
+    func read(_ mode: Mode, source: String, token: Data? = nil) throws -> Page {
+        if mode == .query { try Self.validate(source) }
+        return try connect { session in
+            switch mode {
+            case .rows:
+                return try Self.execute(session, "SELECT * FROM \(identifier(keyspace)).\(identifier(source))", token: token)
+            case .columns:
+                return try Self.execute(session, "SELECT column_name, kind, position, type, clustering_order FROM system_schema.columns WHERE keyspace_name = ? AND table_name = ?",
+                                        bindings: [keyspace, source], token: token)
+            case .indexes:
+                return try Self.execute(session, #"SELECT index_name AS "Index", kind AS "Kind", options AS "Target and options" FROM system_schema.indexes WHERE keyspace_name = ? AND table_name = ?"#,
+                                        bindings: [keyspace, source], token: token)
+            case .query:
+                _ = try Self.execute(session, "USE \(identifier(keyspace))")
+                return try Self.execute(session, source, token: token)
+            }
+        }
+    }
+
+    static func validate(_ source: String) throws {
+        let error = Failure("Run one read-only CQL SELECT statement.")
+        let bytes = Array(source.utf8)
+        guard !bytes.isEmpty, bytes.count <= 128 * 1024, !bytes.contains(0) else { throw error }
+        var index = 0, started = false, ended = false
+        func at(_ first: UInt8, _ second: UInt8) -> Bool {
+            index + 1 < bytes.count && bytes[index] == first && bytes[index + 1] == second
+        }
+        while index < bytes.count {
+            let byte = bytes[index]
+            if [UInt8(9), 10, 12, 13, 32].contains(byte) { index += 1; continue }
+            if at(45, 45) || at(47, 47) {
+                while index < bytes.count && bytes[index] != 10 && bytes[index] != 13 { index += 1 }
+                continue
+            }
+            let comment = at(47, 42)
+            if comment || (started && !ended && at(36, 36)) {
+                let close: (UInt8, UInt8) = comment ? (42, 47) : (36, 36)
+                index += 2
+                while index < bytes.count && !at(close.0, close.1) { index += 1 }
+                guard index < bytes.count else { throw error }
+                index += 2
+                continue
+            }
+            guard !ended else { throw error }
+            if !started {
+                guard index + 6 <= bytes.count,
+                      String(decoding: bytes[index..<(index + 6)], as: UTF8.self).lowercased() == "select" else { throw error }
+                index += 6
+                if index < bytes.count {
+                    let next = bytes[index]
+                    guard !(65...90).contains(next), !(97...122).contains(next), !(48...57).contains(next), next != 95 else { throw error }
+                }
+                started = true
+                continue
+            }
+            if byte == 59 { ended = true }
+            index += 1
+            if byte == 39 || byte == 34 {
+                while true {
+                    while index < bytes.count && bytes[index] != byte { index += 1 }
+                    guard index < bytes.count else { throw error }
+                    index += 1
+                    if index == bytes.count || bytes[index] != byte { break }
+                    index += 1
+                }
+            }
+        }
+        guard started else { throw error }
+    }
+
+    static func check() throws {
+        try validate("/* fixture */ SELECT * FROM shipments WHERE note = 'a;''b'; -- trailing")
+        for query in ["DELETE FROM shipments", "SELECT * FROM shipments; TRUNCATE shipments", "SELECT 'unclosed"]
+            where (try? validate(query)) != nil { throw Failure("The CQL guard accepted a prohibited statement.") }
+        guard let address = ProcessInfo.processInfo.environment["DBCOWBOY_TEST_CQL_URI"] else {
+            print("CQL read-only statement guard passed.")
+            return
+        }
+        let session = try CqlWorkspace(address)
+        let catalogue = try session.discover()
+        let tables = catalogue.tables
+        let schema = try session.read(.columns, source: "shipments")
+        let indexes = try session.read(.indexes, source: "shipments")
+        let unindexed = try session.read(.indexes, source: "warehouses")
+        let first = try session.read(.rows, source: "shipments")
+        let last = try session.read(.rows, source: "shipments", token: first.next)
+        let query = "SELECT sequence FROM shipments WHERE depot = 'western'"
+        let queryFirst = try session.read(.query, source: query)
+        let queryLast = try session.read(.query, source: query, token: queryFirst.next)
+        do {
+            _ = try session.read(.query, source: "SELECT unknown_column FROM shipments")
+            throw Failure("A CQL SELECT accepted a nonexistent column.")
+        } catch let error as Failure where error.localizedDescription.contains("unknown_column") {}
+        let typed = try session.read(.query, source: "SELECT packet,tags,note,ttl(packet) FROM shipments WHERE depot='western' AND sequence=1")
+        guard (session.engine != "Cassandra" || !catalogue.cluster.isEmpty), !catalogue.version.isEmpty,
+              tables.map(\.name) == ["shipments", "warehouses"], tables[0].ttl == "3600", tables[0].graceSeconds == "864000",
+              schema.rows.rows.contains(where: { $0[0] == "depot" && $0[1] == "partition_key" }),
+              schema.rows.rows.contains(where: { $0[0] == "sequence" && $0[1] == "clustering" }),
+              indexes.rows.columns == ["Index", "Kind", "Target and options"], indexes.rows.rows.count == 1,
+              indexes.rows.rows[0][0] == "shipment_note_idx", !indexes.rows.rows[0][1].isEmpty,
+              indexes.rows.rows[0][2].contains("target: note"), unindexed.rows.columns == indexes.rows.columns,
+              unindexed.rows.rows.isEmpty, unindexed.next == nil,
+              first.rows.rows.count == 100, first.next != nil, last.rows.rows.count == 5, last.next == nil,
+              queryFirst.rows.rows.count == 100, queryFirst.rows.rows.first == ["1"], queryFirst.next != nil,
+              queryLast.rows.rows.count == 5, queryLast.rows.rows.first == ["101"], queryLast.next == nil,
+              let row = typed.rows.rows.first, row[0] == "0xFF0009 · 3 bytes", row[1] == "[cold, checked]",
+              typed.rows.isNull(row: 0, column: 2), (Int(row[3]) ?? 0) > 0 else {
+            throw Failure("CQL schema, paging or typed values failed.")
+        }
+        if session.engine == "ScyllaDB" {
+            let readable = ProcessInfo.processInfo.environment["DBCOWBOY_TEST_SCYLLA_VERSION"] != nil
+            guard catalogue.version.hasPrefix(readable ? "6.2" : "Cassandra compatibility ") else {
+                throw Failure("ScyllaDB version visibility was reported incorrectly.")
+            }
+        }
+        print("\(session.engine) table discovery, key metadata, paging, and typed values passed.")
+    }
+}

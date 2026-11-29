@@ -1,0 +1,4 @@
+#pragma once
+inline constexpr char extensionGuideJson[] = R"extcatalog(
+@EXTENSION_GUIDE_JSON@
+)extcatalog";

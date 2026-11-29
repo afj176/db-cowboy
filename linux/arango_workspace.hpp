@@ -1,0 +1,249 @@
+#pragma once
+
+#include <curl/curl.h>
+#include <gio/gio.h>
+#include <json-glib/json-glib.h>
+
+#include <algorithm>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+class ArangoWorkspace {
+    using Json = std::unique_ptr<JsonNode, decltype(&json_node_unref)>;
+
+public:
+    struct Collection { std::string name; bool edge; };
+    struct Edge { std::string collection; std::vector<std::string> from, to; };
+    struct Graph { std::string name; std::vector<Edge> edges; std::vector<std::string> orphanCollections; };
+    struct EdgeEndpoint {
+        std::string collection, identifier;
+        std::string filterValue() const {
+            Json value(json_node_new(JSON_NODE_VALUE), json_node_unref);
+            json_node_set_string(value.get(), identifier.c_str());
+            return json(value.get(), false);
+        }
+    };
+    struct Document { std::string name, json; std::optional<EdgeEndpoint> from, to; };
+    struct Page { std::vector<Document> documents; bool more = false; };
+
+private:
+    struct Http {
+        Http() { if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) throw std::runtime_error("Could not initialize HTTP."); }
+        ~Http() { curl_global_cleanup(); }
+    };
+    static constexpr size_t responseLimit = 16 * 1024 * 1024;
+    static constexpr int pageSize = 50;
+    std::string root, credentials, identity;
+
+    static Json parse(const std::string& text) {
+        std::unique_ptr<JsonParser, decltype(&g_object_unref)> parser(json_parser_new(), g_object_unref);
+        if (!json_parser_load_from_data(parser.get(), text.data(), text.size(), nullptr))
+            throw std::invalid_argument("Check the JSON value or the server’s JSON response.");
+        return Json(json_node_copy(json_parser_get_root(parser.get())), json_node_unref);
+    }
+
+    static JsonObject* object(JsonNode* node) {
+        if (!node || !JSON_NODE_HOLDS_OBJECT(node)) throw std::runtime_error("ArangoDB returned an unexpected object.");
+        return json_node_get_object(node);
+    }
+
+    static JsonArray* array(JsonObject* value, const char* key) {
+        auto node = json_object_get_member(value, key);
+        if (!node || !JSON_NODE_HOLDS_ARRAY(node)) throw std::runtime_error("ArangoDB returned an unexpected list.");
+        return json_node_get_array(node);
+    }
+
+    static std::string string(JsonObject* value, const char* key) {
+        auto node = json_object_get_member(value, key);
+        return node && JSON_NODE_HOLDS_VALUE(node) && json_node_get_value_type(node) == G_TYPE_STRING ?
+            json_node_get_string(node) : "";
+    }
+
+    static std::string quote(const std::string& value) {
+        std::unique_ptr<char, decltype(&g_free)> encoded(g_uri_escape_string(value.c_str(), nullptr, false), g_free);
+        return encoded.get();
+    }
+
+    static std::string json(JsonNode* node, bool indent) {
+        std::unique_ptr<char, decltype(&g_free)> text(json_to_string(node, indent), g_free);
+        return text.get();
+    }
+
+    static std::optional<EdgeEndpoint> edgeEndpoint(const std::string& identifier) {
+        const auto slash = identifier.find('/');
+        if (identifier.size() > 1024 || identifier.find('\0') != std::string::npos || slash == std::string::npos ||
+            slash == 0 || slash + 1 == identifier.size() || slash != identifier.rfind('/')) return std::nullopt;
+        return EdgeEndpoint{identifier.substr(0, slash), identifier};
+    }
+
+    Json request(const std::string& path, const char* method, const std::string& body, GCancellable* cancel) const {
+        static const Http http;
+        std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
+        if (!handle) throw std::runtime_error("Could not initialize the ArangoDB connection.");
+        const auto url = root + path;
+        auto headers = curl_slist_append(nullptr, "Accept: application/json");
+        if (!body.empty()) headers = curl_slist_append(headers, "Content-Type: application/json");
+        std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> cleanHeaders(headers, curl_slist_free_all);
+        std::string buffer;
+        curl_easy_setopt(handle.get(), CURLOPT_URL, url.c_str());
+        curl_easy_setopt(handle.get(), CURLOPT_HTTPAUTH, CURLAUTH_BASIC);
+        curl_easy_setopt(handle.get(), CURLOPT_USERPWD, credentials.c_str());
+        curl_easy_setopt(handle.get(), CURLOPT_PROTOCOLS_STR, "http,https");
+        curl_easy_setopt(handle.get(), CURLOPT_FOLLOWLOCATION, 0L);
+        curl_easy_setopt(handle.get(), CURLOPT_CONNECTTIMEOUT, 6L);
+        curl_easy_setopt(handle.get(), CURLOPT_TIMEOUT, 14L);
+        curl_easy_setopt(handle.get(), CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(handle.get(), CURLOPT_ACCEPT_ENCODING, "");
+        curl_easy_setopt(handle.get(), CURLOPT_HTTPHEADER, headers);
+        curl_easy_setopt(handle.get(), CURLOPT_CUSTOMREQUEST, method);
+        curl_easy_setopt(handle.get(), CURLOPT_WRITEFUNCTION, +[](char* data, size_t size, size_t count, void* context) -> size_t {
+            auto& output = *static_cast<std::string*>(context);
+            if (size != 0 && count > (responseLimit - output.size()) / size) return 0;
+            const auto length = size * count;
+            output.append(data, length);
+            return length;
+        });
+        curl_easy_setopt(handle.get(), CURLOPT_WRITEDATA, &buffer);
+        if (cancel) {
+            curl_easy_setopt(handle.get(), CURLOPT_NOPROGRESS, 0L);
+            curl_easy_setopt(handle.get(), CURLOPT_XFERINFOFUNCTION, +[](void* context, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int {
+                return g_cancellable_is_cancelled(G_CANCELLABLE(context)) ? 1 : 0;
+            });
+            curl_easy_setopt(handle.get(), CURLOPT_XFERINFODATA, cancel);
+        }
+        if (!body.empty()) {
+            curl_easy_setopt(handle.get(), CURLOPT_POSTFIELDS, body.data());
+            curl_easy_setopt(handle.get(), CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(body.size()));
+        }
+        const auto status = curl_easy_perform(handle.get());
+        if (status == CURLE_WRITE_ERROR) throw std::runtime_error("The ArangoDB response exceeded the preview limit.");
+        if (status != CURLE_OK) throw std::runtime_error("Could not contact ArangoDB. Check the endpoint and TLS settings.");
+        long code = 0;
+        curl_easy_getinfo(handle.get(), CURLINFO_RESPONSE_CODE, &code);
+        if (code == 401 || code == 403) throw std::runtime_error("ArangoDB denied access. Check account and database permissions.");
+        if (code < 200 || code >= 300) throw std::runtime_error("ArangoDB declined the request (HTTP " + std::to_string(code) + ").");
+        return parse(buffer);
+    }
+
+public:
+    explicit ArangoWorkspace(const std::string& endpoint) {
+        std::unique_ptr<GUri, decltype(&g_uri_unref)> uri(g_uri_parse(endpoint.c_str(), G_URI_FLAGS_HAS_PASSWORD, nullptr), g_uri_unref);
+        if (!uri || endpoint.find('\0') != std::string::npos || !g_uri_get_scheme(uri.get()) ||
+            !g_uri_get_host(uri.get()) || !*g_uri_get_host(uri.get()) || g_uri_get_query(uri.get()) ||
+            g_uri_get_fragment(uri.get()) || g_uri_get_port(uri.get()) == 0)
+            throw std::invalid_argument("Enter a valid ArangoDB HTTP or HTTPS connection URI.");
+        const std::string_view scheme = g_uri_get_scheme(uri.get());
+        std::string host = g_uri_get_host(uri.get());
+        std::unique_ptr<GInetAddress, decltype(&g_object_unref)> ip(g_inet_address_new_from_string(host.c_str()), g_object_unref);
+        const bool local = g_ascii_strcasecmp(host.c_str(), "localhost") == 0 || (ip && g_inet_address_get_is_loopback(ip.get()));
+        if (scheme != "https" && (scheme != "http" || !local))
+            throw std::invalid_argument("Use HTTPS for a remote ArangoDB server. HTTP is available on loopback.");
+        const std::string_view path = g_uri_get_path(uri.get());
+        const char* user = g_uri_get_user(uri.get());
+        if (path.size() < 2 || path.front() != '/' || path.find('/', 1) != std::string_view::npos ||
+            path == "/." || path == "/.." || !user || !*user || std::string_view(user).find(':') != std::string_view::npos)
+            throw std::invalid_argument("Include a username and one database name in the ArangoDB URI.");
+        if (host.find(':') != std::string::npos) host = "[" + host + "]";
+        const int port = g_uri_get_port(uri.get());
+        if (port > 0) host += ":" + std::to_string(port);
+        root = std::string(scheme) + "://" + host + "/_db/" + quote(std::string(path.substr(1))) + "/";
+        identity = host + std::string(path);
+        const char* password = g_uri_get_password(uri.get());
+        credentials = std::string(user) + ":" + (password ? password : "");
+    }
+
+    const std::string& name() const { return identity; }
+
+    std::vector<Collection> collections(GCancellable* cancel) const {
+        const auto response = request("_api/collection?excludeSystem=true", "GET", "", cancel);
+        auto entries = array(object(response.get()), "result");
+        std::vector<Collection> result;
+        for (guint i = 0; i < json_array_get_length(entries); ++i) {
+            auto value = object(json_array_get_element(entries, i));
+            if (!json_object_has_member(value, "type")) continue;
+            const auto type = json_object_get_int_member(value, "type");
+            if (type == 2 || type == 3) result.push_back({string(value, "name"), type == 3});
+        }
+        std::ranges::sort(result, {}, &Collection::name);
+        return result;
+    }
+
+    std::vector<Graph> graphs(GCancellable* cancel) const {
+        const auto response = request("_api/gharial", "GET", "", cancel);
+        auto graphs = array(object(response.get()), "graphs");
+        auto endpoints = [](JsonObject* item, const char* name) {
+            auto values = array(item, name);
+            std::vector<std::string> result;
+            for (guint i = 0; i < json_array_get_length(values); ++i)
+                if (const auto value = json_array_get_string_element(values, i)) result.emplace_back(value);
+            return result;
+        };
+        std::vector<Graph> result;
+        for (guint i = 0; i < json_array_get_length(graphs); ++i) {
+            auto item = object(json_array_get_element(graphs, i));
+            Graph graph{string(item, "_key"), {},
+                json_object_has_member(item, "orphanCollections") ? endpoints(item, "orphanCollections") : std::vector<std::string>{}};
+            auto edges = array(item, "edgeDefinitions");
+            for (guint j = 0; j < json_array_get_length(edges); ++j) {
+                auto edge = object(json_array_get_element(edges, j));
+                graph.edges.push_back({string(edge, "collection"), endpoints(edge, "from"), endpoints(edge, "to")});
+            }
+            result.push_back(std::move(graph));
+        }
+        std::ranges::sort(result, {}, &Graph::name);
+        return result;
+    }
+
+    Page browse(const Collection& collection, unsigned page, const std::string& field, const std::string& value,
+                GCancellable* cancel) const {
+        if (field.size() > 256 || field.find('\0') != std::string::npos || value.size() > 128 * 1024 ||
+            (field.empty() && !value.empty())) throw std::invalid_argument("Enter a field name and a JSON value for the filter.");
+        Json payload(json_node_new(JSON_NODE_OBJECT), json_node_unref);
+        auto body = json_object_new(), bind = json_object_new(), options = json_object_new();
+        json_node_take_object(payload.get(), body);
+        std::string clause;
+        json_object_set_string_member(bind, "@collection", collection.name.c_str());
+        json_object_set_int_member(bind, "offset", int64_t{page} * pageSize);
+        json_object_set_int_member(bind, "limit", pageSize + 1);
+        json_object_set_object_member(body, "bindVars", bind);
+        if (!field.empty()) {
+            const auto filter = parse(value);
+            json_object_set_string_member(bind, "field", field.c_str());
+            json_object_set_member(bind, "value", json_node_copy(filter.get()));
+            clause = " FILTER HAS(doc,@field) AND doc[@field] == @value";
+        }
+        const auto query = "FOR doc IN @@collection" + clause + " SORT doc._key LIMIT @offset,@limit RETURN doc";
+        json_object_set_string_member(body, "query", query.c_str());
+        json_object_set_int_member(body, "batchSize", pageSize + 1);
+        json_object_set_int_member(body, "ttl", 10);
+        json_object_set_int_member(body, "memoryLimit", 32 * 1024 * 1024);
+        json_object_set_int_member(options, "maxRuntime", 8);
+        json_object_set_object_member(body, "options", options);
+        const auto response = request("_api/cursor", "POST", json(payload.get(), false), cancel);
+        auto cursor = object(response.get());
+        Page result;
+        result.more = json_object_get_boolean_member(cursor, "hasMore");
+        if (result.more) {
+            const auto id = string(cursor, "id");
+            if (!id.empty()) { try { request("_api/cursor/" + quote(id), "DELETE", "", cancel); } catch (const std::exception&) {} }
+        }
+        auto records = array(cursor, "result");
+        const auto count = json_array_get_length(records);
+        result.more = result.more || count > pageSize;
+        for (guint index = 0; index < std::min<guint>(count, pageSize); ++index) {
+            auto record = json_array_get_element(records, index);
+            auto value = object(record);
+            auto title = string(value, "_key");
+            auto from = collection.edge ? edgeEndpoint(string(value, "_from")) : std::nullopt;
+            auto to = collection.edge ? edgeEndpoint(string(value, "_to")) : std::nullopt;
+            if (title.empty()) title = "Document " + std::to_string(index + 1);
+            if (from && to) title += " · " + from->identifier + " → " + to->identifier;
+            result.documents.push_back({std::move(title), json(record, true), std::move(from), std::move(to)});
+        }
+        return result;
+    }
+};

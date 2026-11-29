@@ -1,0 +1,157 @@
+#include <mongoc/mongoc.h>
+#include <string.h>
+
+// libbson uses over-aligned structs. Keep their allocation and layout on the C side.
+static inline void *cowboy_bson_parse(const char *json, size_t length) {
+    return bson_new_from_json((const uint8_t *)json, length, NULL);
+}
+
+static inline void cowboy_bson_destroy(void *document) { bson_destroy(document); }
+static inline uint32_t cowboy_bson_size(const void *document) { return ((const bson_t *)document)->len; }
+static inline char *cowboy_bson_json(const void *document) { return bson_as_canonical_extended_json(document, NULL); }
+
+static inline void *cowboy_bson_iterator(const void *document) {
+    bson_iter_t *iter = bson_aligned_alloc0(BSON_ALIGNOF(bson_iter_t), sizeof(bson_iter_t));
+    if (bson_iter_init(iter, document)) return iter;
+    bson_free(iter);
+    return NULL;
+}
+
+static inline void *cowboy_bson_children(const void *parent) {
+    bson_iter_t *iter = bson_aligned_alloc0(BSON_ALIGNOF(bson_iter_t), sizeof(bson_iter_t));
+    if (bson_iter_recurse(parent, iter)) return iter;
+    bson_free(iter);
+    return NULL;
+}
+
+static inline bool cowboy_bson_next(void *iter) { return bson_iter_next(iter); }
+static inline const char *cowboy_bson_key(const void *iter) { return bson_iter_key(iter); }
+static inline bson_type_t cowboy_bson_type(const void *iter) { return bson_iter_type(iter); }
+
+static inline void *cowboy_bson_preview_pipeline(const void *document, size_t count) {
+    bson_iter_t root, stages;
+    if (!bson_iter_init_find(&root, document, "pipeline") || !bson_iter_recurse(&root, &stages)) return NULL;
+    bson_t *result = bson_new();
+    bson_t array, limit = BSON_INITIALIZER;
+    bool ok = BSON_APPEND_ARRAY_BEGIN(result, "pipeline", &array);
+    for (size_t index = 0; ok && index < count; index++) {
+        ok = bson_iter_next(&stages) && bson_append_iter(&array, bson_iter_key(&stages), -1, &stages);
+    }
+    char buffer[16];
+    const char *key;
+    size_t length = bson_uint32_to_string((uint32_t)count, &key, buffer, sizeof(buffer));
+    if (ok) ok = BSON_APPEND_INT32(&limit, "$limit", 51) && bson_append_document(&array, key, (int)length, &limit);
+    bson_destroy(&limit);
+    if (ok && bson_append_array_end(result, &array)) return result;
+    bson_destroy(result);
+    return NULL;
+}
+
+static inline char *cowboy_bson_value(const void *iter) {
+    bson_t value = BSON_INITIALIZER;
+    bson_append_iter(&value, "value", -1, iter);
+    char *json = bson_as_canonical_extended_json(&value, NULL);
+    bson_destroy(&value);
+    return json;
+}
+
+static inline mongoc_cursor_t *cowboy_mongo_collections(mongoc_client_t *client, const char *name) {
+    mongoc_database_t *database = mongoc_client_get_database(client, name);
+    bson_t options = BSON_INITIALIZER;
+    BSON_APPEND_BOOL(&options, "authorizedCollections", true);
+    BSON_APPEND_BOOL(&options, "nameOnly", true);
+    mongoc_cursor_t *sources = mongoc_database_find_collections_with_opts(database, &options);
+    bson_destroy(&options);
+    mongoc_database_destroy(database);
+    return sources;
+}
+
+static inline const char *cowboy_mongo_source(const void *document, bool *is_view) {
+    bson_iter_t name, type;
+    if (!bson_iter_init_find(&name, document, "name") || !BSON_ITER_HOLDS_UTF8(&name) ||
+        !bson_iter_init_find(&type, document, "type") || !BSON_ITER_HOLDS_UTF8(&type)) return NULL;
+    *is_view = strcmp(bson_iter_utf8(&type, NULL), "view") == 0;
+    return bson_iter_utf8(&name, NULL);
+}
+
+static inline mongoc_cursor_t *cowboy_mongo_read(mongoc_collection_t *collection, const void *query, bool aggregate, int order, int32_t offset) {
+    bson_t options = BSON_INITIALIZER;
+    BSON_APPEND_INT32(&options, "maxTimeMS", 10000);
+    BSON_APPEND_INT32(&options, "batchSize", 16);
+    if (!aggregate) {
+        BSON_APPEND_INT32(&options, "limit", 51);
+        if (offset > 0) BSON_APPEND_INT32(&options, "skip", offset);
+        if (order != 0) {
+            bson_t sort;
+            BSON_APPEND_DOCUMENT_BEGIN(&options, "sort", &sort);
+            BSON_APPEND_INT32(&sort, "_id", order);
+            bson_append_document_end(&options, &sort);
+        }
+    }
+    mongoc_cursor_t *cursor = aggregate
+        ? mongoc_collection_aggregate(collection, MONGOC_QUERY_NONE, query, &options, NULL)
+        : mongoc_collection_find_with_opts(collection, query, &options, NULL);
+    bson_destroy(&options);
+    return cursor;
+}
+
+static inline mongoc_cursor_t *cowboy_mongo_indexes(mongoc_collection_t *collection) {
+    bson_t options = BSON_INITIALIZER;
+    BSON_APPEND_INT32(&options, "maxTimeMS", 10000);
+    mongoc_cursor_t *cursor = mongoc_collection_find_indexes_with_opts(collection, &options);
+    bson_destroy(&options);
+    return cursor;
+}
+
+static inline const char *cowboy_bson_utf8(const void *iter) {
+    return bson_iter_utf8(iter, NULL);
+}
+
+static inline void *cowboy_mongo_validation(mongoc_client_t *client, const char *database_name,
+                                            const char *collection_name, uint32_t *code) {
+    mongoc_database_t *database = mongoc_client_get_database(client, database_name);
+    bson_t options = BSON_INITIALIZER, filter;
+    BSON_APPEND_DOCUMENT_BEGIN(&options, "filter", &filter);
+    BSON_APPEND_UTF8(&filter, "name", collection_name);
+    bson_append_document_end(&options, &filter);
+    BSON_APPEND_INT32(&options, "maxTimeMS", 10000);
+    mongoc_cursor_t *cursor = mongoc_database_find_collections_with_opts(database, &options);
+    bson_destroy(&options);
+    const bson_t *collection = NULL;
+    bson_t *settings = NULL;
+    if (mongoc_cursor_next(cursor, &collection)) {
+        settings = bson_new();
+        bson_iter_t configuration, field;
+        if (bson_iter_init_find(&configuration, collection, "options") && BSON_ITER_HOLDS_DOCUMENT(&configuration) &&
+            bson_iter_recurse(&configuration, &field)) {
+            while (bson_iter_next(&field)) {
+                const char *key = bson_iter_key(&field);
+                bson_iter_t rules;
+                if (strcmp(key, "validationLevel") == 0 || strcmp(key, "validationAction") == 0 ||
+                    (strcmp(key, "validator") == 0 && BSON_ITER_HOLDS_DOCUMENT(&field) && bson_iter_recurse(&field, &rules) && bson_iter_next(&rules)))
+                    bson_append_iter(settings, key, -1, &field);
+            }
+        }
+    }
+    bson_error_t error;
+    *code = mongoc_cursor_error(cursor, &error) ? error.code : 0;
+    mongoc_cursor_destroy(cursor);
+    mongoc_database_destroy(database);
+    return settings;
+}
+
+static inline bool cowboy_bson_empty(const void *document) {
+    return bson_empty((const bson_t *)document);
+}
+
+static inline bool cowboy_mongo_next(mongoc_cursor_t *cursor, const void **document) {
+    const bson_t *value = NULL;
+    if (!mongoc_cursor_next(cursor, &value)) return false;
+    *document = value;
+    return true;
+}
+
+static inline uint32_t cowboy_mongo_error_code(mongoc_cursor_t *cursor) {
+    bson_error_t error;
+    return mongoc_cursor_error(cursor, &error) ? error.code : 0;
+}

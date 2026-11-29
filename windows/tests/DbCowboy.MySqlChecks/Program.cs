@@ -1,0 +1,132 @@
+using System.Data;
+using DbCowboy;
+
+static void Require(bool condition, string detail)
+{
+    if (!condition) throw new InvalidOperationException(detail);
+}
+
+var endpoint = MySqlWorkspace.Parse("mariadb://cowboy:p%40ss@db.example.org:3307/inventory");
+Require(endpoint.Host == "db.example.org" && endpoint.Port == 3307 && endpoint.Tls && endpoint.User == "cowboy" &&
+    endpoint.Password == "p@ss" && endpoint.Database == "inventory", "MySQL URI parsing and verified TLS defaults failed.");
+Require(!MySqlWorkspace.Parse("mysql://cowboy@127.0.0.1/inventory").Tls, "The local MySQL fixture did not use its loopback default.");
+foreach (var uri in new[] { "mysql://cowboy@remote.example/inventory?tls=disable", "mysql://remote.example/inventory",
+    "mysql://cowboy@127.0.0.1/inventory/extra", "postgres://cowboy@localhost/inventory" })
+{
+    try { MySqlWorkspace.Parse(uri); throw new InvalidOperationException("An invalid MySQL URI was accepted."); }
+    catch (ArgumentException) { }
+}
+
+foreach (var sql in new[] { "SELECT '; UPDATE'", "SELECT 'it''s text'", "WITH sample AS (SELECT 1) SELECT * FROM sample;",
+    "-- a comment\nSELECT 1; # after the query", "SELECT 1 AS `INTO`" })
+    MySqlWorkspace.ValidateQuery(sql, "");
+foreach (var sql in new[] { "SELECT 1; SELECT 2", "UPDATE shipments SET note='changed'", "SELECT 1 INTO OUTFILE 'disabled'",
+    "SELECT * FROM shipments FOR UPDATE", "WITH sample AS (SELECT 1) DELETE FROM shipments", "SELECT 1 /*! INTO @a */",
+    "SELECT 1 /*M! INTO @a */", "SELECT /*+ SET_VAR(max_execution_time=1000) */ 1", "SELECT GET_LOCK('disabled', 1)", "SELECT @var := 1",
+    "SELECT 1 --not-a-comment; DELETE FROM shipments", "SELECT -(1" })
+{
+    try { MySqlWorkspace.ValidateQuery(sql, ""); throw new InvalidOperationException($"Unsafe MySQL statement accepted: {sql}"); }
+    catch (ArgumentException) { }
+}
+MySqlWorkspace.ValidateQuery("SELECT 'a\\b'", "NO_BACKSLASH_ESCAPES");
+
+var fixture = Environment.GetEnvironmentVariable("DBCOWBOY_TEST_MYSQL_URI");
+if (fixture is null)
+{
+    Require(args.Contains("--parser-only"), "Set DBCOWBOY_TEST_MYSQL_URI or pass --parser-only.");
+    Console.WriteLine("MySQL and MariaDB endpoint and read-only query checks passed.");
+    return;
+}
+using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+var session = new MySqlWorkspace(fixture);
+var overview = await session.Discover(deadline.Token);
+bool checkHistory = Environment.GetEnvironmentVariable("DBCOWBOY_TEST_MARIADB_HISTORY") == "1";
+var expected = fixture.StartsWith("mariadb:", StringComparison.Ordinal) ? "MariaDB" : "MySQL";
+Require(overview.Engine == expected && overview.Relations.Count == (checkHistory ? 6 : 4),
+    "MySQL or MariaDB engine detection and schema browsing failed.");
+var shipments = overview.Relations.Single(relation => relation.Name == "shipments");
+var notes = overview.Relations.Single(relation => relation.Name == "lane`notes");
+var indexes = (await session.Indexes(shipments, deadline.Token)).Table.Rows.Cast<DataRow>().ToArray();
+var prefix = indexes.Where(row => (string)row["Key_name"] == "shipment_prefix").OrderBy(row => (string)row["Seq_in_index"]).ToArray();
+Require(prefix.Length == 2 && (string)prefix[0]["Column_name"] == "note" && (string)prefix[0]["Sub_part"] == "12" &&
+    (string)prefix[1]["Column_name"] == "id", "Index term order or prefix length was lost.");
+Require(expected == "MariaDB" ? (string)prefix[0]["Ignored"] == "YES" :
+    indexes.Any(row => (string)row["Key_name"] == "shipment_lower" && (string)row["Visible"] == "NO" &&
+        row["Expression"] is string expression && expression.Contains("lower", StringComparison.OrdinalIgnoreCase)),
+    "Engine-specific index visibility or expression was lost.");
+var keyMappings = (await session.ForeignKeys(notes, deadline.Token)).Table.Rows.Cast<DataRow>()
+    .Select(row => string.Join(":", row.ItemArray)).ToArray();
+Require(keyMappings.SequenceEqual(["lane_lookup:1:zone:cowboy_fixture:lanes:zone:CASCADE:RESTRICT",
+    "lane_lookup:2:code:cowboy_fixture:lanes:code:CASCADE:RESTRICT"]), "Foreign-key metadata lost table scope, key order, or referential actions.");
+Require(!shipments.HasVersionHistory, "A regular table was marked as system-versioned.");
+if (checkHistory)
+{
+    var explicitTable = overview.Relations.Single(relation => relation.Name == "temporal`orders");
+    var implicitTable = overview.Relations.Single(relation => relation.Name == "temporal_implicit");
+    Require(explicitTable.HasVersionHistory && implicitTable.HasVersionHistory, "MariaDB versioned table discovery failed.");
+    var snapshot = await session.VersionHistory(explicitTable, deadline.Token);
+    var history = snapshot.Preview;
+    var implicitHistory = (await session.VersionHistory(implicitTable, deadline.Token)).Preview;
+    Require(history.Table.Columns.Cast<DataColumn>().Select(column => column.ColumnName)
+            .SequenceEqual(["id", "note", "payload", "optional_note", "row_number_in_preview", "Valid from", "Valid until"]) &&
+        history.Table.Rows.Count == 3 && (string)history.Table.Rows[0][1] == "After update" &&
+        history.Table.Rows.Cast<DataRow>().Select(row => (string)row[1]).ToHashSet()
+            .SetEquals(["After update", "Before update", "Deleted row"]) &&
+        implicitHistory.Table.Rows.Count == 2 && (string)implicitHistory.Table.Rows[0][1] == "Current value" &&
+        (string)implicitHistory.Table.Rows[1][1] == "Initial value", "MariaDB lost versions, period columns or history order.");
+    var pair = snapshot.Pairs.Single();
+    var changes = snapshot.Difference(pair).Rows;
+    Require((string)history.Table.Rows[pair.Older][1] == "Before update" && changes.Count == 3 &&
+        (string)changes[0][1] == "Before update" && (string)changes[0][2] == "After update" &&
+        (string)changes[1][3] == "Changed beyond this preview" && changes[2].IsNull(1) &&
+        (string)changes[2][2] == "NULL", "MariaDB comparison lost the row identity, a long-value change, or SQL NULL.");
+    var currentRows = await session.Browse(explicitTable, 0, deadline.Token);
+    Require(currentRows.Table.Rows.Count == 1 && (string)currentRows.Table.Rows[0][1] == "After update",
+        "The current rows view included historical versions.");
+    if (Environment.GetEnvironmentVariable("DBCOWBOY_TEST_MARIADB_HISTORY_LIMITED_URI") is { } limitedURI)
+    {
+        var limited = new MySqlWorkspace(limitedURI);
+        var table = (await limited.Discover(deadline.Token)).Relations.Single(relation => relation.Name == "limited_history");
+        try
+        {
+            await limited.VersionHistory(table, deadline.Token);
+            throw new InvalidOperationException("Ordinary columns were exposed as validity periods.");
+        }
+        catch (InvalidOperationException error) when (error.Message.Contains("cannot verify the system-period columns")) { }
+    }
+}
+var columns = await session.Structure(shipments, deadline.Token);
+Require(columns.Table.Rows.Cast<DataRow>().Any(row => (string)row["Column"] == "note_copy" &&
+    ((string)row["Extra"]).Contains("GENERATED", StringComparison.OrdinalIgnoreCase)), "Generated column metadata was lost.");
+var first = await session.Browse(shipments, 0, deadline.Token);
+var second = await session.Browse(shipments, 1, deadline.Token);
+Require(first.More && first.Table.Rows.Count == 100 && first.Table.Rows[0].IsNull(1) &&
+    (string)first.Table.Rows[0][2] == "X'FF0009' · 3 bytes" && !second.More && second.Table.Rows.Count == 21 &&
+    (string)second.Table.Rows[0][0] == "101", "MySQL or MariaDB pagination and typed previews failed.");
+var result = await session.Query("WITH sample AS (SELECT id,note FROM outbound WHERE id=2) SELECT id AS value,note AS value FROM sample", false, deadline.Token);
+Require(result.Table.Columns.Contains("value (2)") && (string)result.Table.Rows[0][1] == "Shipment 2",
+    "MySQL or MariaDB read-only SQL and duplicate aliases failed.");
+var plan = await session.Query("SELECT * FROM shipments WHERE id=9", true, deadline.Token);
+Require(plan.Table.Rows.Count == 1 && ((string)plan.Table.Rows[0][0]).Contains("query_block", StringComparison.Ordinal),
+    "MySQL or MariaDB query plan preview failed.");
+async Task ExpectDigestError(string expectedError)
+{
+    try { await session.StatementDigests(deadline.Token); }
+    catch (InvalidOperationException error) when (error.Message.Contains(expectedError)) { return; }
+    throw new InvalidOperationException("An unavailable Performance Schema returned statement digests.");
+}
+if (Environment.GetEnvironmentVariable("DBCOWBOY_TEST_MYSQL_DIGEST_URI") is { } digestURI)
+{
+    var digests = await new MySqlWorkspace(digestURI).StatementDigests(deadline.Token);
+    var rows = digests.Table.Rows.Cast<DataRow>().ToArray();
+    Require(digests.Table.Columns.Cast<DataColumn>().Select(column => column.ColumnName).SequenceEqual(
+            ["Normalized statement", "Calls", "Total ms", "Average ms", "Rows examined", "Errors", "Last seen"]) &&
+        rows.Any(row => row[0] is string sql && sql.Contains("shipments") && sql.Contains("note") &&
+            sql.Contains('?') && !sql.Contains("42") && ulong.Parse((string)row[1]) > 0) &&
+        rows.All(row => !((string)row[0]).Contains("outside_digest_probe")),
+        "Statement digests lost normalization, timing metadata, or schema isolation.");
+    await ExpectDigestError("cannot read statement digests");
+}
+else if (Environment.GetEnvironmentVariable("DBCOWBOY_TEST_MYSQL_DIGEST_DISABLED") == "1")
+    await ExpectDigestError("Performance Schema is disabled");
+Console.WriteLine($"{expected} schema browsing, paging, generated columns, read-only SQL and query plans passed.");
