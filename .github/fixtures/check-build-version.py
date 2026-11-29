@@ -20,7 +20,12 @@ class BuildVersionChecks(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix="dbcowboy-build-version-")
         cls.addClassCleanup(temporary.cleanup)
         cls.directory = Path(temporary.name)
-        cls.environment = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        # Start from the runner's environment minus its own event and ref, so a manual or push run of this
+        # workflow doesn't turn the fixture into a branch build that asks the GitHub API for pull requests.
+        inherited = {key: value for key, value in os.environ.items()
+                     if key not in ("GITHUB_EVENT_NAME", "GITHUB_REF_TYPE", "GITHUB_REF_NAME", "GITHUB_REPOSITORY",
+                                    "GITHUB_EVENT_PATH", "GH_TOKEN", "GITHUB_TOKEN")}
+        cls.environment = dict(inherited, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
 
         def git(*arguments):
             return subprocess.check_output(
