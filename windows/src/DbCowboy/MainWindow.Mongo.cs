@@ -161,6 +161,8 @@ public sealed partial class MainWindow
         var disconnectMongo = Button("Disconnect");
         var refresh = Button("Refresh collections");
         var execute = Button("Run", accent: true);
+        // Stable names: the labels change with the connection state and the selected mode.
+        connectMongo.Name = "MongoConnect"; execute.Name = "MongoExecute";
         var cancelMongo = Button("Cancel");
 
         SavedConnectionBar saved = null!;

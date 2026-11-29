@@ -4,11 +4,11 @@
   <metadata_license>MIT</metadata_license>
   <project_license>MIT</project_license>
   <name>DB Cowboy</name>
-  <summary>Browse and query databases</summary>
+  <summary>One workspace for every database</summary>
   <developer id="com.dbcowboy"><name>DB Cowboy</name></developer>
   <description>
-    <p>Explore tables, documents, keys, and relationships in Survey Office. Query a database, inspect records, and export results.</p>
-    <p>PostgreSQL includes query plans, staged row editing, and Vector Lab. Read-only workspaces support MongoDB, Redis, SQLite, MySQL, MariaDB, ArangoDB, Cassandra, and ScyllaDB.</p>
+    <p>Open PostgreSQL, MongoDB, Redis, SQLite, MySQL and MariaDB, ArangoDB, and Cassandra and ScyllaDB in the same workspace: saved connections, an object list, a tab for every table, collection, key or query, and an inspector for what you pick.</p>
+    <p>New connections open read-only. PostgreSQL adds SQL with charts and query plans, reviewed row edits, extensions and Vector Lab for pgvector.</p>
   </description>
   <launchable type="desktop-id">com.dbcowboy.App.desktop</launchable>
   <provides><binary>dbcowboy</binary></provides>

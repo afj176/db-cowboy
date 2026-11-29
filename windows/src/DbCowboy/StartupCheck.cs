@@ -730,8 +730,8 @@ public sealed partial class MainWindow
         var preview = RequireControl<ComboBox>(MongoRoute, control => Equals(control.Header, "Preview"));
         var query = RequireControl<TextBox>(MongoRoute, control => Equals(control.Header, "Extended JSON filter"));
         var stage = RequireControl<TextBox>(MongoRoute, control => Equals(control.Header, "Stage number"));
-        var connect = RequireControl<Button>(MongoRoute, control => Equals(control.Content, "Connect"));
-        var run = RequireControl<Button>(MongoRoute, control => Equals(control.Content, "Run"));
+        var connect = RequireControl<Button>(MongoRoute, control => control.Name == "MongoConnect");
+        var run = RequireControl<Button>(MongoRoute, control => control.Name == "MongoExecute");
 
         const string initialFilter = """{"state":"received"}""";
         query.Text = initialFilter;

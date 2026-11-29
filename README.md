@@ -111,9 +111,13 @@ cpack --config linux/artifacts/CPackConfig.cmake -B linux/artifacts
 
 ### Checks
 
-The [Native builds](.github/workflows/build.yml) workflow builds and packages all three editions and runs their
-checks against disposable PostgreSQL, MongoDB, Redis, SQLite, MySQL, MariaDB, ArangoDB, Cassandra and ScyllaDB
-servers. The fixtures are in [`.github/fixtures`](.github/fixtures). Locally:
+The [Native builds](.github/workflows/build.yml) workflow gives each edition its own jobs: `windows` packages and
+tests the Windows app (with `windows-data` running its data layer against live servers), `mac` builds and tests the
+macOS app on a Mac, and `linux` builds, packages and tests the Linux app. No job builds or depends on another
+edition. The checks use disposable PostgreSQL, MongoDB, Redis, SQLite, MySQL, MariaDB, ArangoDB, Cassandra and
+ScyllaDB servers, seeded from [`.github/fixtures`](.github/fixtures). The fixtures also include optional extension
+data (Citus, pgmq, pg_cron, PostGIS, TimescaleDB) for checks that run when you set the matching `DBCOWBOY_TEST_*`
+variable against such a server. Locally:
 
 ```powershell
 # Windows: parsers and charts need no database

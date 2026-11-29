@@ -35,25 +35,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - run: python3 -B .github/fixtures/check-build-version.py
-      # Each edition carries its own copy of the shared art, font and extension guide; keep them identical.
-      - name: Check shared files match across editions
-        run: |
-          set -euo pipefail
-          win=windows/src/DbCowboy
-          for pose in 01-welcome 03-connect 07-empty-search; do
-            cmp "$win/Assets/Rowdy/$pose.png" "mac/Resources/Rowdy/$pose.png"
-            cmp "$win/Assets/Rowdy/$pose.png" "linux/assets/$pose.png"
-          done
-          cmp "$win/Assets/Rowdy/rowdy-review.png" mac/Resources/rowdy-review.png
-          cmp "$win/Assets/Rowdy/rowdy-review.png" linux/assets/rowdy-review.png
-          cmp "$win/Assets/Rowdy/01-welcome.png" windows/packaging/art/01-welcome.png
-          cmp "$win/Assets/Rowdy/rowdy-review.png" windows/packaging/art/rowdy-review.png
-          for file in Manrope.ttf LICENSE-Manrope.txt; do
-            cmp "$win/Assets/$file" "mac/Resources/$file"
-            cmp "$win/Assets/$file" "linux/assets/$file"
-          done
-          cmp "$win/Data/postgresql-extensions.json" mac/Resources/postgresql-extensions.json
-          cmp "$win/Data/postgresql-extensions.json" linux/assets/postgresql-extensions.json
       - id: resolve
         env:
           REQUESTED_VERSION: ${{ inputs.version }}
@@ -114,6 +95,147 @@ jobs:
           name: windows
           path: release/*
           if-no-files-found: error
+
+  # The Windows edition's data layer against live servers. It runs on Ubuntu because the database images are Linux
+  # containers; it builds and tests only windows/ and shares nothing with the Linux edition's job.
+  windows-data:
+    needs: version
+    runs-on: ubuntu-24.04
+    services:
+      mongo:
+        image: mongo:8.0
+        env:
+          MONGO_INITDB_ROOT_USERNAME: cowboy_root
+          MONGO_INITDB_ROOT_PASSWORD: cowboy-root-fixture
+        ports:
+          - 27017/tcp
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand({ping:1}).ok'"
+          --health-interval 5s
+          --health-timeout 4s
+          --health-retries 12
+      redis:
+        image: redis:8.0
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 4s
+          --health-timeout 3s
+          --health-retries 10
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: cowboy-root-fixture
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 18
+      mariadb:
+        image: mariadb:11.4
+        env:
+          MARIADB_ROOT_PASSWORD: cowboy-root-fixture
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd "mariadb-admin ping -h 127.0.0.1"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 18
+      arango:
+        image: arangodb:3.12
+        env:
+          ARANGO_ROOT_PASSWORD: cowboy-root-fixture
+        ports:
+          - 8529/tcp
+        options: >-
+          --health-cmd "arangosh --server.endpoint tcp://127.0.0.1:8529 --server.username root --server.password cowboy-root-fixture --quiet --javascript.execute-string 'print(db._version())'"
+          --health-interval 5s
+          --health-timeout 6s
+          --health-retries 18
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_PASSWORD: cowboy-fixture
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.source }}
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - name: Run Windows data-layer checks
+        env:
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+          MONGOPORT: ${{ job.services.mongo.ports[27017] }}
+          MONGOCONTAINER: ${{ job.services.mongo.id }}
+          REDISPORT: ${{ job.services.redis.ports[6379] }}
+          REDISCONTAINER: ${{ job.services.redis.id }}
+          MYSQLPORT: ${{ job.services.mysql.ports[3306] }}
+          MYSQLCONTAINER: ${{ job.services.mysql.id }}
+          MARIAPORT: ${{ job.services.mariadb.ports[3306] }}
+          MARIACONTAINER: ${{ job.services.mariadb.id }}
+          ARANGOPORT: ${{ job.services.arango.ports[8529] }}
+          ARANGOCONTAINER: ${{ job.services.arango.id }}
+        run: |
+          set -euo pipefail
+          tests=windows/tests
+          docker cp .github/fixtures/mongo.js "$MONGOCONTAINER:/tmp/cowboy-mongo-fixture.js"
+          docker exec "$MONGOCONTAINER" mongosh --quiet -u cowboy_root -p cowboy-root-fixture --authenticationDatabase admin /tmp/cowboy-mongo-fixture.js
+          DBCOWBOY_MONGO_TEST_URI="mongodb://cowboy_reader:cowboy-mongo-fixture@127.0.0.1:$MONGOPORT/cowboy_mongo_fixture" \
+            dotnet run --project $tests/DbCowboy.MongoChecks -c Release -p:RestoreLockedMode=true
+          docker exec "$REDISCONTAINER" redis-cli CONFIG SET requirepass cowboy-redis-fixture-root
+          docker cp .github/fixtures/redis.sh "$REDISCONTAINER:/tmp/cowboy-redis-fixture.sh"
+          docker exec "$REDISCONTAINER" sh /tmp/cowboy-redis-fixture.sh
+          DBCOWBOY_TEST_REDIS_URI="redis://cowboy_reader:cowboy-redis-fixture@127.0.0.1:$REDISPORT/3" \
+            dotnet run --project $tests/DbCowboy.RedisChecks -c Release -p:RestoreLockedMode=true
+          docker cp .github/fixtures/mysql.sql "$MYSQLCONTAINER:/tmp/cowboy-fixture.sql"
+          docker cp .github/fixtures/mysql.sql "$MARIACONTAINER:/tmp/cowboy-fixture.sql"
+          docker exec -e MYSQL_PWD=cowboy-root-fixture "$MYSQLCONTAINER" mysql -uroot -e 'source /tmp/cowboy-fixture.sql'
+          docker exec -e MYSQL_PWD=cowboy-root-fixture "$MARIACONTAINER" mariadb -uroot -e 'source /tmp/cowboy-fixture.sql'
+          docker cp .github/fixtures/mariadb-history.sql "$MARIACONTAINER:/tmp/cowboy-history.sql"
+          docker exec -e MYSQL_PWD=cowboy-root-fixture "$MARIACONTAINER" mariadb -uroot -e 'source /tmp/cowboy-history.sql'
+          docker cp .github/fixtures/mysql-digests.sql "$MYSQLCONTAINER:/tmp/cowboy-digests.sql"
+          docker exec -e MYSQL_PWD=cowboy-root-fixture "$MYSQLCONTAINER" mysql -uroot -e 'source /tmp/cowboy-digests.sql'
+          (
+            export DBCOWBOY_TEST_MYSQL_URI="mysql://cowboy_reader:cowboy-mysql-fixture@127.0.0.1:$MYSQLPORT/cowboy_fixture"
+            export DBCOWBOY_TEST_MYSQL_DIGEST_URI="mysql://cowboy_digest_reader:cowboy-mysql-fixture@127.0.0.1:$MYSQLPORT/cowboy_fixture"
+            dotnet run --project $tests/DbCowboy.MySqlChecks -c Release -p:RestoreLockedMode=true
+          )
+          (
+            export DBCOWBOY_TEST_MYSQL_URI="mariadb://cowboy_reader:cowboy-mysql-fixture@127.0.0.1:$MARIAPORT/cowboy_fixture"
+            export DBCOWBOY_TEST_MYSQL_DIGEST_DISABLED=1 DBCOWBOY_TEST_MARIADB_HISTORY=1
+            export DBCOWBOY_TEST_MARIADB_HISTORY_LIMITED_URI="mariadb://cowboy_history_limited:cowboy-mysql-fixture@127.0.0.1:$MARIAPORT/cowboy_history_visibility"
+            dotnet run --project $tests/DbCowboy.MySqlChecks -c Release -p:RestoreLockedMode=true
+          )
+          docker cp .github/fixtures/arango.js "$ARANGOCONTAINER:/tmp/cowboy-arango-fixture.js"
+          docker exec "$ARANGOCONTAINER" arangosh --server.endpoint tcp://127.0.0.1:8529 --server.username root \
+            --server.password cowboy-root-fixture --quiet --javascript.execute /tmp/cowboy-arango-fixture.js
+          DBCOWBOY_TEST_ARANGO_URI="http://cowboy_reader:cowboy-arango-fixture@127.0.0.1:$ARANGOPORT/cowboy_arango_fixture" \
+            dotnet run --project $tests/DbCowboy.ArangoChecks -c Release
+          export PGPASSWORD=cowboy-fixture
+          psql -h 127.0.0.1 -p "$PGPORT" -U postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE dbcowboy_windows_fixture'
+          DBCOWBOY_CHECK_CONNECTION="Host=127.0.0.1;Port=$PGPORT;Database=dbcowboy_windows_fixture;Username=postgres;Password=cowboy-fixture;SSL Mode=Disable" \
+            dotnet run --project $tests/DbCowboy.Checks -c Release
+      - name: Run Windows Cassandra and ScyllaDB checks
+        run: |
+          set -euo pipefail
+          checks=$(mktemp -d "$RUNNER_TEMP/dbcowboy-cql.XXXXXX")
+          trap 'rm -rf -- "$checks"' EXIT
+          dotnet restore windows/tests/DbCowboy.CqlChecks --locked-mode
+          dotnet build windows/tests/DbCowboy.CqlChecks --configuration Release --no-restore --output "$checks"
+          bash .github/fixtures/check-cql.sh dotnet "$checks/DbCowboy.CqlChecks.dll"
 
   mac:
     needs: version
@@ -350,9 +472,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.version.outputs.source }}
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '10.0.x'
       - run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libadwaita-1-dev libpq-dev libsecret-1-dev libjson-glib-dev libmongoc-dev libhiredis-dev libsqlite3-dev sqlite3 libmysqlclient-dev libcurl4-openssl-dev libuv1-dev libssl-dev zlib1g-dev glib-networking gnome-keyring postgresql-client openssh-client openssh-server xvfb xauth dbus-x11
       - name: Build, package and check
         env:
@@ -377,14 +496,11 @@ jobs:
           docker exec "$MONGOCONTAINER" mongosh --quiet -u cowboy_root -p cowboy-root-fixture --authenticationDatabase admin /tmp/cowboy-mongo-fixture.js
           export DBCOWBOY_TEST_MONGO_URI="mongodb://cowboy_reader:cowboy-mongo-fixture@127.0.0.1:$MONGOPORT/cowboy_mongo_fixture"
           linux/artifacts/dbcowboy --check-mongo
-          DBCOWBOY_MONGO_TEST_URI="$DBCOWBOY_TEST_MONGO_URI" \
-            dotnet run --project windows/tests/DbCowboy.MongoChecks -c Release -p:RestoreLockedMode=true
           docker exec "$REDISCONTAINER" redis-cli CONFIG SET requirepass cowboy-redis-fixture-root
           docker cp .github/fixtures/redis.sh "$REDISCONTAINER:/tmp/cowboy-redis-fixture.sh"
           docker exec "$REDISCONTAINER" sh /tmp/cowboy-redis-fixture.sh
           export DBCOWBOY_TEST_REDIS_URI="redis://cowboy_reader:cowboy-redis-fixture@127.0.0.1:$REDISPORT/3"
           linux/artifacts/dbcowboy --check-redis
-          dotnet run --project windows/tests/DbCowboy.RedisChecks -c Release -p:RestoreLockedMode=true
           sqlite_dir="$(mktemp -d)"
           export DBCOWBOY_TEST_SQLITE_FILE="$sqlite_dir/shipments.db"
           sqlite3 "$DBCOWBOY_TEST_SQLITE_FILE" < .github/fixtures/sqlite.sql
@@ -406,47 +522,35 @@ jobs:
             export DBCOWBOY_TEST_MYSQL_URI="mysql://cowboy_reader:cowboy-mysql-fixture@127.0.0.1:$MYSQLPORT/cowboy_fixture"
             export DBCOWBOY_TEST_MYSQL_DIGEST_URI="mysql://cowboy_digest_reader:cowboy-mysql-fixture@127.0.0.1:$MYSQLPORT/cowboy_fixture"
             linux/artifacts/dbcowboy --check-mysql
-            dotnet run --project windows/tests/DbCowboy.MySqlChecks -c Release -p:RestoreLockedMode=true
           )
           (
             export DBCOWBOY_TEST_MYSQL_URI="mariadb://cowboy_reader:cowboy-mysql-fixture@127.0.0.1:$MARIAPORT/cowboy_fixture"
             export DBCOWBOY_TEST_MYSQL_DIGEST_DISABLED=1 DBCOWBOY_TEST_MARIADB_HISTORY=1
             export DBCOWBOY_TEST_MARIADB_HISTORY_LIMITED_URI="mariadb://cowboy_history_limited:cowboy-mysql-fixture@127.0.0.1:$MARIAPORT/cowboy_history_visibility"
             linux/artifacts/dbcowboy --check-mysql
-            dotnet run --project windows/tests/DbCowboy.MySqlChecks -c Release -p:RestoreLockedMode=true
           )
           docker cp .github/fixtures/arango.js "$ARANGOCONTAINER:/tmp/cowboy-arango-fixture.js"
           docker exec "$ARANGOCONTAINER" arangosh --server.endpoint tcp://127.0.0.1:8529 --server.username root \
             --server.password cowboy-root-fixture --quiet --javascript.execute /tmp/cowboy-arango-fixture.js
           export DBCOWBOY_TEST_ARANGO_URI="http://cowboy_reader:cowboy-arango-fixture@127.0.0.1:$ARANGOPORT/cowboy_arango_fixture"
           linux/artifacts/dbcowboy --check-arango
-          dotnet run --project windows/tests/DbCowboy.ArangoChecks -c Release
-          cat > "$RUNNER_TEMP/check-arango.swift" <<'SWIFT'
-          @main enum ArangoIntegration {
-              static func main() async throws {
-                  try await ArangoWorkspace.check()
-                  print("Swift ArangoDB discovery, graph metadata, filtering and paging passed.")
-              }
-          }
-          SWIFT
-          swiftc -swift-version 5 mac/ArangoWorkspace.swift "$RUNNER_TEMP/check-arango.swift" -o "$RUNNER_TEMP/check-arango"
-          "$RUNNER_TEMP/check-arango"
           export DBCOWBOY_TEST_URL="postgresql://postgres:cowboy-fixture@127.0.0.1:$PGPORT/postgres?sslmode=disable"
           export DBCOWBOY_TEST_PROFILE_PASSWORD=cowboy-fixture
           export DBCOWBOY_TEST_VECTOR=1
           export DBCOWBOY_TEST_INSIGHTS=1
           psql "$DBCOWBOY_TEST_URL" -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET shared_preload_libraries = 'pg_stat_statements'"
           docker restart "$PGCONTAINER"
+          # A restarted service container can come back on a different host port.
+          PGPORT=$(docker port "$PGCONTAINER" 5432/tcp | sed -n 's/^0\.0\.0\.0:\([0-9]*\)$/\1/p' | head -n 1)
+          export DBCOWBOY_TEST_URL="postgresql://postgres:cowboy-fixture@127.0.0.1:$PGPORT/postgres?sslmode=disable"
           for attempt in {1..30}; do
             if pg_isready -h 127.0.0.1 -p "$PGPORT"; then break; fi
             sleep 1
           done
+          pg_isready -h 127.0.0.1 -p "$PGPORT"
           psql "$DBCOWBOY_TEST_URL" -v ON_ERROR_STOP=1 -f .github/fixtures/shipments.sql
           psql "$DBCOWBOY_TEST_URL" -v ON_ERROR_STOP=1 -f .github/fixtures/vector-lab.sql
           psql "$DBCOWBOY_TEST_URL" -v ON_ERROR_STOP=1 -f .github/fixtures/extension-insights.sql
-          psql "$DBCOWBOY_TEST_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE dbcowboy_windows_fixture'
-          DBCOWBOY_CHECK_CONNECTION="Host=127.0.0.1;Port=$PGPORT;Database=dbcowboy_windows_fixture;Username=postgres;Password=cowboy-fixture;SSL Mode=Disable" \
-            dotnet run --project windows/tests/DbCowboy.Checks -c Release
           keyring_dir="$(mktemp -d)"
           trap 'if [[ -f "$keyring_dir/sshd.pid" ]]; then sudo kill "$(cat "$keyring_dir/sshd.pid")" || true; fi; rm -rf -- "$keyring_dir"' EXIT
           docker exec "$PGCONTAINER" sh -ec '
@@ -479,7 +583,6 @@ jobs:
             printf %s cowboy-keyring-fixture | gnome-keyring-daemon --unlock --components=secrets
             linux/artifacts/dbcowboy --check
           '
-          bash .github/fixtures/check-swift-postgres.sh
           packaged=$(mktemp -d "$RUNNER_TEMP/dbcowboy-deb.XXXXXX")
           dpkg-deb --extract linux/artifacts/DbCowboy-linux-amd64.deb "$packaged"
           DBCOWBOY_STARTUP_ARANGO_URI="$DBCOWBOY_TEST_ARANGO_URI" \
@@ -504,23 +607,15 @@ jobs:
             --mount "type=bind,src=$PWD/.github/fixtures/check-debian-package.sh,dst=/fixture/check-debian-package.sh,readonly" \
             --mount "type=bind,src=$PWD/linux/artifacts/launcher-icons,dst=/fixture/launcher-icons,readonly" \
             ubuntu:24.04 bash /fixture/check-debian-package.sh /fixture/DbCowboy-linux-amd64.deb "$VERSION" /fixture/launcher-icons
-      - name: Verify Cassandra and ScyllaDB across all three data layers
+      - name: Run Cassandra and ScyllaDB fixture checks
         run: |
           set -euo pipefail
-          cql_checks=$(mktemp -d "$RUNNER_TEMP/dbcowboy-cql.XXXXXX")
-          trap 'rm -rf -- "$cql_checks"' EXIT
-          project=windows/tests/DbCowboy.CqlChecks
-          dotnet restore "$project" --locked-mode
-          dotnet build "$project" --configuration Release --no-restore --output "$cql_checks/dotnet"
-          bash .github/fixtures/build-swift-cql-check.sh linux/artifacts "$cql_checks/swift"
           bash .github/fixtures/check-cql.sh bash -ec '
             "$1" --check-cql
-            "$2"
-            dotnet "$3"
             export DBCOWBOY_STARTUP_CQL_URI="$DBCOWBOY_TEST_CQL_URI"
             unset DBCOWBOY_TEST_URL
             GTK_A11Y=none GSK_RENDERER=cairo G_DEBUG=fatal-criticals xvfb-run -a dbus-run-session -- "$1" --startup-check
-          ' cql-clients linux/artifacts/dbcowboy "$cql_checks/swift/check-swift-cql" "$cql_checks/dotnet/DbCowboy.CqlChecks.dll"
+          ' linux-checks linux/artifacts/dbcowboy
       - uses: actions/upload-artifact@v4
         with:
           name: linux

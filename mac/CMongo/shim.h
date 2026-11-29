@@ -10,15 +10,22 @@ static inline void cowboy_bson_destroy(void *document) { bson_destroy(document);
 static inline uint32_t cowboy_bson_size(const void *document) { return ((const bson_t *)document)->len; }
 static inline char *cowboy_bson_json(const void *document) { return bson_as_canonical_extended_json(document, NULL); }
 
+// aligned_alloc (behind bson_aligned_alloc0) fails on macOS unless the size is a multiple of the alignment.
+static inline bson_iter_t *cowboy_bson_iter_alloc(void) {
+    const size_t alignment = BSON_ALIGNOF(bson_iter_t);
+    const size_t size = (sizeof(bson_iter_t) + alignment - 1) / alignment * alignment;
+    return bson_aligned_alloc0(alignment, size);
+}
+
 static inline void *cowboy_bson_iterator(const void *document) {
-    bson_iter_t *iter = bson_aligned_alloc0(BSON_ALIGNOF(bson_iter_t), sizeof(bson_iter_t));
+    bson_iter_t *iter = cowboy_bson_iter_alloc();
     if (bson_iter_init(iter, document)) return iter;
     bson_free(iter);
     return NULL;
 }
 
 static inline void *cowboy_bson_children(const void *parent) {
-    bson_iter_t *iter = bson_aligned_alloc0(BSON_ALIGNOF(bson_iter_t), sizeof(bson_iter_t));
+    bson_iter_t *iter = cowboy_bson_iter_alloc();
     if (bson_iter_recurse(parent, iter)) return iter;
     bson_free(iter);
     return NULL;

@@ -26,4 +26,4 @@
 
 No PostgreSQL server, pgvector extension binaries or browser runtime is bundled. The Docker images used by the checks are separate from application delivery.
 
-- Manrope variable font: Copyright 2018 The Manrope Project Authors, SIL Open Font License 1.1. Bundled license: Assets/LICENSE-Manrope.txt. Identity wordmarks are outlined exports.
+- Manrope variable font: Copyright 2018 The Manrope Project Authors, SIL Open Font License 1.1. Bundled with all three editions; each ships the license beside the font (Windows `Assets/LICENSE-Manrope.txt`, macOS `Resources/ThirdParty/Manrope/OFL.txt`, Linux `share/doc/dbcowboy/manrope`).
