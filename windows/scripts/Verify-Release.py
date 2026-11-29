@@ -18,7 +18,7 @@ REQUIRED = ['DbCowboy.exe', 'DbCowboy.dll', 'DbCowboy.pri', 'App.xbf', 'README.m
             'MongoDB.Driver.dll', 'MongoDB.Bson.dll', 'StackExchange.Redis.dll', 'Microsoft.Data.Sqlite.dll', 'e_sqlite3.dll',
             'MySqlConnector.dll', 'Cassandra.dll',
             'Assets/Rowdy.ico', 'Assets/DbCowboy.ico', 'Assets/Manrope.ttf']
-POSES = ('01-welcome', '02-choose-engine', '03-connect', '04-find-object', '05-vector-exploration',
+POSES = ('01-welcome', '03-connect', '04-find-object', '05-vector-exploration',
          '06-review-changes', '07-empty-search', '10-offline')
 # Profile data, the WebView2 libraries, the Windows AI and ML components of the full Windows App SDK
 # package (the app references only the components it uses) and debug symbols.

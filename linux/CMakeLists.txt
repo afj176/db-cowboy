@@ -46,13 +46,12 @@ set(rowdy_manifest "${CMAKE_CURRENT_SOURCE_DIR}/rowdy.gresource.xml")
 set(rowdy_assets "${CMAKE_CURRENT_SOURCE_DIR}/../mascots")
 set(rowdy_resource "${CMAKE_CURRENT_BINARY_DIR}/rowdy-resources.c")
 file(GLOB rowdy_sources CONFIGURE_DEPENDS "${rowdy_assets}/*.png")
-list(APPEND rowdy_sources "${CMAKE_CURRENT_SOURCE_DIR}/../designs/rowdy-review.png")
 # Manrope (SIL Open Font License 1.1) is shared with the Windows edition; the app registers it at startup.
 set(font_assets "${CMAKE_CURRENT_SOURCE_DIR}/../windows/src/DbCowboy/Assets")
 list(APPEND rowdy_sources "${font_assets}/Manrope.ttf" "${font_assets}/LICENSE-Manrope.txt")
 add_custom_command(OUTPUT "${rowdy_resource}"
     COMMAND "${GLIB_COMPILE_RESOURCES}" "${rowdy_manifest}" --sourcedir "${rowdy_assets}"
-        --sourcedir "${CMAKE_CURRENT_SOURCE_DIR}/../designs" --sourcedir "${font_assets}"
+        --sourcedir "${font_assets}"
         --generate-source --target "${rowdy_resource}"
     DEPENDS "${rowdy_manifest}" ${rowdy_sources}
     VERBATIM)
@@ -69,7 +68,7 @@ install(FILES com.dbcowboy.App.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/appl
 
 add_executable(dbcowboy-package-icon EXCLUDE_FROM_ALL package_icon.c)
 target_link_libraries(dbcowboy-package-icon PRIVATE PkgConfig::PIXBUF)
-set(rowdy_icon "${CMAKE_CURRENT_SOURCE_DIR}/../designs/rowdy-review.png")
+set(rowdy_icon "${CMAKE_CURRENT_SOURCE_DIR}/../mascots/rowdy-review.png")
 foreach(size IN ITEMS 48 128 256 512)
     set(launcher_icon "${CMAKE_CURRENT_BINARY_DIR}/launcher-icons/${size}.png")
     add_custom_command(OUTPUT "${launcher_icon}"

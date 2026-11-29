@@ -130,7 +130,7 @@ jobs:
           test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$VERSION"
           test "$(plutil -extract CFBundleIconFile raw "$app/Contents/Info.plist")" = Rowdy
           test -s "$app/Contents/Resources/Rowdy.icns"
-          cmp designs/rowdy-review.png "$app/Contents/Resources/Rowdy.png"
+          cmp mascots/rowdy-review.png "$app/Contents/Resources/Rowdy.png"
           for pose in mascots/0[1-7]-*.png mascots/10-offline.png; do
             cmp "$pose" "$app/Contents/Resources/Rowdy/${pose##*/}"
           done
@@ -476,7 +476,7 @@ jobs:
           for pose in $(grep -o '[0-9][0-9]-[a-z-]*\.png' linux/rowdy.gresource.xml); do
             gresource extract "$packaged/usr/bin/dbcowboy" "/com/dbcowboy/App/Rowdy/$pose" | cmp "mascots/$pose" -
           done
-          gresource extract "$packaged/usr/bin/dbcowboy" /com/dbcowboy/App/Rowdy/rowdy-review.png | cmp designs/rowdy-review.png -
+          gresource extract "$packaged/usr/bin/dbcowboy" /com/dbcowboy/App/Rowdy/rowdy-review.png | cmp mascots/rowdy-review.png -
       - name: Verify installed Linux package
         run: |
           set -euo pipefail

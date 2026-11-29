@@ -14,7 +14,7 @@ struct RowdyArt: View {
     }
 }
 
-/// The app icon (designs/rowdy-review.png), shown at the top of the connection rail.
+/// The app icon (mascots/rowdy-review.png), shown at the top of the connection rail.
 struct RowdyIcon: View {
     let size: CGFloat
 

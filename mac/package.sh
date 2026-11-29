@@ -43,9 +43,9 @@ swiftc -swift-version 5 -O -parse-as-library \
     "$root/mac/ExtensionWorkbench.swift" "$root/mac/ExtensionDiagnosticsView.swift" "$root/mac/SshConfiguration.swift" "$root/mac/EngineConnections.swift" "$root/mac/EngineChrome.swift" "$root/mac/NewConnection.swift" "$root/mac/DBCowboy.swift" \
     -o "$contents/MacOS/DbCowboy"
 
-cp "$root/designs/rowdy-review.png" "$contents/Resources/Rowdy.png"
+cp "$root/mascots/rowdy-review.png" "$contents/Resources/Rowdy.png"
 mkdir "$contents/Resources/Rowdy"
-for pose in 01-welcome 02-choose-engine 03-connect 04-find-object 05-vector-exploration 06-review-changes 07-empty-search 10-offline; do
+for pose in 01-welcome 03-connect 04-find-object 05-vector-exploration 06-review-changes 07-empty-search 10-offline; do
     cp "$root/mascots/$pose.png" "$contents/Resources/Rowdy/"
 done
 cp "$root/data/postgresql-extensions.json" "$contents/Resources/postgresql-extensions.json"
