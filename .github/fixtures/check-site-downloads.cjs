@@ -16,11 +16,12 @@ const linux = "DbCowboy-linux-amd64.deb";
 const checksums = "SHA256SUMS.txt";
 const packages = [windows, mac, linux, portable, checksums];
 
-for (const design of ["postgres", "mongo", "redis", "comparison"]) {
-  const preview = `assets/survey-${design}.png`;
-  assert.ok(html.includes(`href="${preview}"`), `The gallery must link to ${preview}`);
-  assert.ok(fs.readFileSync(path.join(site, preview)).equals(
-    fs.readFileSync(path.join(site, "../designs", `${design}.png`))), `The gallery must use the approved ${design} design`);
+// Every local file the page references must ship with the site.
+for (const [, reference] of html.matchAll(/(?:src|href|srcset)="((?:assets\/)[^"#?]+)"/g)) {
+  assert.ok(fs.existsSync(path.join(site, reference)), `The page references ${reference}, which is missing from site/`);
+}
+for (const shot of ["shot-table", "shot-table-dark", "shot-query", "shot-mongo", "shot-connect", "shot-redis-dark"]) {
+  assert.ok(html.includes(`assets/${shot}.png`), `The page must show the ${shot} screenshot`);
 }
 
 function release(version, names = packages, flags = {}) {

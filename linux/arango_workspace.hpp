@@ -160,7 +160,7 @@ public:
 
     const std::string& name() const { return identity; }
 
-    // Saved connections (docs/engine-connections.md): split with this class's own URI parser.
+    // Saved connections (README, Saved connections): split with this class's own URI parser.
     static SplitAddress splitPassword(const std::string& address) {
         const ArangoWorkspace parsed(address);
         return EngineUri::split(address);

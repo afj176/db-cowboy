@@ -4,9 +4,8 @@ import UniformTypeIdentifiers
 
 struct MySqlView: View {
     private let startup: EngineStartupProbe?
-    private let close: (() -> Void)?
-    @Environment(\.dismiss) private var dismiss
     @State private var endpoint = ""
+    @State private var objectSearch = ""
     @State private var editingConnection = false
     @Binding private var session: MySqlWorkspace?
     @Binding private var overview: MySqlWorkspace.Overview?
@@ -40,9 +39,8 @@ struct MySqlView: View {
         var operation: Task<Void, Never>?
     }
 
-    init(state: Binding<WorkspaceState>, startup: EngineStartupProbe? = nil, close: (() -> Void)? = nil) {
+    init(state: Binding<WorkspaceState>, startup: EngineStartupProbe? = nil) {
         self.startup = startup
-        self.close = close
         _session = state.session
         _overview = state.overview
         _selected = state.selected
@@ -60,30 +58,18 @@ struct MySqlView: View {
     }
 
     var body: some View {
-        Group {
-            if let session {
-                HSplitView {
-                    explorer(session).frame(minWidth: 190, idealWidth: 222, maxWidth: 340).disabled(operation != nil)
-                    VStack(alignment: .leading, spacing: 0) {
-                        pageHeader
-                        DisclosureGroup("Use another URI", isExpanded: $editingConnection) {
-                            connectionForm(switching: true).padding(.top, 8)
-                        }.padding(.horizontal, 26).padding(.vertical, 6).disabled(operation != nil)
-                        workbench(session).disabled(operation != nil)
-                        statusLine
-                    }.frame(minWidth: 600)
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 0) {
-                    pageHeader
-                    VStack(spacing: 18) {
-                        RowdyArt(pose: "03-connect", size: 96)
-                        connectionForm(switching: false).frame(maxWidth: 480).disabled(operation != nil)
-                    }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
-                    statusLine
+        HStack(spacing: 0) {
+            sidebar
+            EngineMain(tabs: tabs) {
+                if let session {
+                    workbench(session).disabled(operation != nil)
+                } else {
+                    EngineConnectPane(engine: .mysql) { connectionForm(switching: false) }
                 }
             }
-        }.frame(minWidth: 830, minHeight: 610)
+            if session != nil, let relation { inspector(relation) }
+        }
+        .frame(minWidth: 830, minHeight: 600)
             .onDisappear { operation?.cancel() }
             .task { @MainActor in
                 if let startup { await startup.run { try await verifyStartup(startup) } }
@@ -96,30 +82,26 @@ struct MySqlView: View {
         return identity.split(separator: "/").last.map(String.init) ?? identity
     }
 
-    private var pageHeader: some View {
-        EnginePageHeader(engine: (overview?.engine ?? "MySQL and MariaDB"), path: selected == nil ? [] : [sessionName ?? ""],
-                         title: selected ?? sessionName ?? (overview?.engine ?? "MySQL and MariaDB"),
-                         badge: headerBadge, closeShortcut: operation == nil, close: leave) {
-            EngineConnectionMenu(engine: .mysql, draft: endpoint, connected: session != nil, busy: operation != nil,
-                                 report: { status = $0 }, open: { endpoint = $0; connect() })
-            Label("Read-only", systemImage: "lock").font(.callout.weight(.semibold))
+    private var productName: String { overview?.engine ?? "MySQL and MariaDB" }
+
+    private var sidebar: some View {
+        EngineSidebar(engine: .mysql, connected: session != nil, fallback: sessionName ?? productName,
+                      detail: session.map { "\(productName) · \($0.identity)" } ?? "", busy: operation != nil, draft: endpoint,
+                      switching: $editingConnection, switchForm: AnyView(connectionForm(switching: true)),
+                      report: { status = $0 }, open: { endpoint = $0; connect() }, disconnect: disconnect) {
+            if let session { explorer(session).disabled(operation != nil) }
         }
     }
 
-    private var statusLine: some View {
-        HStack {
-            if operation != nil { ProgressView().controlSize(.small) }
-            Text(status).textSelection(.enabled)
-            Spacer()
-            if operation != nil {
-                Button("Cancel") { operation?.cancel() }.keyboardShortcut(.cancelAction)
-            }
-        }.engineNote()
-    }
-
-    private func leave() {
-        operation?.cancel()
-        if let close { close() } else { dismiss() }
+    private var tabs: [TrailTab] {
+        if let relation {
+            return [TrailTab(id: "relation", title: relation.name, systemImage: relation.kind == "VIEW" ? "eye" : "tablecells",
+                             active: true, select: {}, close: { selected = nil; clearResult() })]
+        }
+        if session != nil {
+            return [TrailTab(id: "database", title: sessionName ?? productName, systemImage: "cylinder", active: true, select: {})]
+        }
+        return [TrailTab(id: "connect", title: "Connect", systemImage: "bolt.horizontal", active: true, select: {})]
     }
 
     private var relation: MySqlWorkspace.Relation? { overview?.relations.first { $0.id == selected } }
@@ -139,24 +121,82 @@ struct MySqlView: View {
     private var canGoPrevious: Bool { paging && page > 0 }
     private var canGoNext: Bool { paging && output.truncated }
 
+    private enum ObjectView: Hashable { case rows, columns, indexes, foreignKeys, history }
+
+    /// The object view shown by the current result, from its heading; nil for query results and digests.
+    private var currentView: ObjectView? {
+        guard let relation, heading.hasPrefix(relation.name + " · ") else { return nil }
+        let suffix = heading.dropFirst(relation.name.count + 3)
+        if suffix.hasPrefix("Page") { return .rows }
+        if suffix == "Columns" { return .columns }
+        if suffix == "Indexes" { return .indexes }
+        if suffix == "Foreign keys" { return .foreignKeys }
+        if suffix == "Version history" { return .history }
+        return nil
+    }
+
+    private var objectSegments: [TrailSegment<ObjectView?>] {
+        var segments = [TrailSegment("Rows", Optional(ObjectView.rows)), TrailSegment("Structure", Optional(ObjectView.columns))]
+        if relation?.hasTableMetadata == true {
+            segments.append(TrailSegment("Indexes", Optional(ObjectView.indexes)))
+            segments.append(TrailSegment("Foreign keys", Optional(ObjectView.foreignKeys)))
+        }
+        if relation?.hasVersionHistory == true {
+            segments.append(TrailSegment("Version history", Optional(ObjectView.history)))
+        }
+        return segments
+    }
+
+    private func show(_ view: ObjectView, in session: MySqlWorkspace) {
+        switch view {
+        case .rows: readTable(session, target: 0, structure: false)
+        case .columns: readTable(session, target: 0, structure: true)
+        case .indexes: indexes(session)
+        case .foreignKeys: foreignKeys(session)
+        case .history:
+            if let relation { history(session, relation: relation) }
+        }
+    }
+
     private func explorer(_ session: MySqlWorkspace) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                EngineSectionCaption("Tables and views")
-                Spacer()
+        let items = (overview?.relations ?? []).filter {
+            objectSearch.isEmpty || $0.name.localizedCaseInsensitiveContains(objectSearch)
+        }
+        let tables = items.filter { $0.kind != "VIEW" }
+        let views = items.filter { $0.kind == "VIEW" }
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .bottom, spacing: 4) {
+                TrailFindField(label: "Find", prompt: "Tables and views…", text: $objectSearch)
                 Button { refresh(session) } label: { Image(systemName: "arrow.clockwise") }
                     .buttonStyle(.borderless).help("Refresh schema").accessibilityLabel("Refresh schema")
-            }.padding(.top, 10)
-            List(overview?.relations ?? [], selection: Binding(
-                get: { selected }, set: { selectRelation($0, session: session) }
-            )) { item in
-                VStack(alignment: .leading) {
-                    Text(item.name).fontWeight(item.id == selected ? .semibold : .regular).lineLimit(1)
-                    Text(item.engine.isEmpty ? item.kind.capitalized : item.engine).font(.caption).foregroundStyle(.secondary)
-                }.tag(item.id)
-            }.scrollContentBackground(.hidden)
-            Button("Disconnect", action: disconnect)
-        }.padding(14).engineSidebar()
+                    .padding(.bottom, 14).padding(.trailing, 10)
+            }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 1) {
+                    if !tables.isEmpty {
+                        TrailGroupHeader(title: "\(sessionName ?? "Database") · Tables", count: tables.count, first: true)
+                        ForEach(tables) { item in
+                            TrailSidebarRow(title: item.name, detail: item.engine.isEmpty ? nil : item.engine,
+                                            selected: item.id == selected) { selectRelation(item.id, session: session) }
+                        }
+                    }
+                    if !views.isEmpty {
+                        TrailGroupHeader(title: "Views", count: views.count, first: tables.isEmpty)
+                        ForEach(views) { item in
+                            TrailSidebarRow(title: item.name, selected: item.id == selected) { selectRelation(item.id, session: session) }
+                        }
+                    }
+                }
+                .padding(8)
+            }
+            HStack(spacing: 8) {
+                Button("Statement digests") { digests(session) }
+            }
+            .buttonStyle(.trail)
+            .controlSize(.small)
+            .padding(.horizontal, 10)
+            .padding(.bottom, 8)
+        }
     }
 
     private func selectRelation(_ value: String?, session: MySqlWorkspace) {
@@ -168,61 +208,71 @@ struct MySqlView: View {
         }
     }
 
-    private func workbench(_ session: MySqlWorkspace) -> some View {
-        HStack(spacing: 0) {
-            workbenchContent(session).padding(.horizontal, 26).padding(.vertical, 8)
-            if let relation {
-                EngineInspector(relation.kind == "VIEW" ? "View inspector" : "Table inspector", title: relation.name, facts: [
-                    EngineFact("Kind", Self.kindTitle(relation.kind)),
-                    EngineFact("Storage engine", relation.engine.isEmpty ? "None" : relation.engine),
-                    EngineFact("Columns in this read", output.columns.count.formatted()),
-                    EngineFact("Rows in this read", output.rows.count.formatted() + (output.truncated ? "+" : ""))
-                ], writeActions: ["Insert row", "Update row", "Delete row"])
-            }
-        }
+    private func inspector(_ relation: MySqlWorkspace.Relation) -> some View {
+        EngineInspector(engine: .mysql, relation.kind == "VIEW" ? "View" : "Table", title: relation.name, facts: [
+            EngineFact("Kind", Self.kindTitle(relation.kind)),
+            EngineFact("Storage engine", relation.engine.isEmpty ? "None" : relation.engine),
+            EngineFact("Columns in this read", output.columns.count.formatted()),
+            EngineFact("Rows in this read", output.rows.count.formatted() + (output.truncated ? "+" : ""))
+        ])
     }
 
-    private func workbenchContent(_ session: MySqlWorkspace) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Button("Rows") { readTable(session, target: 0, structure: false) }
-                Button("Columns") { readTable(session, target: 0, structure: true) }
-                Button("Indexes") { indexes(session) }.disabled(relation?.hasTableMetadata != true)
-                Button("Foreign keys") { foreignKeys(session) }.disabled(relation?.hasTableMetadata != true)
-                if let relation, relation.hasVersionHistory {
-                    Button("Version history") { history(session, relation: relation) }
+    private func workbench(_ session: MySqlWorkspace) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            TrailObjectHeader(path: relation == nil ? productName : (sessionName ?? productName),
+                              title: relation?.name ?? sessionName ?? productName, type: headerBadge,
+                              meta: relation == nil ? nil : "\(output.rows.count)\(output.truncated ? "+" : "") rows in this read") {
+                EngineReadOnlyPill(engine: .mysql)
+            }
+            TrailViewBar {
+                if relation != nil {
+                    TrailSegmented("Table view", selection: Binding(get: { currentView }, set: { view in
+                        if let view { show(view, in: session) }
+                    }), segments: objectSegments)
                 }
-            }.buttonStyle(.surveyTool).disabled(relation == nil)
-            EngineSectionCaption("SQL query").padding(.top, 6)
-            TextEditor(text: $sql).font(.system(.body, design: .monospaced)).frame(height: 80)
-                .border(Color.secondary.opacity(0.25)).accessibilityLabel("SQL query")
-            HStack {
-                Group {
-                    Button("Run") { query(session, plan: false) }.keyboardShortcut(.return, modifiers: .command)
-                    Button("Explain plan") { query(session, plan: true) }
-                }.disabled(sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                Button("Statement digests") { digests(session) }
-            }.buttonStyle(.surveyTool)
-            Divider()
-            HStack {
-                Text(heading).font(.headline)
-                Spacer()
-                Button("Previous page") { readTable(session, target: page - 1, structure: false) }.disabled(!canGoPrevious)
-                Button("Next page") { readTable(session, target: page + 1, structure: false) }.disabled(!canGoNext)
+            } tools: {
+                Button { readTable(session, target: page - 1, structure: false) } label: { Image(systemName: "chevron.left") }
+                    .accessibilityLabel("Previous page").help("Previous page").disabled(!canGoPrevious)
+                Button { readTable(session, target: page + 1, structure: false) } label: { Image(systemName: "chevron.right") }
+                    .accessibilityLabel("Next page").help("Next page").disabled(!canGoNext)
                 Button("Copy CSV", action: copyResults).disabled(output.columns.isEmpty)
                 Menu("Export") {
                     Button("CSV") { export(as: .commaSeparatedText) }
                     Button("JSON") { export(as: .json) }
-                }.disabled(output.columns.isEmpty)
+                }.trailMenu().disabled(output.columns.isEmpty)
             }
-            SqlResultTable(output: output, options: $gridOptions)
-            if let historySnapshot { comparison(historySnapshot) }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            TrailCaps("SQL query")
+                            Spacer()
+                            Button("Run") { query(session, plan: false) }.keyboardShortcut(.return, modifiers: .command)
+                                .buttonStyle(.trailPrimary)
+                            Button("Explain plan") { query(session, plan: true) }.buttonStyle(.trail)
+                        }
+                        .disabled(sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        TextEditor(text: $sql).font(.trailMono(12.5)).frame(height: 76)
+                            .scrollContentBackground(.hidden).padding(6).trailPanel()
+                            .accessibilityLabel("SQL query")
+                    }
+                    TrailCaps(heading)
+                    SqlResultTable(output: output, options: $gridOptions)
+                        .frame(minHeight: 260)
+                        .padding(8)
+                        .trailPanel()
+                    if let historySnapshot { comparison(historySnapshot) }
+                }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 12)
+            }
         }
     }
 
     private func comparison(_ history: MySqlWorkspace.History) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Row comparison").font(.headline)
+            TrailCaps("Row comparison")
+
             if history.pairs.isEmpty {
                 Text("No adjacent versions of the same row in this preview.").foregroundStyle(.secondary)
             } else {

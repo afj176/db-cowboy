@@ -125,6 +125,7 @@ class ArangoView : public EnginePage {
         fieldUsed.reset();
         set(heading, "Documents");
         showDocuments({});
+        announceObject({});
     }
 
     void showCollections(std::vector<ArangoWorkspace::Collection> data) {
@@ -164,6 +165,8 @@ class ArangoView : public EnginePage {
         page = target;
         showDocuments(std::move(result));
         set(heading, entry.name + (entry.edge ? " · Edges" : " · Documents") + " · Page " + std::to_string(page + 1));
+        if (session) announceObject({session->name(), entry.name, entry.edge ? "Edge collection" : "Collection",
+            std::to_string(preview.documents.size()) + " documents · page " + std::to_string(page + 1)});
         set(notice, std::to_string(preview.documents.size()) + " documents on this page" +
             (preview.more ? " · More documents available" : ""));
     }
@@ -308,6 +311,7 @@ class ArangoView : public EnginePage {
         if (chosen.edges.empty() && chosen.orphanCollections.empty())
             gtk_box_append(GTK_BOX(graphContent), caption("No collections are declared for this graph."));
         set(heading, chosen.name + " · Named graph");
+        if (session) announceObject({session->name(), chosen.name, "Graph", ""});
         controls();
     }
 
@@ -440,18 +444,8 @@ public:
     }
 
     void show() {
-        auto layout = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
-        for (auto side : {gtk_widget_set_margin_top, gtk_widget_set_margin_bottom, gtk_widget_set_margin_start, gtk_widget_set_margin_end})
-            side(layout, 16);
-        auto header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-        auto title = caption("ArangoDB");
-        gtk_widget_add_css_class(title, "title-2");
-        gtk_box_append(GTK_BOX(header), title);
+        // Connection controls; the shell shows them from the sidebar's connection menu.
         identity = caption("Disconnected");
-        gtk_widget_set_hexpand(identity, true);
-        gtk_box_append(GTK_BOX(header), identity);
-        gtk_box_append(GTK_BOX(header), caption("Read-only"));
-        gtk_box_append(GTK_BOX(layout), header);
         auto connection = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         address = gtk_password_entry_new();
         g_object_set(address, "placeholder-text", "http://user@localhost:8529/warehouse", nullptr);
@@ -471,23 +465,24 @@ public:
             view->controls();
         }));
         cancel = button(connection, "Cancel", G_CALLBACK(+[](ArangoView* view) { g_cancellable_cancel(view->operation.get()); }));
-        gtk_box_append(GTK_BOX(layout), connection);
+        cancelButton = cancel;
+        auto area = connectionArea(identity, connection);
         attachSavedConnections("arango", {ArangoWorkspace::splitPassword, ArangoWorkspace::withPassword, ArangoWorkspace::signsIn},
             [this](const std::string& value) { connectAddress(value); },
-            [this] { return text(address); }, connection, header);
+            [this] { return text(address); }, connection);
         notice = caption("Enter an ArangoDB connection URI.");
         gtk_label_set_ellipsize(GTK_LABEL(notice), PANGO_ELLIPSIZE_NONE);
         gtk_label_set_wrap(GTK_LABEL(notice), true);
-        gtk_box_append(GTK_BOX(layout), notice);
-        auto split = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
-        gtk_paned_set_position(GTK_PANED(split), 240);
-        gtk_widget_set_vexpand(split, true);
-        auto explorer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-        {
-            auto section = caption("Collections");
-            gtk_widget_add_css_class(section, "survey-caps");
-            gtk_box_append(GTK_BOX(explorer), section);
-        }
+        gtk_box_append(GTK_BOX(area), notice);
+        adoptNotice(notice);
+
+        // Sidebar: collections, then named graphs.
+        auto explorer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+        gtk_widget_add_css_class(explorer, "sidebar-objects");
+        gtk_box_append(GTK_BOX(explorer), capsLabel("Collections"));
+        collections = gtk_list_box_new();
+        gtk_widget_add_css_class(collections, "object-list");
+        gtk_box_append(GTK_BOX(explorer), scroll(collections, 125));
         refresh = button(explorer, "Refresh collections", G_CALLBACK(+[](ArangoView* view) {
             if (!view->session) return;
             auto result = std::make_shared<std::vector<ArangoWorkspace::Collection>>();
@@ -495,9 +490,11 @@ public:
                 *result = session->collections(cancel);
             }, [view, result] { view->showCollections(std::move(*result)); });
         }));
-        collections = gtk_list_box_new();
-        gtk_box_append(GTK_BOX(explorer), scroll(collections, 125));
-        gtk_box_append(GTK_BOX(explorer), caption("Graphs"));
+        gtk_widget_add_css_class(refresh, "flat");
+        gtk_box_append(GTK_BOX(explorer), capsLabel("Graphs"));
+        graphs = gtk_list_box_new();
+        gtk_widget_add_css_class(graphs, "object-list");
+        gtk_box_append(GTK_BOX(explorer), scroll(graphs, 96));
         loadGraphs = button(explorer, "Load graphs", G_CALLBACK(+[](ArangoView* view) {
             if (!view->session) return;
             auto result = std::make_shared<std::vector<ArangoWorkspace::Graph>>();
@@ -521,12 +518,14 @@ public:
                 set(view->notice, std::to_string(view->graphEntries.size()) + " named graphs");
             });
         }));
-        graphs = gtk_list_box_new();
-        gtk_box_append(GTK_BOX(explorer), scroll(graphs, 96));
-        gtk_paned_set_start_child(GTK_PANED(split), explorer);
-        auto details = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-        gtk_widget_set_margin_start(details, 12);
+        gtk_widget_add_css_class(loadGraphs, "flat");
+        sidebarRoot = explorer;
+
+        // Content: the filter row, documents, the selected document; or a named graph.
+        auto details = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+        gtk_widget_add_css_class(details, "engine-content");
         heading = caption("Documents");
+        gtk_widget_add_css_class(heading, "fact-caption");
         gtk_box_append(GTK_BOX(details), heading);
         documentPanel = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
         auto tools = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
@@ -534,9 +533,12 @@ public:
         filter = gtk_entry_new();
         gtk_entry_set_placeholder_text(GTK_ENTRY(field), "Filter field");
         gtk_entry_set_placeholder_text(GTK_ENTRY(filter), "JSON value");
+        gtk_widget_add_css_class(filter, "mono");
+        gtk_widget_set_hexpand(filter, true);
         gtk_box_append(GTK_BOX(tools), field);
         gtk_box_append(GTK_BOX(tools), filter);
         browse = button(tools, "Browse", G_CALLBACK(+[](ArangoView* view) { view->read(0); }));
+        gtk_widget_add_css_class(browse, "suggested-action");
         gtk_box_append(GTK_BOX(documentPanel), tools);
         auto paging = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         previous = button(paging, "Previous page", G_CALLBACK(+[](ArangoView* view) {
@@ -551,26 +553,39 @@ public:
             gdk_clipboard_set_text(gtk_widget_get_clipboard(GTK_WIDGET(view->window)), view->preview.documents.at(index).json.c_str());
             set(view->notice, "Document copied.");
         }));
+        for (auto tool : {previous, next, copy}) gtk_widget_add_css_class(tool, "tool");
         gtk_box_append(GTK_BOX(documentPanel), paging);
         previousRead = caption("Previous read · Browse to apply the edited filter.");
-        gtk_widget_add_css_class(previousRead, "dim-label");
+        gtk_widget_add_css_class(previousRead, "note");
         gtk_label_set_wrap(GTK_LABEL(previousRead), true);
         gtk_box_append(GTK_BOX(documentPanel), previousRead);
+        auto split = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+        gtk_widget_add_css_class(split, "card-table");
+        gtk_widget_set_vexpand(split, true);
         documents = gtk_list_box_new();
-        gtk_box_append(GTK_BOX(documentPanel), scroll(documents, 120));
+        gtk_widget_add_css_class(documents, "document-list");
+        auto documentScroll = scroll(documents, 120);
+        gtk_widget_set_size_request(documentScroll, 300, -1);
+        gtk_widget_add_css_class(documentScroll, "document-column");
+        gtk_box_append(GTK_BOX(split), documentScroll);
+        auto documentDetail = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+        gtk_widget_set_hexpand(documentDetail, true);
         edgeEndpoints = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
         gtk_widget_set_visible(edgeEndpoints, false);
-        gtk_box_append(GTK_BOX(documentPanel), edgeEndpoints);
+        gtk_box_append(GTK_BOX(documentDetail), edgeEndpoints);
         inspector = gtk_text_view_new();
         gtk_text_view_set_editable(GTK_TEXT_VIEW(inspector), false);
         gtk_text_view_set_monospace(GTK_TEXT_VIEW(inspector), true);
-        gtk_box_append(GTK_BOX(documentPanel), scroll(inspector, 180));
+        gtk_widget_add_css_class(inspector, "field-tree");
+        gtk_box_append(GTK_BOX(documentDetail), scroll(inspector, 180));
+        gtk_box_append(GTK_BOX(split), documentDetail);
+        gtk_box_append(GTK_BOX(documentPanel), split);
+        gtk_widget_set_vexpand(documentPanel, true);
         gtk_box_append(GTK_BOX(details), documentPanel);
         graphContent = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
         graphPanel = scroll(graphContent, 120);
         gtk_box_append(GTK_BOX(details), graphPanel);
-        gtk_paned_set_end_child(GTK_PANED(split), details);
-        gtk_box_append(GTK_BOX(layout), split);
+        auto layout = details;
         for (auto entry : {address, field, filter})
             g_signal_connect_swapped(entry, "changed", G_CALLBACK(+[](ArangoView* view) { view->controls(); }), this);
         g_signal_connect_swapped(graphs, "row-selected", G_CALLBACK(+[](ArangoView* view) { view->graph(); }), this);

@@ -72,7 +72,7 @@ struct SavedConnection {
     }
 };
 
-// A saved connection for one of the six non-PostgreSQL engines (docs/engine-connections.md).
+// A saved connection for one of the six non-PostgreSQL engines (README, Saved connections).
 // The address never contains a password; secrets live in the keyring or in memory, keyed by id.
 struct EngineConnection {
     std::string id, engine, name, address;
@@ -157,9 +157,10 @@ struct SQLWorkspace {
     }
 };
 
-enum class WorkspaceAppearance { system, surveyPaper, blueprint, canyonClay, pineNight, midnightTransit };
-// The original light and dark keys still select their corresponding Survey Office palettes.
-inline constexpr std::array appearanceKeys{"system", "light", "blueprint", "canyon-clay", "dark", "midnight-transit"};
+// the Trail Map design: System, Light and Dark. Saved choices of the retired palettes (blueprint, canyon-clay,
+// midnight-transit) are not listed, so they read back as System.
+enum class WorkspaceAppearance { system, light, dark };
+inline constexpr std::array appearanceKeys{"system", "light", "dark"};
 
 struct WindowPlacement {
     int width = 1150;

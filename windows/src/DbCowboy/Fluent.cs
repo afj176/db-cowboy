@@ -179,28 +179,6 @@ static class Fluent
         visual.StartAnimation("Opacity", fade); visual.StartAnimation("Translation", lift);
     }
 
-    /// <summary>
-    /// Shared-element hand-off: the card the user chose grows into the page it opens (ConnectedAnimationService).
-    /// Returns true when the animation started, so the caller skips its own page transition.
-    /// </summary>
-    public static void Prepare(string key, UIElement source)
-    {
-        if (!MotionOn) return;
-        try { ConnectedAnimationService.GetForCurrentView().PrepareToAnimate(key, source); } catch { }
-    }
-
-    public static bool Connect(string key, UIElement destination)
-    {
-        try
-        {
-            var animation = ConnectedAnimationService.GetForCurrentView().GetAnimation(key);
-            if (animation == null) return false;
-            if (!MotionOn) { animation.Cancel(); return false; }
-            animation.Configuration = new BasicConnectedAnimationConfiguration();
-            return animation.TryStart(destination);
-        }
-        catch { return false; }
-    }
 
     // ── Loading ─────────────────────────────────────────────────────────────────────────────────────
 

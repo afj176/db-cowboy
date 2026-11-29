@@ -3,8 +3,7 @@ import SwiftUI
 
 struct MongoView: View {
     private let startup: EngineStartupProbe?
-    private let close: (() -> Void)?
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.trail) private var theme
     @State private var address = ""
     @State private var editingConnection = false
     @Binding private var database: String
@@ -67,9 +66,9 @@ struct MongoView: View {
         var status = ""
     }
 
-    init(state: Binding<WorkspaceState>, startup: EngineStartupProbe? = nil, close: (() -> Void)? = nil) {
+    init(state: Binding<WorkspaceState>, startup: EngineStartupProbe? = nil) {
         self.startup = startup
-        self.close = close
+
         _database = state.database
         _session = state.session
         _collections = state.collections
@@ -93,75 +92,54 @@ struct MongoView: View {
     }
 
     var body: some View {
-        Group {
-            if let session {
-                HSplitView {
-                    collectionList(session).frame(minWidth: 180, idealWidth: 222, maxWidth: 340)
-                    VStack(alignment: .leading, spacing: 0) {
-                        pageHeader
-                        DisclosureGroup("Use another URI", isExpanded: $editingConnection) {
-                            connectionForm(switching: true).padding(.top, 8)
-                        }.padding(.horizontal, 26).padding(.vertical, 6).disabled(operation != nil)
-                        queryPane(session)
-                        statusLine
-                    }.frame(minWidth: 600)
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 0) {
-                    pageHeader
-                    VStack(spacing: 18) {
-                        RowdyArt(pose: "03-connect", size: 96)
-                        connectionForm(switching: false).frame(maxWidth: 480)
-                    }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
-                    statusLine
+        HStack(spacing: 0) {
+            sidebar
+            EngineMain(tabs: tabs) {
+                if let session {
+                    queryPane(session)
+                } else {
+                    EngineConnectPane(engine: .mongodb) { connectionForm(switching: false) }
                 }
             }
-        }.frame(minWidth: 810, minHeight: 560)
+            if session != nil && selectedCollection != nil { documentInspector }
+        }
+        .frame(minWidth: 810, minHeight: 560)
             .onDisappear { operation?.cancel() }
             .task { @MainActor in
                 if let startup { await startup.run { try await verifyStartup(startup) } }
             }
     }
 
-    private var pageHeader: some View {
-        EnginePageHeader(engine: "MongoDB", path: headerPath, title: selectedCollection ?? session?.database ?? "MongoDB",
-                         badge: headerBadge,
-                         closeShortcut: operation == nil, close: leave) {
-            EngineConnectionMenu(engine: .mongodb, draft: address, connected: session != nil, busy: operation != nil,
-                                 report: { status = $0 }, open: { address = $0; connect() })
-            Label("Read-only", systemImage: "lock").font(.callout.weight(.semibold))
-                .help("This workspace permits browsing, find filters, and read-only aggregation.")
+    private var sidebar: some View {
+        EngineSidebar(engine: .mongodb, connected: session != nil, fallback: session?.database ?? "MongoDB",
+                      detail: session.map { "MongoDB · \($0.database)" } ?? "", busy: operation != nil, draft: address,
+                      switching: $editingConnection, switchForm: AnyView(connectionForm(switching: true)),
+                      report: { status = $0 }, open: { address = $0; connect() }, disconnect: disconnect) {
+            if let session { collectionList(session) }
         }
     }
 
-    private var headerPath: [String] {
-        guard let session else { return [] }
-        guard let source = selectedSource else { return [session.database] }
-        return [session.database, source.isView ? "Views" : "Collections"]
+    private var tabs: [TrailTab] {
+        if let selectedCollection {
+            return [TrailTab(id: "collection", title: selectedCollection,
+                             systemImage: selectedSource?.isView == true ? "eye" : "doc.on.doc", active: true,
+                             select: {}, close: { self.selectedCollection = nil })]
+        }
+        if let session {
+            return [TrailTab(id: "database", title: session.database, systemImage: "cylinder", active: true, select: {})]
+        }
+        return [TrailTab(id: "connect", title: "Connect", systemImage: "bolt.horizontal", active: true, select: {})]
+    }
+
+    private var headerPath: String {
+        guard let session else { return "MongoDB" }
+        guard let source = selectedSource else { return "MongoDB" }
+        return "\(session.database) / \(source.isView ? "Views" : "Collections")"
     }
 
     private var headerBadge: String? {
         if let source = selectedSource { return source.isView ? "View" : "Collection" }
         return session == nil ? nil : "Database"
-    }
-
-    private var statusLine: some View {
-        HStack {
-            if operation != nil { ProgressView().controlSize(.small) }
-            Text(status).textSelection(.enabled)
-            Spacer()
-            if operation != nil {
-                Button("Cancel") {
-                    operation?.cancel()
-                    status = "Canceling…"
-                }.keyboardShortcut(.cancelAction)
-            }
-        }.engineNote()
-    }
-
-    private func leave() {
-        operation?.cancel()
-        if let close { close() } else { dismiss() }
     }
 
     @MainActor
@@ -244,37 +222,33 @@ struct MongoView: View {
         let ordinary = visible.filter { !$0.isView }
         let views = visible.filter(\.isView)
         return VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                EngineSectionCaption("Collection explorer")
-                Spacer()
+            HStack(alignment: .bottom, spacing: 4) {
+                TrailFindField(label: "Find", prompt: "Collections and views…", text: $objectSearch)
                 Button { refresh(session) } label: {
                     Image(systemName: "arrow.clockwise")
                 }.buttonStyle(.borderless).help("Refresh collections").accessibilityLabel("Refresh collections")
-                    .disabled(operation != nil)
-            }.padding(.horizontal, 14).padding(.top, 22).padding(.bottom, 10)
-            TextField("Find object…", text: $objectSearch).engineField()
-                .padding(.horizontal, 14).padding(.bottom, 12).disabled(operation != nil)
-            Text(session.database).font(.system(size: 17, weight: .bold)).lineLimit(1)
-                .padding(.horizontal, 19).padding(.bottom, 4)
-            if visible.isEmpty {
-                VStack {
-                    RowdyArt(pose: "07-empty-search", size: 56)
-                    Text(collections.isEmpty ? "No readable collections or views" : "No matching objects").foregroundStyle(.secondary)
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                List(selection: $selectedCollection) {
-                    if !ordinary.isEmpty {
-                        Section("Collections") { ForEach(ordinary) { sourceRow($0) } }
-                    }
-                    if !views.isEmpty {
-                        Section("Views") { ForEach(views) { sourceRow($0) } }
-                    }
-                }.scrollContentBackground(.hidden).disabled(operation != nil)
+                    .padding(.bottom, 14).padding(.trailing, 10)
             }
-            Divider()
-            Button("Disconnect", action: disconnect).disabled(operation != nil)
-                .padding(10)
-        }.engineSidebar()
+            .disabled(operation != nil)
+            if visible.isEmpty {
+                TrailEmptyState(text: collections.isEmpty ? "No readable collections or views" : "No matching objects", size: 72)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 1) {
+                        if !ordinary.isEmpty {
+                            TrailGroupHeader(title: "Collections", count: ordinary.count, first: true)
+                            ForEach(ordinary) { sourceRow($0) }
+                        }
+                        if !views.isEmpty {
+                            TrailGroupHeader(title: "Views", count: views.count, first: ordinary.isEmpty)
+                            ForEach(views) { sourceRow($0) }
+                        }
+                    }
+                    .padding(8)
+                }
+                .disabled(operation != nil)
+            }
+        }
             .onChange(of: objectSearch) { _ in
                 if let selectedCollection, !matchingSources.contains(where: { $0.name == selectedCollection }) {
                     self.selectedCollection = nil
@@ -283,7 +257,7 @@ struct MongoView: View {
     }
 
     private func sourceRow(_ source: MongoWorkspace.Source) -> some View {
-        Text(source.name).fontWeight(source.name == selectedCollection ? .semibold : .regular).tag(source.name)
+        TrailSidebarRow(title: source.name, selected: source.name == selectedCollection) { selectedCollection = source.name }
     }
 
     private var matchingSources: [MongoWorkspace.Source] {
@@ -294,61 +268,64 @@ struct MongoView: View {
     private var selectedSource: MongoWorkspace.Source? { collections.first { $0.name == selectedCollection } }
 
     private func queryPane(_ session: MongoWorkspace) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            EngineTabStrip("Query mode", selection: $mode,
-                           tabs: MongoWorkspace.Mode.allCases.filter { selectedSource?.isView != true || $0.showsQuery }
-                               .map { EngineTab($0.rawValue, $0) })
-                .disabled(operation != nil)
-            HStack(spacing: 8) {
-                Button(mode == .validation ? "Load validation" : mode == .indexes ? "Load indexes" : "Run", action: { run(session) })
-                    .buttonStyle(.surveyTool)
-                    .disabled(selectedCollection == nil || operation != nil)
-                    .keyboardShortcut(.return, modifiers: .command)
+        VStack(alignment: .leading, spacing: 0) {
+            TrailObjectHeader(path: headerPath, title: selectedCollection ?? session.database, type: headerBadge,
+                              meta: selectedCollection == nil ? nil : "\(preview.documents.count) in this read") {
+                EngineReadOnlyPill(engine: .mongodb)
+            }
+            TrailViewBar {
+                TrailSegmented("Query mode", selection: $mode,
+                               segments: MongoWorkspace.Mode.allCases.filter { selectedSource?.isView != true || $0.showsQuery }
+                                   .map { TrailSegment($0.rawValue, $0) })
+                    .disabled(operation != nil)
+            } tools: {
                 if mode == .find {
-                    Picker("Document order", selection: $documentOrder) {
+                    Picker("Sort", selection: $documentOrder) {
                         ForEach(MongoWorkspace.DocumentOrder.allCases) { Text($0.title).tag($0) }
-                    }.pickerStyle(.menu).fixedSize().disabled(operation != nil)
+                    }.pickerStyle(.menu).labelsHidden().fixedSize().disabled(operation != nil)
                 }
                 if mode == .aggregate {
                     Picker("Preview", selection: $pipelineResult) {
                         ForEach(PipelineResult.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }.fixedSize()
+                    }.labelsHidden().fixedSize()
                     if pipelineResult != .full {
-                        TextField("Stage number", text: $stageNumber).frame(maxWidth: 130)
+                        TextField("Stage", text: $stageNumber, prompt: Text("Stage")).trailField().frame(width: 80)
                     }
                 }
-                Spacer()
-            }.disabled(operation != nil).padding(.top, 8)
-            if mode.showsQuery {
-                TextEditor(text: mode == .find ? $filter : $pipeline)
-                    .font(.system(.body, design: .monospaced)).frame(height: 90)
-                    .accessibilityLabel(Text(mode == .find ? "Extended JSON find filter" : "Extended JSON aggregation pipeline"))
-                    .disabled(operation != nil)
-                    .border(Color.secondary.opacity(0.25))
+                Button(mode == .validation ? "Load validation" : mode == .indexes ? "Load indexes" : "Find", action: { run(session) })
+                    .buttonStyle(.trailPrimary)
+                    .disabled(selectedCollection == nil || operation != nil)
+                    .keyboardShortcut(.return, modifiers: .command)
             }
-            if mode == .find, selectedSource?.isView == false, let offset = pageStarts.last {
-                HStack {
-                    Button("Previous page") { run(session, pages: Array(pageStarts.dropLast())) }
-                        .disabled(pageStarts.count < 2)
-                    Text("Page \(pageStarts.count)").monospacedDigit()
-                    Button("Next page") { run(session, pages: pageStarts + [offset + Int32(preview.documents.count)]) }
-                        .disabled(!preview.limited || preview.documents.isEmpty || offset > Int32.max - Int32(preview.documents.count))
-                    Spacer()
-                }.buttonStyle(.surveyTool).disabled(operation != nil || !matchesCurrentFind)
-            }
-            HStack(spacing: 0) {
+            .disabled(operation != nil)
+            VStack(alignment: .leading, spacing: 10) {
+                if mode.showsQuery {
+                    TextEditor(text: mode == .find ? $filter : $pipeline)
+                        .font(.trailMono(12.5)).frame(height: 76)
+                        .scrollContentBackground(.hidden)
+                        .padding(6)
+                        .trailPanel()
+                        .accessibilityLabel(Text(mode == .find ? "Extended JSON find filter" : "Extended JSON aggregation pipeline"))
+                        .disabled(operation != nil)
+                }
+                if mode == .find, selectedSource?.isView == false, let offset = pageStarts.last {
+                    HStack {
+                        Button("Previous page") { run(session, pages: Array(pageStarts.dropLast())) }
+                            .disabled(pageStarts.count < 2)
+                        Text("Page \(pageStarts.count)").monospacedDigit()
+                        Button("Next page") { run(session, pages: pageStarts + [offset + Int32(preview.documents.count)]) }
+                            .disabled(!preview.limited || preview.documents.isEmpty || offset > Int32.max - Int32(preview.documents.count))
+                        Spacer()
+                    }.buttonStyle(.trail).disabled(operation != nil || !matchesCurrentFind)
+                }
                 HSplitView {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(resultHeading).font(.headline)
-                        List(preview.documents, selection: $selectedDocument) { document in
-                            Text(document.title).lineLimit(1).tag(document.id)
-                        }
-                    }.frame(minWidth: 155, idealWidth: 220)
+                    documentList.frame(minWidth: 200, idealWidth: 260)
                     bsonInspector.frame(minWidth: 260)
-                }.padding(.trailing, 18)
-                documentInspector
+                }
             }
-        }.padding(.horizontal, 26).padding(.top, 4)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 12)
+        }
             .onChange(of: selectedDocument) { _ in inspectDocument() }
             .onChange(of: mode) { _ in clearPreview() }
             .onChange(of: documentOrder) { _ in
@@ -362,28 +339,60 @@ struct MongoView: View {
             }
     }
 
+    /// Document cards: index in mono, the document title, then a one-line JSON summary.
+    private var documentList: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            TrailCaps(resultHeading)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    ForEach(preview.documents) { item in
+                        let active = item.id == selectedDocument
+                        Button { selectedDocument = item.id } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("#\(item.id + 1)").font(.trailMono(11.5)).foregroundStyle(.secondary)
+                                Text(item.title).font(.trail(13.5, active ? .bold : .semibold)).lineLimit(1)
+                                Text(item.json.replacingOccurrences(of: "\n", with: " ")).font(.trailMono(11.5))
+                                    .foregroundStyle(.secondary).lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(active ? Color.accentColor.opacity(0.10) : Color.clear))
+                            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.secondary.opacity(active ? 0.45 : 0.2), lineWidth: 1))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(active ? AccessibilityTraits.isSelected : [])
+                    }
+                }
+            }
+        }
+    }
+
     private var bsonInspector: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack {
-                EngineSectionCaption("BSON fields")
+                TrailCaps("Fields")
                 Spacer()
-                Button("Copy Extended JSON", action: copyDocument).buttonStyle(.surveyTool).disabled(document == nil)
+                Button("Copy Extended JSON", action: copyDocument).buttonStyle(.trail).disabled(document == nil)
             }
             if document != nil {
                 List {
                     OutlineGroup(inspected, children: \.children) { field in
                         VStack(alignment: .leading, spacing: 3) {
-                            HStack {
-                                Text(field.name).fontWeight(.medium)
-                                Text(field.type).font(.caption).foregroundStyle(.secondary)
+                            HStack(spacing: 8) {
+                                Text(field.name).font(.trailMono(12.5, .semibold))
+                                Spacer(minLength: 4)
+                                TrailTypePill(text: field.type)
                             }
                             if !field.value.isEmpty {
-                                Text(field.value).font(.system(.caption, design: .monospaced))
+                                Text(field.value).font(.trailMono(12)).foregroundStyle(valueColor(field.type))
                                     .lineLimit(3).textSelection(.enabled)
                             }
                         }
                     }
                 }
+                .scrollContentBackground(.hidden)
+                .trailPanel()
             } else {
                 Text(mode == .validation ? "Load validation to inspect the collection’s settings." :
                         mode == .indexes ? "Select an index to inspect its keys and options." : "Select a document to inspect its fields.")
@@ -393,10 +402,20 @@ struct MongoView: View {
         }
     }
 
+    /// Values coloured by BSON type: strings teal, numbers blue, booleans and null copper.
+    private func valueColor(_ type: String) -> Color {
+        switch type {
+        case "String": return theme.okText
+        case "Int32", "Int64", "Double", "Decimal128": return theme.typeText
+        case "Boolean", "Null": return theme.accent
+        default: return theme.ink
+        }
+    }
+
     private var documentInspector: some View {
-        EngineInspector(mode == .indexes ? "Index inspector" : mode == .validation ? "Validation inspector" : "Document inspector",
-                        title: document?.title ?? selectedCollection, facts: inspectorFacts,
-                        writeActions: ["Insert document", "Edit document", "Delete document"])
+        EngineInspector(engine: .mongodb,
+                        mode == .indexes ? "Index" : mode == .validation ? "Validation" : "Document",
+                        title: document?.title ?? selectedCollection, facts: inspectorFacts)
     }
 
     private var inspectorFacts: [EngineFact] {

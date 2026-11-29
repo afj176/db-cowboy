@@ -45,15 +45,28 @@
         if (sorted) heading += gridOptions.sort->descending ? " ↓" : " ↑";
         if (filter != gridOptions.filters.end()) heading += " •";
         auto strip = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+        gtk_widget_add_css_class(strip, "column-heading");
         gtk_widget_set_size_request(strip, resultColumnWidth(column), -1);
         auto header = gtk_menu_button_new();
+        // The column name over its type (and PK), as the Trail Map design · Grid.
+        auto lines = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
         auto title = label(heading);
+        gtk_widget_add_css_class(title, "column-name");
         gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_END);
         gtk_label_set_max_width_chars(GTK_LABEL(title), 0);
-        gtk_menu_button_set_child(GTK_MENU_BUTTON(header), title);
+        gtk_box_append(GTK_BOX(lines), title);
+        auto type = column < displayed.columnTypes.size() ? displayed.columnTypes[column] : std::string{};
+        if (std::ranges::find(displayed.primaryKey, displayed.columns[column]) != displayed.primaryKey.end())
+            type += type.empty() ? "PK" : " · PK";
+        auto typeLine = label(type.empty() ? " " : type);
+        gtk_widget_add_css_class(typeLine, "column-type");
+        gtk_label_set_ellipsize(GTK_LABEL(typeLine), PANGO_ELLIPSIZE_END);
+        gtk_label_set_max_width_chars(GTK_LABEL(typeLine), 0);
+        gtk_box_append(GTK_BOX(lines), typeLine);
+        gtk_menu_button_set_child(GTK_MENU_BUTTON(header), lines);
         gtk_widget_set_hexpand(header, true);
+        gtk_widget_set_valign(header, GTK_ALIGN_CENTER);
         gtk_widget_add_css_class(header, "flat");
-        gtk_widget_add_css_class(header, "column-heading");
         gtk_widget_set_tooltip_text(header, "Sort or filter this column");
         gtk_box_append(GTK_BOX(strip), header);
         auto grip = gtk_separator_new(GTK_ORIENTATION_VERTICAL);
@@ -145,6 +158,8 @@
         return strip;
     }
 
+    // Grid (the Trail Map design · Grid): white, a header with the column name over its type, 40px rows with hairlines and the
+    // selected row marked by a soft fill and a teal bar.
     void renderResult() {
         closeCellMenu();
         visibleResultRows = gridOptions.visibleRows(displayed);
@@ -152,22 +167,40 @@
             selectedRow = noRow;
         const std::set<size_t> visible(visibleResultRows.begin(), visibleResultRows.end());
         std::erase_if(checkedRows, [&](size_t row) { return !visible.contains(row); });
-        auto count = std::to_string(visibleResultRows.size()) + " of " + std::to_string(displayed.rows.size()) + " loaded rows";
+        auto count = visibleResultRows.size() == displayed.rows.size() ?
+            std::to_string(displayed.rows.size()) + (displayed.rows.size() == 1 ? " row" : " rows") :
+            std::to_string(visibleResultRows.size()) + " of " + std::to_string(displayed.rows.size()) + " loaded rows";
         gtk_label_set_text(GTK_LABEL(gridSummary), count.c_str());
+        gtk_label_set_text(GTK_LABEL(resultSummary), displayed.columns.empty() ? "" :
+            (std::to_string(displayed.rows.size()) + (displayed.truncated ? "+" : "") + (displayed.rows.size() == 1 ? " row" : " rows")).c_str());
         const auto& data = displayed;
         auto grid = gtk_grid_new();
-        gtk_widget_set_halign(grid, GTK_ALIGN_START);
+        gtk_widget_set_halign(grid, GTK_ALIGN_FILL);
         gtk_widget_add_css_class(grid, "result");
-        if (!data.columns.empty()) gtk_grid_attach(GTK_GRID(grid), label("Select"), 0, 0, 1, 1);
+        if (!data.columns.empty()) {
+            auto gutter = label("");
+            gtk_widget_add_css_class(gutter, "result-gutter");
+            gtk_widget_add_css_class(gutter, "heading");
+            gtk_grid_attach(GTK_GRID(grid), gutter, 0, 0, resultGridFirstDataColumn, 1);
+            gtk_accessible_update_property(GTK_ACCESSIBLE(gutter), GTK_ACCESSIBLE_PROPERTY_LABEL, "Select", -1);
+        }
         for (size_t column = 0; column < data.columns.size(); ++column) {
             auto header = resultHeader(column);
             gtk_grid_attach(GTK_GRID(grid), header, static_cast<int>(column) + resultGridFirstDataColumn, 0, 1, 1);
+        }
+        // The last column takes the remaining width so the header band and row lines reach the edge.
+        if (!data.columns.empty()) {
+            auto filler = label("");
+            gtk_widget_add_css_class(filler, "column-heading");
+            gtk_widget_set_hexpand(filler, true);
+            gtk_grid_attach(GTK_GRID(grid), filler, static_cast<int>(data.columns.size()) + resultGridFirstDataColumn, 0, 1, 1);
         }
         if (visibleResultRows.empty() && !data.rows.empty())
             gtk_grid_attach(GTK_GRID(grid), label("No loaded rows match these filters."), 0, 1,
                             static_cast<int>(data.columns.size()) + resultGridFirstDataColumn, 1);
         for (size_t index = 0; index < visibleResultRows.size(); ++index) {
             const auto row = visibleResultRows[index];
+            const auto line = static_cast<int>(index + 1);
             auto check = gtk_check_button_new();
             auto description = "Select row " + std::to_string(row + 1);
             gtk_accessible_update_property(GTK_ACCESSIBLE(check), GTK_ACCESSIBLE_PROPERTY_LABEL, description.c_str(), -1);
@@ -181,27 +214,46 @@
                 else self->checkedRows.erase(row);
                 self->updateControls();
             }), this);
-            gtk_grid_attach(GTK_GRID(grid), check, 0, static_cast<int>(index + 1), 1, 1);
+            gtk_widget_add_css_class(check, "result-gutter");
+            g_object_set_data(G_OBJECT(check), "result-row", GUINT_TO_POINTER(row + 1));
+            gtk_grid_attach(GTK_GRID(grid), check, 0, line, 1, 1);
             auto select = gtk_button_new_with_label(std::to_string(row + 1).c_str());
+            gtk_widget_set_valign(select, GTK_ALIGN_CENTER);
+            gtk_widget_set_tooltip_text(select, "Inspect this row");
             g_object_set_data(G_OBJECT(select), "row", GUINT_TO_POINTER(row));
             g_signal_connect(select, "clicked", G_CALLBACK(+[](GtkButton* button, gpointer context) {
                 auto self = static_cast<Workspace*>(context);
                 self->selectedRow = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(button), "row"));
+                self->markSelectedRow();
                 self->showInspector(self->selectedRow);
                 self->updateControls();
             }), this);
-            gtk_grid_attach(GTK_GRID(grid), select, resultGridFirstDataColumn - 1, static_cast<int>(index + 1), 1, 1);
+            auto selectCell = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+            gtk_widget_add_css_class(selectCell, "result-gutter");
+            g_object_set_data(G_OBJECT(selectCell), "result-row", GUINT_TO_POINTER(row + 1));
+            gtk_box_append(GTK_BOX(selectCell), select);
+            gtk_grid_attach(GTK_GRID(grid), selectCell, resultGridFirstDataColumn - 1, line, 1, 1);
             for (size_t column = 0; column < data.rows[row].size(); ++column) {
                 const auto empty = data.isNull(row, column);
                 auto cell = label(empty ? "∅" : data.rows[row][column]);
+                gtk_widget_add_css_class(cell, "result-cell");
+                if (empty) gtk_widget_add_css_class(cell, "dim-label");
+                const auto type = column < data.columnTypes.size() ? data.columnTypes[column] : std::string{};
+                if (type.starts_with("int") || type == "numeric" || type.starts_with("float") || type == "uuid" ||
+                    type.starts_with("date") || type.starts_with("time") || type == "oid")
+                    gtk_widget_add_css_class(cell, "mono");
                 gtk_label_set_ellipsize(GTK_LABEL(cell), PANGO_ELLIPSIZE_END);
                 gtk_label_set_max_width_chars(GTK_LABEL(cell), 0);
                 gtk_label_set_selectable(GTK_LABEL(cell), true);
                 g_object_set_data(G_OBJECT(cell), "result-cell-row", GUINT_TO_POINTER(row + 1));
                 g_object_set_data(G_OBJECT(cell), "result-cell-column", GUINT_TO_POINTER(column + 1));
                 gtk_widget_set_tooltip_text(cell, empty ? "SQL NULL" : data.rows[row][column].c_str());
-                gtk_grid_attach(GTK_GRID(grid), cell, static_cast<int>(column) + resultGridFirstDataColumn, static_cast<int>(index + 1), 1, 1);
+                gtk_grid_attach(GTK_GRID(grid), cell, static_cast<int>(column) + resultGridFirstDataColumn, line, 1, 1);
             }
+            auto filler = label("");
+            gtk_widget_add_css_class(filler, "result-cell");
+            g_object_set_data(G_OBJECT(filler), "result-row", GUINT_TO_POINTER(row + 1));
+            gtk_grid_attach(GTK_GRID(grid), filler, static_cast<int>(data.columns.size()) + resultGridFirstDataColumn, line, 1, 1);
         }
         auto cellClicks = gtk_gesture_click_new();
         gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(cellClicks), 0);
@@ -210,7 +262,6 @@
             auto self = static_cast<Workspace*>(data);
             if (self->busy) return;
             const auto button = gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(click));
-            if (button != GDK_BUTTON_SECONDARY && !(button == GDK_BUTTON_PRIMARY && count == 2)) return;
             auto grid = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(click));
             auto cell = gtk_widget_pick(grid, x, y, GTK_PICK_DEFAULT);
             while (cell && cell != grid && !g_object_get_data(G_OBJECT(cell), "result-cell-row"))
@@ -218,6 +269,17 @@
             if (!cell || cell == grid) return;
             const auto row = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(cell), "result-cell-row")) - 1;
             const auto column = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(cell), "result-cell-column")) - 1;
+            // A single click on a cell selects its row for the inspector.
+            if (button == GDK_BUTTON_PRIMARY && count == 1) {
+                if (self->selectedRow != row) {
+                    self->selectedRow = row;
+                    self->markSelectedRow();
+                    self->showInspector(row);
+                    self->updateControls();
+                }
+                return;
+            }
+            if (button != GDK_BUTTON_SECONDARY && !(button == GDK_BUTTON_PRIMARY && count == 2)) return;
             gtk_gesture_set_state(GTK_GESTURE(click), GTK_EVENT_SEQUENCE_CLAIMED);
             if (button == GDK_BUTTON_PRIMARY) self->inspectResultCell(row, column);
             else {
@@ -232,10 +294,40 @@
         if (auto previous = gtk_widget_get_first_child(output))
             gtk_box_remove(GTK_BOX(output), previous);
         gtk_box_append(GTK_BOX(output), scroller(grid));
+        if (data.columns.empty()) {
+            auto empty = label(uri.empty() ? "Connect to run SQL and browse tables." : "Run a statement to see its result here.");
+            gtk_widget_add_css_class(empty, "output-empty");
+            gtk_label_set_xalign(GTK_LABEL(empty), 0.5);
+            gtk_grid_attach(GTK_GRID(grid), empty, 0, 0, 1, 1);
+            gtk_widget_set_hexpand(empty, true);
+        }
+        markSelectedRow();
         showInspector(selectedRow);
+        if (chartArea) {
+            // Until a chart type is picked, the picker shows the automatic choice for this result.
+            if (g_object_get_data(G_OBJECT(chartKind), "automatic") && !displayed.columns.empty()) {
+                updatingResults = true;
+                gtk_drop_down_set_selected(GTK_DROP_DOWN(chartKind), static_cast<guint>(inlineChart().first));
+                updatingResults = false;
+            }
+            gtk_widget_queue_draw(chartArea);
+        }
         updateControls();
     }
 
+    void markSelectedRow() {
+        auto scroll = gtk_widget_get_first_child(output);
+        if (!scroll) return;
+        auto viewport = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(scroll));
+        auto grid = GTK_IS_VIEWPORT(viewport) ? gtk_viewport_get_child(GTK_VIEWPORT(viewport)) : viewport;
+        if (!grid) return;
+        for (auto child = gtk_widget_get_first_child(grid); child; child = gtk_widget_get_next_sibling(child)) {
+            auto marker = g_object_get_data(G_OBJECT(child), "result-cell-row");
+            if (!marker) marker = g_object_get_data(G_OBJECT(child), "result-row");
+            if (marker && GPOINTER_TO_UINT(marker) - 1 == selectedRow) gtk_widget_add_css_class(child, "selected-row");
+            else gtk_widget_remove_css_class(child, "selected-row");
+        }
+    }
     void closeCellMenu() {
         auto menu = std::exchange(cellMenu, nullptr);
         if (!menu) return;
@@ -289,42 +381,56 @@
             [this](const std::string& raw) { copyResultCell(raw); });
     }
 
+    // Inspector for the PostgreSQL workbench: the selected row's facts, else the database's.
     void showInspector(size_t row) {
         while (auto child = gtk_widget_get_first_child(inspector))
             gtk_box_remove(GTK_BOX(inspector), child);
-        auto heading = label("Row inspector");
-        gtk_widget_add_css_class(heading, "survey-caps");
-        gtk_box_append(GTK_BOX(inspector), heading);
-        // With row edits on, the stage controls above are the real write actions; otherwise show what is locked.
-        if (writeEnabled()) gtk_box_append(GTK_BOX(inspector), label("Row changes require review"));
-        const auto locked = [this] {
-            if (!writeEnabled()) gtk_box_append(GTK_BOX(inspector), lockedWriteActions({"Insert row", "Edit row", "Delete row"}));
-        };
         if (row >= displayed.rows.size()) {
-            gtk_box_append(GTK_BOX(inspector), label("Select a row to inspect its values."));
-            locked();
+            gtk_stack_set_visible_child_name(GTK_STACK(pgInspectorStack), "database");
             return;
         }
-        auto copy = actionButton(inspector, "Copy row as JSON", [this] { copySelectedRow(); });
-        gtk_widget_set_sensitive(copy, !busy);
-        if (resultRelation) {
-            auto references = gtk_button_new_with_label("Follow foreign key…");
-            gtk_widget_set_sensitive(references, !busy);
-            g_signal_connect_swapped(references, "clicked", G_CALLBACK(+[](Workspace* self) {
-                self->openReferences();
-            }), this);
-            gtk_box_append(GTK_BOX(inspector), references);
+        gtk_stack_set_visible_child_name(GTK_STACK(pgInspectorStack), "row");
+        gtk_box_append(GTK_BOX(inspector), caps("Row"));
+        std::string heading = "Row " + std::to_string(row + 1);
+        if (resultRelation && !displayed.rows[row].empty() && !displayed.isNull(row, 0)) {
+            auto noun = resultRelation->name;
+            if (noun.size() > 3 && noun.back() == 's' && noun[noun.size() - 2] != 's') noun.pop_back();
+            if (!noun.empty()) noun[0] = g_ascii_toupper(noun[0]);
+            heading = noun + " " + displayed.rows[row].front();
         }
+        auto title = label(heading);
+        gtk_widget_add_css_class(title, "inspector-title");
+        gtk_label_set_wrap(GTK_LABEL(title), true);
+        gtk_label_set_wrap_mode(GTK_LABEL(title), PANGO_WRAP_WORD_CHAR);
+        gtk_box_append(GTK_BOX(inspector), title);
+        auto subtitle = label("Selected from " + std::to_string(displayed.rows.size()) + (displayed.rows.size() == 1 ? " row" : " rows") +
+            (writeEnabled() ? " · Row changes require review" : ""));
+        gtk_widget_add_css_class(subtitle, "inspector-subtitle");
+        gtk_box_append(GTK_BOX(inspector), subtitle);
         for (size_t column = 0; column < displayed.columns.size(); ++column) {
-            gtk_box_append(GTK_BOX(inspector), label(displayed.columns[column]));
-            auto value = label(displayed.isNull(row, column) ? "SQL NULL" : displayed.rows[row][column]);
-            gtk_label_set_wrap(GTK_LABEL(value), true);
-            gtk_label_set_wrap_mode(GTK_LABEL(value), PANGO_WRAP_WORD_CHAR);
-            gtk_label_set_selectable(GTK_LABEL(value), true);
-            gtk_box_append(GTK_BOX(inspector), value);
-            gtk_box_append(GTK_BOX(inspector), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+            const auto type = column < displayed.columnTypes.size() ? displayed.columnTypes[column] : std::string{};
+            const bool mono = type.starts_with("int") || type == "numeric" || type.starts_with("float") ||
+                type.starts_with("date") || type.starts_with("time") || type == "uuid";
+            gtk_box_append(GTK_BOX(inspector), fact(displayed.columns[column] + (type.empty() ? "" : " · " + type),
+                displayed.isNull(row, column) ? "SQL NULL" : displayed.rows[row][column], mono));
         }
-        locked();
+        auto actions = gtk_flow_box_new();
+        gtk_widget_add_css_class(actions, "inspector-actions");
+        gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(actions), GTK_SELECTION_NONE);
+        gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(actions), 8);
+        gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(actions), 8);
+        gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(actions), 2);
+        auto add = [&](const char* title, std::function<void()> action) {
+            auto holder = hbox(0);
+            auto button = actionButton(holder, title, std::move(action));
+            gtk_widget_add_css_class(button, "tool");
+            gtk_widget_set_sensitive(button, !busy);
+            gtk_flow_box_append(GTK_FLOW_BOX(actions), holder);
+            gtk_widget_set_focusable(gtk_widget_get_parent(holder), false);
+        };
+        add("Copy as JSON", [this] { copySelectedRow(); });
+        if (resultRelation) add("Open reference…", [this] { openReferences(); });
+        gtk_box_append(GTK_BOX(inspector), actions);
     }
 
     RelationSection selectedTableSection() const {
@@ -355,14 +461,15 @@
         execute(uri, [relation, page, browsing, index](Database& db) {
             return browsing ? db.browse(relation, index) : db.inspect(relation, page);
         }, [this, relation, page, browsing, index](Result result) {
-            gtk_label_set_text(GTK_LABEL(title), (relation.schema + " / " + relation.name + " · " +
-                relationTitles[static_cast<int>(page)]).c_str());
             if (browsing) tablePage = index;
-            for (size_t tab = 0; tab < relationTabs.size(); ++tab) {
-                if (tab == static_cast<size_t>(page)) gtk_widget_add_css_class(relationTabs[tab], "active-tab");
-                else gtk_widget_remove_css_class(relationTabs[tab], "active-tab");
-            }
+            selectSegment(relationSwitch, static_cast<guint>(page));
             show(std::move(result), browsing ? std::optional(relation) : std::nullopt, relation);
+            const auto count = displayed.rows.size();
+            const auto meta = browsing ? std::to_string(count) + (displayed.truncated ? "+" : "") + (count == 1 ? " row" : " rows") +
+                (index > 0 ? " · page " + std::to_string(index + 1) : "") :
+                std::string(relationTitles[static_cast<int>(page)]) + " · " + std::to_string(count);
+            rememberTableTab(Database::connectionFields(sourceUri).database + " / " + relation.schema, relation.name,
+                relationKind(relation), meta);
             if (browsing) {
                 auto text = "Page " + std::to_string(index + 1) + " · " + std::to_string(displayed.rows.size()) +
                     " rows · " + (relation.keyed ? "primary-key order" : "page order can vary");

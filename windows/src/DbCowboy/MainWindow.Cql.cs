@@ -25,14 +25,15 @@ public sealed partial class MainWindow
         notice.Name = "CqlWorkspaceNotice";
         var details = Text("Tables", 15);
         var heading = Text("Results", 15);
-        var tables = new ListView { Height = 315, SelectionMode = ListViewSelectionMode.Single };
+        var tables = new ListView { SelectionMode = ListViewSelectionMode.Single };
         AutomationProperties.SetName(tables, "CQL tables");
         var editor = new TextBox
         {
             Header = "CQL query", PlaceholderText = "SELECT * FROM shipments WHERE depot = 'western';",
-            AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, FontFamily = new FontFamily("Consolas"), MinHeight = 83
+            AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, FontFamily = Trail.Mono, FontSize = 13, MinHeight = 64, MaxHeight = 160
         };
-        var output = new ResultGrid { Height = 325, InitialTitle = "CQL workspace", InitialMessage = "Choose a table or run a SELECT query." };
+        var output = new ResultGrid { InitialTitle = "CQL workspace", InitialMessage = "Choose a table in the sidebar or run a SELECT query." };
+        var header = ObjectHeader("cql");
         output.Inspect += InspectCell;
         var connect = Button("Connect", accent: true);
         var disconnect = Button("Disconnect");
@@ -72,6 +73,10 @@ public sealed partial class MainWindow
             copyCsv.IsEnabled = idle && output.Table is { Columns.Count: > 0 };
             export.IsEnabled = copyCsv.IsEnabled;
             cancel.Visibility = idle ? Visibility.Collapsed : Visibility.Visible;
+            var table = tables.SelectedItem as CqlWorkspace.Table;
+            header.Set(cqlSession?.Identity ?? "", table?.Name ?? (connected ? cqlSession!.Engine : "Cassandra · ScyllaDB"), table is null ? null : "Table",
+                table is null ? (connected ? notice.Text : "Not connected") : heading.Text.Replace(table.Name + " · ", "") + (table.DefaultTtl > 0 ? $" · default TTL {table.DefaultTtl:N0} s" : ""));
+            RefreshShell();
         }
 
         void ClearResults()
@@ -120,7 +125,7 @@ public sealed partial class MainWindow
             identity.Text = $"{cqlSession!.Engine} · {cqlSession.Identity}";
             notice.Text = string.Join(" · ", new[] { $"{catalogue.Tables.Count:N0} tables", catalogue.ClusterName, catalogue.Version }
                 .Where(part => part.Length > 0));
-            UpdateTitleConnection();
+            RefreshShell();
         }
 
         Task Read(CqlReadMode mode, CqlPageMove move = CqlPageMove.First) => Work("Reading CQL…", async token =>
@@ -211,7 +216,7 @@ public sealed partial class MainWindow
             ClearResults();
             notice.Text = "Enter a Cassandra or ScyllaDB connection URI.";
             saved.Disconnected();
-            UpdateTitleConnection();
+            RefreshShell();
             UpdateControls();
         };
         refresh.Click += async (_, _) => await Work("Refreshing CQL schema…", async token =>
@@ -240,19 +245,26 @@ public sealed partial class MainWindow
         export.Click += (_, _) => Export(output.VisibleTable);
         cancel.Click += (_, _) => cqlOperation?.Cancel();
         runCqlQuery = async () => { if (run.IsEnabled) await Read(CqlReadMode.Query); };
-        UpdateControls();
 
-        var workspace = new Grid { ColumnSpacing = 16 };
-        workspace.ColumnDefinitions.Add(new() { Width = new GridLength(215) });
-        workspace.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-        workspace.Children.Add(Surface(Stack(Eyebrow("Tables"), refresh, tables), 12));
-        var detail = Surface(Stack(details, new WrapRow([rows, columns, indexes]), editor, Row(run, cancel), heading, Row(previous, next, copyCsv, export), output), 12);
-        Grid.SetColumn(detail, 1);
-        workspace.Children.Add(detail);
-        return new ScrollViewer
+        // ---- Sidebar, tabs and inspector ----
+        engineExplorers[CqlRoute] = EngineExplorer(null, Row(refresh), SidebarGroup("Tables", first: true), SidebarList(tables));
+        engineObjects[CqlRoute] = (() => (tables.SelectedItem as CqlWorkspace.Table)?.Name, name =>
         {
-            Content = Stack(PageHeader(Display("Cassandra and ScyllaDB", 30), identity, Pill("Read-only", Tone.Good)),
-                Surface(ScrollTools(Row(saved.Picker, endpoint, connect, disconnect, saved.Save, saved.Remove, saved.Badge)), 12), notice, workspace)
-        };
+            tables.SelectedItem = tables.Items.OfType<CqlWorkspace.Table>().FirstOrDefault(t => t.Name == name);
+            return Task.CompletedTask;
+        });
+        engineDisconnect[CqlRoute] = () => InvokeButton(disconnect);
+        inspectors[CqlRoute] = RowInspector(output, () => (tables.SelectedItem as CqlWorkspace.Table)?.Name ?? "Result", "Select a row to see each value here.");
+
+        // ---- Page: connection strip, object header, view switch, query, result ----
+        var strip = Surface(ScrollTools(Row(saved.Picker, endpoint, connect, disconnect, saved.Save, saved.Remove, saved.Badge)), 12);
+        engineConnectionStrips[CqlRoute] = strip;
+        var views = SegmentedButtons(0, rows, columns, indexes);
+        var modeRow = CommandRow([views], [previous, next, copyCsv, export]);
+        var queryCard = Surface(Stack(editor, Row(run, cancel)), 14);
+        heading.Visibility = details.Visibility = Visibility.Collapsed;
+        var layout = EnginePage(strip, header.Root, modeRow, queryCard, notice, output);
+        UpdateControls();
+        return layout;
     }
 }

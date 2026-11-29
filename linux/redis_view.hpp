@@ -25,7 +25,8 @@ class RedisView : public EnginePage {
     GtkWidget* copyValue{};
     GtkWidget *commandPanel{}, *commandText{};
     GtkWidget *valuePreview{}, *valueText{};
-    GtkWidget *inspectorTabs{}, *inspectorStack{}, *keyMetadata{}, *keyExpiration{}, *writeActions{};
+    GtkWidget *inspectorTabs{}, *inspectorStack{}, *keyMetadata{}, *keyExpiration{};
+    GtkWidget *emptyState{}, *keyTitle{}, *keyFacts{};
     GtkStackPage* entriesPage{};
     std::unique_ptr<GCancellable, decltype(&g_object_unref)> operation{nullptr, g_object_unref};
     std::shared_ptr<const RedisWorkspace> session;
@@ -110,7 +111,7 @@ class RedisView : public EnginePage {
         gtk_widget_set_visible(previousFields, showCommand && !matchesFieldPattern());
         gtk_widget_set_visible(commandPanel, showCommand);
         gtk_widget_set_visible(inspectorTabs, selected && !inspection.type.empty());
-        gtk_widget_set_visible(writeActions, selected);
+        gtk_widget_set_visible(emptyState, !(selected && !inspection.type.empty()));
         if (showCommand) {
             const auto& key = page.keys[selectedIndex];
             const auto pattern = text(fieldPattern);
@@ -160,15 +161,17 @@ class RedisView : public EnginePage {
         page = std::move(result);
         keyStarts = std::move(starts);
         for (const auto& group : RedisWorkspace::groupKeys(page.keys)) {
-            auto caption = label(group.label);
+            auto caption = uppercaseLabel(label(group.label + " · " + std::to_string(group.indexes.size())));
+            gtk_label_set_ellipsize(GTK_LABEL(caption), PANGO_ELLIPSIZE_NONE);
+            gtk_widget_add_css_class(caption, "group-caption");
             auto branch = gtk_expander_new(nullptr);
+            gtk_widget_add_css_class(branch, "key-group");
             gtk_expander_set_label_widget(GTK_EXPANDER(branch), caption);
             auto members = gtk_list_box_new();
-            gtk_widget_set_margin_start(members, 14);
+            gtk_widget_add_css_class(members, "object-list");
             for (const auto index : group.indexes) {
                 auto item = label(RedisWorkspace::display(page.keys[index]));
-                gtk_widget_set_margin_top(item, 4);
-                gtk_widget_set_margin_bottom(item, 4);
+                gtk_widget_add_css_class(item, "mono");
                 auto row = gtk_list_box_row_new();
                 g_object_set_data(G_OBJECT(row), "key-index", GINT_TO_POINTER(static_cast<int>(index) + 1));
                 gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), item);
@@ -214,6 +217,9 @@ class RedisView : public EnginePage {
         set(keyExpiration, "");
         gtk_stack_page_set_title(entriesPage, "Entries");
         gtk_stack_set_visible_child_name(GTK_STACK(inspectorStack), "entries");
+        set(keyTitle, "No key selected");
+        while (auto child = gtk_widget_get_first_child(keyFacts)) gtk_box_remove(GTK_BOX(keyFacts), child);
+        announceObject({});
     }
 
     void showValuePreview(GtkListBoxRow* row) const {
@@ -228,10 +234,12 @@ class RedisView : public EnginePage {
         replace(entries);
         for (const auto& entry : inspection.entries) {
             auto row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+            gtk_widget_add_css_class(row, "table-row");
             auto field = label(entry.name), value = label(entry.value);
-            gtk_widget_set_size_request(field, 140, -1);
+            gtk_widget_set_size_request(field, 220, -1);
+            gtk_widget_add_css_class(field, "mono");
+            gtk_widget_add_css_class(field, "key-cell");
             gtk_widget_set_hexpand(value, true);
-            gtk_widget_add_css_class(value, "monospace");
             gtk_box_append(GTK_BOX(row), field);
             gtk_box_append(GTK_BOX(row), value);
             gtk_list_box_append(GTK_LIST_BOX(entries), row);
@@ -254,6 +262,21 @@ class RedisView : public EnginePage {
         set(keyMetadata, metadata);
         set(keyExpiration, inspection.ttl < 0 ? expiration : expiration +
             "\nPTTL at last read  " + std::to_string(inspection.ttl) + " ms\nRefresh key to read the current TTL.");
+        // Inspector facts and the object header (the Trail Map design · Redis).
+        const auto shown = RedisWorkspace::display(key);
+        set(keyTitle, shown);
+        while (auto child = gtk_widget_get_first_child(keyFacts)) gtk_box_remove(GTK_BOX(keyFacts), child);
+        std::string type = missing ? "Unavailable" : inspection.type;
+        if (!type.empty()) type[0] = g_ascii_toupper(type[0]);
+        const auto noun = hash ? "fields" : inspection.type == "string" ? "bytes" : "entries";
+        const auto count = inspection.count >= 0 ? std::to_string(inspection.count) + " " + noun : std::string{};
+        gtk_box_append(GTK_BOX(keyFacts), fact("Type", count.empty() ? type : type + " · " + count));
+        gtk_box_append(GTK_BOX(keyFacts), fact("Expires in", inspection.ttl >= 0 ? ttl : expiration));
+        gtk_box_append(GTK_BOX(keyFacts), fact("Logical database", database));
+        const auto colon = shown.find(':');
+        const auto lifetime = inspection.ttl >= 0 ? "expires in " + ttl : std::string("no expiry");
+        announceObject({database + (colon == std::string::npos ? "" : " / " + shown.substr(0, colon + 1) + "*"), shown, type,
+            count.empty() ? lifetime : count + " · " + lifetime, true});
     }
 
     void open() {
@@ -336,7 +359,7 @@ public:
         const auto branchTitle = [](GtkWidget* branch) {
             return std::string_view(gtk_label_get_text(GTK_LABEL(gtk_expander_get_label_widget(GTK_EXPANDER(branch)))));
         };
-        if (!other || branchTitle(shipments) != "shipment:*" || branchTitle(warehouses) != "warehouse:*" || branchTitle(other) != "Other keys")
+        if (!other || branchTitle(shipments) != "shipment:* · 2" || branchTitle(warehouses) != "warehouse:* · 1" || branchTitle(other) != "Other keys · 1")
             return false;
         const auto shipmentKeys = GTK_LIST_BOX(gtk_expander_get_child(GTK_EXPANDER(shipments)));
         const auto warehouseKeys = GTK_LIST_BOX(gtk_expander_get_child(GTK_EXPANDER(warehouses)));
@@ -518,21 +541,8 @@ public:
     }
 
     void show() {
-        auto root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
-        for (auto side : {gtk_widget_set_margin_start, gtk_widget_set_margin_end, gtk_widget_set_margin_top, gtk_widget_set_margin_bottom})
-            side(root, 16);
-        auto heading = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-        auto title = label("Redis");
-        gtk_widget_add_css_class(title, "title-2");
-        gtk_box_append(GTK_BOX(heading), title);
+        // Connection controls; the shell shows them from the sidebar's connection menu.
         identity = label("Disconnected");
-        gtk_widget_set_hexpand(identity, true);
-        gtk_box_append(GTK_BOX(heading), identity);
-        auto readOnly = label("Read-only");
-        gtk_widget_set_tooltip_text(readOnly, "This workspace runs browsing and inspection commands only.");
-        gtk_box_append(GTK_BOX(heading), readOnly);
-        gtk_box_append(GTK_BOX(root), heading);
-
         auto connection = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         address = gtk_password_entry_new();
         g_object_set(address, "placeholder-text", "redis://localhost:6379/0", nullptr);
@@ -553,95 +563,127 @@ public:
             if (view->operation) g_cancellable_cancel(view->operation.get());
             view->controls();
         }));
-        gtk_box_append(GTK_BOX(root), connection);
+        cancelButton = cancel;
+        auto area = connectionArea(identity, connection);
         attachSavedConnections("redis", {RedisWorkspace::splitPassword, RedisWorkspace::withPassword, RedisWorkspace::signsIn},
             [this](const std::string& value) { connectAddress(value); },
-            [this] { return text(address); }, connection, heading);
+            [this] { return text(address); }, connection);
         notice = label("Enter a Redis connection URI.");
         gtk_label_set_ellipsize(GTK_LABEL(notice), PANGO_ELLIPSIZE_NONE);
         gtk_label_set_wrap(GTK_LABEL(notice), true);
-        gtk_box_append(GTK_BOX(root), notice);
+        gtk_box_append(GTK_BOX(area), notice);
+        adoptNotice(notice);
 
-        auto panes = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
-        gtk_paned_set_position(GTK_PANED(panes), 285);
-        gtk_widget_set_vexpand(panes, true);
-        auto sidebar = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-        {
-            auto section = label("Keys");
-            gtk_widget_add_css_class(section, "survey-caps");
-            gtk_box_append(GTK_BOX(sidebar), section);
-        }
+        // Sidebar: the key pattern, then keys grouped by prefix.
+        auto sidebar = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+        gtk_widget_add_css_class(sidebar, "sidebar-objects");
+        gtk_box_append(GTK_BOX(sidebar), capsLabel("Match keys"));
+        auto patternRow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
         keyPattern = gtk_entry_new();
         gtk_entry_set_placeholder_text(GTK_ENTRY(keyPattern), "Key glob pattern");
         gtk_editable_set_text(GTK_EDITABLE(keyPattern), "*");
-        gtk_box_append(GTK_BOX(sidebar), keyPattern);
-        auto keyTools = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-        scan = button(sidebar, "Scan", G_CALLBACK(+[](RedisView* view) { view->scanKeys(PageMove::first); }));
+        gtk_widget_add_css_class(keyPattern, "mono");
+        gtk_widget_add_css_class(keyPattern, "find-field");
+        gtk_widget_set_hexpand(keyPattern, true);
+        gtk_editable_set_width_chars(GTK_EDITABLE(keyPattern), 6);
+        gtk_box_append(GTK_BOX(patternRow), keyPattern);
+        scan = button(patternRow, "Scan", G_CALLBACK(+[](RedisView* view) { view->scanKeys(PageMove::first); }));
+        gtk_widget_add_css_class(scan, "tool");
+        gtk_box_append(GTK_BOX(sidebar), patternRow);
+        auto keyTools = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        gtk_widget_add_css_class(keyTools, "sidebar-tools");
         backKeys = button(keyTools, "Previous keys", G_CALLBACK(+[](RedisView* view) { view->scanKeys(PageMove::previous); }));
         nextKeys = button(keyTools, "Next keys", G_CALLBACK(+[](RedisView* view) { view->scanKeys(PageMove::next); }));
+        for (auto tool : {backKeys, nextKeys}) gtk_widget_add_css_class(tool, "flat");
         gtk_box_append(GTK_BOX(sidebar), keyTools);
         previousKeys = label("Showing the previous scan. Scan to apply the key pattern.");
         gtk_label_set_wrap(GTK_LABEL(previousKeys), true);
+        gtk_widget_add_css_class(previousKeys, "note");
         gtk_box_append(GTK_BOX(sidebar), previousKeys);
-        keys = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+        keys = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+        gtk_widget_add_css_class(keys, "key-groups");
         gtk_box_append(GTK_BOX(sidebar), scroll(keys));
-        gtk_paned_set_start_child(GTK_PANED(panes), sidebar);
+        sidebarRoot = sidebar;
 
-        auto inspector = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-        gtk_widget_set_margin_start(inspector, 12);
-        {
-            auto heading = label("Key inspector");
-            gtk_widget_add_css_class(heading, "survey-caps");
-            gtk_box_append(GTK_BOX(inspector), heading);
-        }
+        // Content: Fields / Key details / TTL as a segmented control, then the selected view.
+        auto root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+        gtk_widget_add_css_class(root, "engine-content");
+        emptyState = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+        gtk_widget_add_css_class(emptyState, "empty-state");
+        gtk_widget_set_valign(emptyState, GTK_ALIGN_CENTER);
+        gtk_widget_set_vexpand(emptyState, true);
+        gtk_box_append(GTK_BOX(emptyState), rowdyArt("07-empty-search", 140));
         details = label("Select a key to inspect its type, TTL and value.");
-        gtk_box_append(GTK_BOX(inspector), details);
-        auto controls = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-        refresh = button(controls, "Refresh key", G_CALLBACK(+[](RedisView* view) { view->inspectKey(PageMove::first); }));
-        copyKey = button(controls, "Copy key", G_CALLBACK(+[](RedisView* view) {
+        gtk_label_set_xalign(GTK_LABEL(details), 0.5);
+        gtk_label_set_wrap(GTK_LABEL(details), true);
+        gtk_box_append(GTK_BOX(emptyState), details);
+        gtk_box_append(GTK_BOX(root), emptyState);
+        inspectorTabs = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+        inspectorStack = gtk_stack_new();
+        auto switcher = stackTabs(inspectorStack);
+        refresh = gtk_button_new_with_label("Refresh key");
+        g_signal_connect_swapped(refresh, "clicked", G_CALLBACK(+[](RedisView* view) { view->inspectKey(PageMove::first); }), this);
+        copyKey = gtk_button_new_with_label("Copy key");
+        g_signal_connect_swapped(copyKey, "clicked", G_CALLBACK(+[](RedisView* view) {
             const int index = view->selectedKey();
             if (view->operation || index < 0 || static_cast<size_t>(index) >= view->page.keys.size()) return;
             const auto copy = RedisWorkspace::clipboardKey(view->page.keys[index]);
             gdk_clipboard_set_text(gtk_widget_get_clipboard(GTK_WIDGET(view->window)), copy.text.c_str());
             set(view->notice, copy.escaped ? "Key copied as a Redis CLI argument." : "Key copied.");
-        }));
-        gtk_box_append(GTK_BOX(inspector), controls);
-        inspectorTabs = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-        inspectorStack = gtk_stack_new();
-        // Entries / Key details / TTL as a tab strip (designs/redis.html).
-        auto switcher = stackTabs(inspectorStack);
+        }), this);
+        for (auto tool : {refresh, copyKey}) gtk_widget_add_css_class(tool, "tool");
+        gtk_box_append(GTK_BOX(inspectorTabs), toolbarRow(switcher, {refresh, copyKey}));
         gtk_widget_set_vexpand(inspectorStack, true);
-        gtk_box_append(GTK_BOX(inspectorTabs), switcher);
         gtk_box_append(GTK_BOX(inspectorTabs), inspectorStack);
-        gtk_box_append(GTK_BOX(inspector), inspectorTabs);
+        gtk_widget_set_vexpand(inspectorTabs, true);
+        gtk_box_append(GTK_BOX(root), inspectorTabs);
         auto preview = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
         auto entryTools = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         fieldPattern = gtk_entry_new();
         gtk_entry_set_placeholder_text(GTK_ENTRY(fieldPattern), "Hash field glob pattern");
         gtk_editable_set_text(GTK_EDITABLE(fieldPattern), "*");
+        gtk_widget_add_css_class(fieldPattern, "mono");
+        gtk_widget_set_hexpand(fieldPattern, true);
         gtk_box_append(GTK_BOX(entryTools), fieldPattern);
         backEntries = button(entryTools, "Previous entries", G_CALLBACK(+[](RedisView* view) { view->inspectKey(PageMove::previous); }));
         nextEntries = button(entryTools, "Next entries", G_CALLBACK(+[](RedisView* view) { view->inspectKey(PageMove::next); }));
+        for (auto tool : {backEntries, nextEntries}) gtk_widget_add_css_class(tool, "tool");
         gtk_box_append(GTK_BOX(preview), entryTools);
-        commandPanel = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
-        gtk_box_append(GTK_BOX(commandPanel), label("Read-only command preview"));
+        commandPanel = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+        gtk_widget_add_css_class(commandPanel, "command-preview");
+        auto commandCaption = label("Read-only command preview");
+        gtk_widget_add_css_class(commandCaption, "fact-caption");
+        gtk_box_append(GTK_BOX(commandPanel), commandCaption);
         commandText = label();
         gtk_label_set_selectable(GTK_LABEL(commandText), true);
         gtk_label_set_wrap(GTK_LABEL(commandText), true);
         gtk_label_set_wrap_mode(GTK_LABEL(commandText), PANGO_WRAP_WORD_CHAR);
-        gtk_label_set_max_width_chars(GTK_LABEL(commandText), 70);
-        gtk_widget_add_css_class(commandText, "monospace");
+        gtk_widget_add_css_class(commandText, "mono");
         gtk_box_append(GTK_BOX(commandPanel), commandText);
         gtk_box_append(GTK_BOX(preview), commandPanel);
         previousFields = label("Showing the previous read. Refresh key to apply the field pattern.");
         gtk_label_set_wrap(GTK_LABEL(previousFields), true);
+        gtk_widget_add_css_class(previousFields, "note");
         gtk_box_append(GTK_BOX(preview), previousFields);
+        auto table = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+        gtk_widget_add_css_class(table, "card-table");
+        auto tableHeader = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+        gtk_widget_add_css_class(tableHeader, "table-header");
+        auto fieldHeading = label("Field");
+        gtk_widget_set_size_request(fieldHeading, 220, -1);
+        gtk_box_append(GTK_BOX(tableHeader), fieldHeading);
+        gtk_box_append(GTK_BOX(tableHeader), label("Value"));
+        gtk_box_append(GTK_BOX(table), tableHeader);
         entries = gtk_list_box_new();
+        gtk_widget_add_css_class(entries, "table-rows");
         gtk_list_box_set_selection_mode(GTK_LIST_BOX(entries), GTK_SELECTION_SINGLE);
-        gtk_box_append(GTK_BOX(preview), scroll(entries));
+        gtk_box_append(GTK_BOX(table), scroll(entries));
+        gtk_widget_set_vexpand(table, true);
+        gtk_box_append(GTK_BOX(preview), table);
         valuePreview = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
         auto valueTools = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         auto valueHeading = label("Selected value preview");
+        gtk_widget_add_css_class(valueHeading, "fact-caption");
         gtk_widget_set_hexpand(valueHeading, true);
         gtk_box_append(GTK_BOX(valueTools), valueHeading);
         copyValue = button(valueTools, "Copy value preview", G_CALLBACK(+[](RedisView* view) {
@@ -650,6 +692,7 @@ public:
             gdk_clipboard_set_text(gtk_widget_get_clipboard(GTK_WIDGET(view->window)), entry->value.c_str());
             set(view->notice, "Value preview copied.");
         }));
+        gtk_widget_add_css_class(copyValue, "tool");
         gtk_box_append(GTK_BOX(valuePreview), valueTools);
         valueText = gtk_text_view_new();
         gtk_text_view_set_editable(GTK_TEXT_VIEW(valueText), false);
@@ -657,6 +700,7 @@ public:
         gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(valueText), GTK_WRAP_WORD_CHAR);
         gtk_accessible_update_property(GTK_ACCESSIBLE(valueText), GTK_ACCESSIBLE_PROPERTY_LABEL, "Selected value preview", -1);
         auto valueScroll = scroll(valueText);
+        gtk_widget_add_css_class(valueScroll, "value-preview");
         gtk_widget_set_vexpand(valueScroll, false);
         gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(valueScroll), 74);
         gtk_box_append(GTK_BOX(valuePreview), valueScroll);
@@ -669,16 +713,27 @@ public:
         auto metadata = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
         keyMetadata = label();
         gtk_label_set_selectable(GTK_LABEL(keyMetadata), true);
+        gtk_widget_add_css_class(keyMetadata, "mono");
         gtk_box_append(GTK_BOX(metadata), keyMetadata);
         gtk_stack_add_titled(GTK_STACK(inspectorStack), metadata, "details", "Key details");
         keyExpiration = label();
         gtk_label_set_selectable(GTK_LABEL(keyExpiration), true);
+        gtk_widget_add_css_class(keyExpiration, "mono");
         gtk_widget_set_valign(keyExpiration, GTK_ALIGN_START);
         gtk_stack_add_titled(GTK_STACK(inspectorStack), keyExpiration, "ttl", "TTL");
-        writeActions = lockedWriteActions({"Set field", "Delete field", "Change TTL", "Delete key"});
-        gtk_box_append(GTK_BOX(inspector), writeActions);
-        gtk_paned_set_end_child(GTK_PANED(panes), inspector);
-        gtk_box_append(GTK_BOX(root), panes);
+
+        // Inspector: the selected key's facts.
+        auto inspector = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+        gtk_box_append(GTK_BOX(inspector), capsLabel("Key"));
+        keyTitle = label("No key selected");
+        gtk_widget_add_css_class(keyTitle, "inspector-title");
+        gtk_widget_add_css_class(keyTitle, "mono");
+        gtk_label_set_wrap(GTK_LABEL(keyTitle), true);
+        gtk_label_set_wrap_mode(GTK_LABEL(keyTitle), PANGO_WRAP_WORD_CHAR);
+        gtk_box_append(GTK_BOX(inspector), keyTitle);
+        keyFacts = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+        gtk_box_append(GTK_BOX(inspector), keyFacts);
+        inspectorRoot = inspector;
 
         for (auto widget : {address, keyPattern, fieldPattern}) {
             g_signal_connect(widget, "changed", G_CALLBACK(+[](GtkEditable*, gpointer data) {

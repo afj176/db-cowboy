@@ -4,7 +4,7 @@ name: Website
 on:
   push:
     branches: [main]
-    paths: ['site/**', 'designs/*.png', '.github/workflows/pages.yml', '.github/fixtures/check-site-downloads.cjs']
+    paths: ['site/**', '.github/workflows/pages.yml', '.github/fixtures/check-site-downloads.cjs']
   workflow_dispatch:
 
 permissions:

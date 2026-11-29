@@ -3,8 +3,6 @@
         profileStoreReady = false;
         try {
             profiles = store.profiles();
-            for (const auto& p : profiles)
-                gtk_string_list_append(profileNames(), p.displayName().c_str());
             profileStoreReady = true;
         } catch (const std::exception& error) {
             gtk_label_set_text(GTK_LABEL(status), error.what());
@@ -16,17 +14,13 @@
         return uri.empty() || found == profiles.end() ? nullptr : &*found;
     }
 
+    // The saved connection the next Connect uses: its address, SSH route and a cleared password.
     void pickProfile() {
-        if (syncingProfileNames) return;
         auto profile = selectedConnection();
-        gtk_editable_set_text(GTK_EDITABLE(entry), profile ? profile->address.c_str() : "");
-        gtk_editable_set_text(GTK_EDITABLE(passwordEntry), "");
+        setAddressDraft(profile ? profile->address : "");
+        passwordDraft.clear();
         configuredSsh = profile ? profile->ssh : std::nullopt;
-        const bool reusable = profile && (profile->rememberPassword ||
-            !sessionProfilePasswords.password(profile, profile->address, configuredSsh).empty());
-        gtk_entry_set_placeholder_text(GTK_ENTRY(passwordEntry), reusable ? "Override saved password" : "Password (optional)");
         enteredSshSecret.clear();
-        gtk_button_set_label(GTK_BUTTON(sshButton), configuredSsh ? "SSH on…" : "SSH…");
     }
 
     void prepareSavedConnection(const std::string& id, bool reconnect = false) {
@@ -40,11 +34,40 @@
             return;
         }
         if (!pending.empty()) return;
-        gtk_drop_down_set_selected(GTK_DROP_DOWN(profilePicker), profile - profiles.begin() + 1);
+        selectedProfileId = profile->id;
         pickProfile();
         if (!retryPassword.contains(profile->id) &&
             (profile->rememberPassword || !sessionProfilePasswords.password(&*profile, profile->address, profile->ssh).empty())) open();
-        else gtk_widget_grab_focus(passwordEntry);
+        else askProfilePassword(*profile);
+    }
+
+    // A saved connection that asks for its password (or whose password was just rejected).
+    void askProfilePassword(const SavedConnection& profile) {
+        if (passwordPrompt) adw_dialog_force_close(ADW_DIALOG(passwordPrompt));
+        auto dialog = GTK_WIDGET(adw_alert_dialog_new(("Password for " + profile.displayName()).c_str(), nullptr));
+        const auto endpointText = Database::profileEndpoint(profile.address);
+        adw_alert_dialog_format_body(ADW_ALERT_DIALOG(dialog), "%s", endpointText.c_str());
+        auto input = gtk_password_entry_new();
+        gtk_password_entry_set_show_peek_icon(GTK_PASSWORD_ENTRY(input), true);
+        gtk_accessible_update_property(GTK_ACCESSIBLE(input), GTK_ACCESSIBLE_PROPERTY_LABEL, "Password", -1);
+        g_object_set(input, "activates-default", true, nullptr);
+        adw_alert_dialog_set_extra_child(ADW_ALERT_DIALOG(dialog), input);
+        adw_alert_dialog_add_responses(ADW_ALERT_DIALOG(dialog), "cancel", "Cancel", "connect", "Connect", nullptr);
+        adw_alert_dialog_set_response_appearance(ADW_ALERT_DIALOG(dialog), "connect", ADW_RESPONSE_SUGGESTED);
+        adw_alert_dialog_set_default_response(ADW_ALERT_DIALOG(dialog), "connect");
+        adw_alert_dialog_set_close_response(ADW_ALERT_DIALOG(dialog), "cancel");
+        struct Prompt { Workspace* workspace; std::string id; GtkWidget* input; };
+        g_signal_connect_data(dialog, "response", G_CALLBACK(+[](AdwAlertDialog* source, const char* response, gpointer data) {
+            auto prompt = static_cast<Prompt*>(data);
+            auto self = prompt->workspace;
+            if (self->passwordPrompt == GTK_WIDGET(source)) self->passwordPrompt = nullptr;
+            if (g_strcmp0(response, "connect") != 0 || self->closing || self->selectedProfileId != prompt->id) return;
+            self->passwordDraft = gtk_editable_get_text(GTK_EDITABLE(prompt->input));
+            self->open();
+        }), new Prompt{this, profile.id, input}, +[](gpointer data, GClosure*) { delete static_cast<Prompt*>(data); }, GConnectFlags{});
+        passwordPrompt = dialog;
+        adw_dialog_present(ADW_DIALOG(dialog), window);
+        gtk_widget_grab_focus(input);
     }
 
     void rememberConnected(const std::string& id) {
@@ -61,24 +84,14 @@
         }
     }
 
-    void replaceProfileLabel(size_t index) {
-        const auto previous = gtk_drop_down_get_selected(GTK_DROP_DOWN(profilePicker));
-        const auto title = profiles[index].displayName();
-        const char* replacement[] = {title.c_str(), nullptr};
-        syncingProfileNames = true;
-        gtk_string_list_splice(profileNames(), index + 1, 1, replacement);
-        gtk_drop_down_set_selected(GTK_DROP_DOWN(profilePicker), previous);
-        syncingProfileNames = false;
-    }
-
     GtkWidget* showConnections() {
         if (busy || !profileStoreReady) return nullptr;
         auto modal = queryWindow("Connections", 745, 420);
         ConnectionLibrary::Actions actions;
-        actions.connect = [this](std::string id, bool reconnect) { prepareSavedConnection(id, reconnect); };
+        actions.connect = [this](std::string id, bool reconnect) { switchHome(false); prepareSavedConnection(id, reconnect); };
         actions.disconnect = [this] { disconnect(); };
         actions.remove = [this](std::string id) { confirmRemoveProfile(std::move(id)); };
-        actions.create = [this] { showConnectionEditor(); };
+        actions.create = [this] { showNewConnection("postgresql"); };
         actions.edit = [this](std::string id) { showConnectionEditor(std::move(id)); };
         actions.save = [this](SavedConnection edited) {
             auto updated = profiles;
@@ -91,7 +104,6 @@
             current->production = edited.production;
             store.saveProfiles(updated);
             profiles = std::move(updated);
-            replaceProfileLabel(index);
             if (!uri.empty() && activeProfile == profiles[index].id) activeProduction = edited.production;
             updateControls();
             return profiles;
@@ -104,7 +116,7 @@
             updated.push_back(copy);
             store.saveProfiles(updated);
             profiles = std::move(updated);
-            gtk_string_list_append(profileNames(), copy.displayName().c_str());
+            updateControls();
             return std::make_pair(profiles, copy.id);
         };
         auto view = new ConnectionLibrary::View(GTK_WINDOW(modal), profiles,
@@ -116,25 +128,175 @@
         return modal;
     }
 
+    // The New connection dialog (Connect.dc.html): an engine picker with Rowdy on the left, the engine's form on the
+    // right. PostgreSQL saves a connection as before (TLS, SSH with host-key confirmation, the staged check); the other
+    // engines save a connection through engine_connections.hpp and open it.
+    struct ConnectionDialog {
+        Workspace* workspace;
+        GtkWidget *dialog, *picker, *heading, *formHost, *panel{};
+        std::string engine;
+        ConnectionEditor::View* postgres{};
+        bool editing = false;
+    };
+
+    GtkWidget* showNewConnection(std::string engine = {}, std::string address = {}) {
+        return connectionDialog(engine.empty() ? "postgresql" : engine, std::move(address), std::nullopt);
+    }
+
     GtkWidget* showConnectionEditor(std::string id = {}) {
-        if (busy || !profileStoreReady) return nullptr;
-        std::optional<SavedConnection> original;
-        if (!id.empty()) {
-            auto profile = std::ranges::find(profiles, id, &SavedConnection::id);
-            if (profile == profiles.end()) return nullptr;
-            original = *profile;
+        if (id.empty()) return showNewConnection("postgresql");
+        auto profile = std::ranges::find(profiles, id, &SavedConnection::id);
+        if (profile == profiles.end()) return nullptr;
+        return connectionDialog("postgresql", {}, *profile);
+    }
+
+    GtkWidget* connectionDialog(const std::string& engine, std::string address, std::optional<SavedConnection> original) {
+        if (busy || (engine == "postgresql" && !profileStoreReady)) return nullptr;
+        auto dialog = GTK_WIDGET(adw_dialog_new());
+        adw_dialog_set_content_width(ADW_DIALOG(dialog), 980);
+        adw_dialog_set_content_height(ADW_DIALOG(dialog), 760);
+        adw_dialog_set_title(ADW_DIALOG(dialog), original ? ("Edit " + original->displayName()).c_str() : "New connection");
+        auto root = hbox(0, "new-connection");
+        auto picker = vbox(2, "engine-picker");
+        gtk_widget_set_size_request(picker, 236, -1);
+        auto pickerTitle = caps("Engine");
+        gtk_widget_set_margin_start(pickerTitle, 10);
+        gtk_widget_set_margin_top(pickerTitle, 4);
+        gtk_widget_set_margin_bottom(pickerTitle, 10);
+        gtk_box_append(GTK_BOX(picker), pickerTitle);
+        auto state = new ConnectionDialog{this, dialog, picker, nullptr, nullptr};
+        state->editing = original.has_value();
+        g_object_set_data_full(G_OBJECT(dialog), "connection-dialog", state, +[](gpointer data) {
+            delete static_cast<ConnectionDialog*>(data);
+        });
+        for (const auto& [key, name] : homeEngines) {
+            auto choice = gtk_button_new();
+            auto content = hbox(11);
+            auto glyph = engineGlyph(key, engineCode(key), 26);
+            gtk_widget_add_css_class(glyph, "small");
+            gtk_box_append(GTK_BOX(content), glyph);
+            gtk_box_append(GTK_BOX(content), label(name));
+            gtk_button_set_child(GTK_BUTTON(choice), content);
+            gtk_widget_add_css_class(choice, "engine-choice");
+            g_object_set_data(G_OBJECT(choice), "engine", const_cast<char*>(key));
+            g_signal_connect(choice, "clicked", G_CALLBACK(+[](GtkButton* button, gpointer data) {
+                auto state = static_cast<ConnectionDialog*>(data);
+                state->workspace->chooseConnectionEngine(*state, static_cast<const char*>(g_object_get_data(G_OBJECT(button), "engine")), {}, std::nullopt);
+            }), state);
+            gtk_widget_set_sensitive(choice, !original || std::string_view(key) == "postgresql");
+            gtk_box_append(GTK_BOX(picker), choice);
+        }
+        auto fill = vbox(0);
+        gtk_widget_set_vexpand(fill, true);
+        gtk_box_append(GTK_BOX(picker), fill);
+        auto rowdy = rowdyArt("03-connect", 132);
+        gtk_widget_set_halign(rowdy, GTK_ALIGN_CENTER);
+        gtk_box_append(GTK_BOX(picker), rowdy);
+        gtk_box_append(GTK_BOX(root), picker);
+        auto right = vbox(0);
+        gtk_widget_set_hexpand(right, true);
+        auto header = hbox(12);
+        gtk_widget_set_margin_start(header, 28);
+        gtk_widget_set_margin_end(header, 20);
+        gtk_widget_set_margin_top(header, 24);
+        gtk_widget_set_margin_bottom(header, 4);
+        auto words = vbox(6);
+        gtk_widget_set_hexpand(words, true);
+        state->heading = label("New connection");
+        gtk_widget_add_css_class(state->heading, "dialog-title");
+        gtk_box_append(GTK_BOX(words), state->heading);
+        auto subtitle = label(original ? "Change the fields and connect. Nothing is saved until you connect or save." :
+            "Paste a connection string or fill in the fields. Nothing is saved until you connect.");
+        gtk_widget_add_css_class(subtitle, "dialog-subtitle");
+        gtk_label_set_wrap(GTK_LABEL(subtitle), true);
+        gtk_box_append(GTK_BOX(words), subtitle);
+        gtk_box_append(GTK_BOX(header), words);
+        auto closeButton = gtk_button_new_from_icon_name("window-close-symbolic");
+        gtk_widget_add_css_class(closeButton, "flat");
+        gtk_widget_set_valign(closeButton, GTK_ALIGN_START);
+        gtk_accessible_update_property(GTK_ACCESSIBLE(closeButton), GTK_ACCESSIBLE_PROPERTY_LABEL, "Close", -1);
+        g_signal_connect_swapped(closeButton, "clicked", G_CALLBACK(adw_dialog_close), dialog);
+        gtk_box_append(GTK_BOX(header), closeButton);
+        gtk_box_append(GTK_BOX(right), header);
+        state->formHost = vbox(0);
+        gtk_widget_set_vexpand(state->formHost, true);
+        gtk_box_append(GTK_BOX(right), state->formHost);
+        gtk_box_append(GTK_BOX(root), right);
+        adw_dialog_set_child(ADW_DIALOG(dialog), root);
+        // Escape and the close button wait for a running save or connect; a running test is cancelled first.
+        adw_dialog_set_can_close(ADW_DIALOG(dialog), false);
+        g_signal_connect(dialog, "close-attempt", G_CALLBACK(+[](AdwDialog* dialog, gpointer data) {
+            auto state = static_cast<ConnectionDialog*>(data);
+            if (!state->postgres || state->postgres->requestClose()) adw_dialog_force_close(dialog);
+        }), state);
+        if (!chooseConnectionEngine(*state, engine, std::move(address), std::move(original))) {
+            g_object_ref_sink(dialog);
+            g_object_unref(dialog);
+            return nullptr;
+        }
+        adw_dialog_present(ADW_DIALOG(dialog), window);
+        return dialog;
+    }
+
+    static EngineAddressRules addressRules(const std::string& engine) {
+        if (engine == "mongodb") return {MongoWorkspace::splitPassword, MongoWorkspace::withPassword, MongoWorkspace::signsIn};
+        if (engine == "redis") return {RedisWorkspace::splitPassword, RedisWorkspace::withPassword, RedisWorkspace::signsIn};
+        if (engine == "sqlite") return {SqliteWorkspace::splitPassword, SqliteWorkspace::withPassword, SqliteWorkspace::signsIn};
+        if (engine == "mysql") return {MySqlWorkspace::splitPassword, MySqlWorkspace::withPassword, MySqlWorkspace::signsIn};
+        if (engine == "arango") return {ArangoWorkspace::splitPassword, ArangoWorkspace::withPassword, ArangoWorkspace::signsIn};
+        return {CqlWorkspace::splitPassword, CqlWorkspace::withPassword, CqlWorkspace::signsIn};
+    }
+
+    // Shows the chosen engine's form in the dialog. False when the PostgreSQL form could not be built.
+    bool chooseConnectionEngine(ConnectionDialog& state, const std::string& engine, std::string address,
+                                std::optional<SavedConnection> original) {
+        if (state.postgres && state.postgres->working) return true;
+        if (state.panel) gtk_box_remove(GTK_BOX(state.formHost), state.panel);
+        state.panel = nullptr;
+        state.postgres = nullptr;
+        state.engine = engine;
+        for (auto choice = gtk_widget_get_next_sibling(gtk_widget_get_first_child(state.picker)); choice;
+             choice = gtk_widget_get_next_sibling(choice)) {
+            const auto key = static_cast<const char*>(g_object_get_data(G_OBJECT(choice), "engine"));
+            if (g_strcmp0(key, engine.c_str()) == 0) gtk_widget_add_css_class(choice, "selected");
+            else gtk_widget_remove_css_class(choice, "selected");
+        }
+        const auto heading = original ? "Edit " + original->displayName() : "New " + engineTitle(engine) + " connection";
+        gtk_label_set_text(GTK_LABEL(state.heading), heading.c_str());
+        auto dialog = state.dialog;
+        if (engine != "postgresql") {
+            auto holder = std::make_shared<ConnectionEditor::EngineForm*>(nullptr);
+            auto form = new ConnectionEditor::EngineForm(engine, addressRules(engine), [this, dialog, holder](ConnectionEditor::EngineForm::Saved saved) {
+                auto form = *holder;
+                g_object_ref(dialog);
+                saveEngineConnection(engineConnections, saved.item, saved.secret, [this, dialog, form, saved](const std::string& error) {
+                    std::unique_ptr<GObject, decltype(&g_object_unref)> held(G_OBJECT(dialog), g_object_unref);
+                    if (!error.empty()) {
+                        auto state = static_cast<ConnectionDialog*>(g_object_get_data(G_OBJECT(dialog), "connection-dialog"));
+                        if (state && state->panel && g_object_get_data(G_OBJECT(state->panel), "engine-form") == form) form->failed(error);
+                        return;
+                    }
+                    adw_dialog_force_close(ADW_DIALOG(dialog));
+                    if (closing) return;
+                    if (auto view = openEngine(saved.item.engine); view && view->saved) view->saved->connectNow(saved.item.id, saved.secret);
+                });
+            }, [dialog] { adw_dialog_force_close(ADW_DIALOG(dialog)); });
+            *holder = form;
+            state.panel = form->build(address);
+            gtk_box_append(GTK_BOX(state.formHost), state.panel);
+            return true;
         }
         std::string priorAddress;
         try {
             if (original) priorAddress = Database::savedAddress(original->address);
         } catch (const std::exception& error) {
             gtk_label_set_text(GTK_LABEL(status), error.what());
-            return nullptr;
+            return false;
         }
-        auto modal = queryWindow(original ? "Edit PostgreSQL connection" : "New PostgreSQL connection", 590, 520);
         const auto sessionCredential = original ? sessionProfilePasswords.password(&*original, original->address, original->ssh) : "";
         ConnectionEditor::Actions actions;
-        const auto approve = askOnMainThread(GTK_WINDOW(modal));
+        const auto approve = askOnMainThread(dialog);
+        actions.dismiss = [dialog] { adw_dialog_force_close(ADW_DIALOG(dialog)); };
         actions.test = [original, priorAddress, sessionCredential, approve](SavedConnection& candidate,
                                                 const std::string& password, const std::string& sshSecret, GCancellable* cancel) {
             auto cancelled = [cancel] { return g_cancellable_is_cancelled(cancel); };
@@ -157,7 +319,7 @@
             const auto previouslyRemembered = original && original->rememberPassword;
             const auto sameRoute = original && profile.usesRouteOf(*original);
             if (remember && entered.empty() && (profile.address != priorAddress || !sameRoute || !previouslyRemembered))
-                throw std::runtime_error("Enter a password or clear Remember password for this connection.");
+                throw std::runtime_error("Enter a password or choose another Remember password option.");
             const auto hasNewSecret = remember && !entered.empty();
             if (hasNewSecret) {
                 std::unique_ptr<char, decltype(&g_free)> id(g_uuid_string_random(), g_free);
@@ -215,19 +377,15 @@
                 !original || !updated.usesRouteOf(*original) || enteredPassword)
                 sessionProfilePasswords.remove(updated.id);
             auto existing = std::ranges::find(profiles, updated.id, &SavedConnection::id);
-            const auto position = existing - profiles.begin();
-            if (existing == profiles.end()) {
-                profiles.push_back(updated);
-                gtk_string_list_append(profileNames(), updated.displayName().c_str());
-            } else {
+            if (existing == profiles.end()) profiles.push_back(updated);
+            else {
                 *existing = updated;
-                replaceProfileLabel(position);
-                if (gtk_drop_down_get_selected(GTK_DROP_DOWN(profilePicker)) == position + 1 && original &&
-                    g_strcmp0(gtk_editable_get_text(GTK_EDITABLE(entry)), original->address.c_str()) == 0) pickProfile();
+                if (selectedProfileId == updated.id && original && addressDraft == original->address) pickProfile();
             }
             if (*opening) {
-                gtk_drop_down_set_selected(GTK_DROP_DOWN(profilePicker), static_cast<guint>(position + 1));
+                selectedProfileId = updated.id;
                 pickProfile();
+                if (leaveEnginePage()) gtk_stack_set_visible_child_name(GTK_STACK(mainPages), "workbench");
                 finishConnecting(updated.address, &updated, std::move(**opening), false);
                 if (!notice.empty()) {
                     auto message = std::string(gtk_label_get_text(GTK_LABEL(status))) + notice;
@@ -238,22 +396,35 @@
             }
             if (!uri.empty() && updated.id == activeProfile && sameAddress) activeProduction = updated.production;
             const auto message = !sameAddress && !uri.empty() && updated.id == activeProfile ?
-                "Profile saved. The active session still uses its earlier endpoint." : "Saved " + updated.name + ".";
+                "Connection saved. The active session still uses its earlier endpoint." : "Saved " + updated.name + ".";
             gtk_label_set_text(GTK_LABEL(status), (message + notice).c_str());
             updateControls();
         };
-        auto view = new ConnectionEditor::View(GTK_WINDOW(modal), G_APPLICATION(app), original, std::move(actions));
-        g_object_set_data_full(G_OBJECT(modal), "connection-editor", view, +[](gpointer data) {
-            delete static_cast<ConnectionEditor::View*>(data);
-        });
+        auto view = new ConnectionEditor::View(G_APPLICATION(app), original, std::move(actions));
         try {
-            view->show();
+            state.panel = view->build();
         } catch (const std::exception& error) {
-            gtk_window_destroy(GTK_WINDOW(modal));
+            // The half-built panel owns the view; dropping the panel deletes it.
+            if (auto panel = view->panel) {
+                g_object_ref_sink(panel);
+                g_object_unref(panel);
+            } else delete view;
             gtk_label_set_text(GTK_LABEL(status), error.what());
-            return nullptr;
+            return false;
         }
-        return modal;
+        state.postgres = view;
+        gtk_box_append(GTK_BOX(state.formHost), state.panel);
+        if (!address.empty()) {
+            gtk_editable_set_text(GTK_EDITABLE(view->importSource), address.c_str());
+            view->loadConnection();
+        }
+        return true;
+    }
+
+    // The PostgreSQL form inside an open connection dialog (the --startup-check and --check fixtures drive it).
+    static ConnectionEditor::View* connectionForm(GtkWidget* dialog) {
+        auto state = dialog ? static_cast<ConnectionDialog*>(g_object_get_data(G_OBJECT(dialog), "connection-dialog")) : nullptr;
+        return state ? state->postgres : nullptr;
     }
 
     void configureSsh() {
@@ -307,7 +478,7 @@
         }), key);
         auto secret = field(4, "SSH password or key passphrase", enteredSshSecret, true);
         gtk_box_append(GTK_BOX(body), fields);
-        auto remember = gtk_check_button_new_with_label("Remember SSH secret when saving the profile");
+        auto remember = gtk_check_button_new_with_label("Remember SSH secret when saving the connection");
         gtk_check_button_set_active(GTK_CHECK_BUTTON(remember), settings.rememberSecret);
         gtk_box_append(GTK_BOX(body), remember);
         auto trust = gtk_check_button_new_with_label("Reset recorded host key");
@@ -342,7 +513,7 @@
         }), secret);
         g_signal_connect_swapped(cancel, "clicked", G_CALLBACK(gtk_window_destroy), modal);
         g_signal_connect_swapped(direct, "clicked", G_CALLBACK(+[](Form* form) {
-            if (form->prior) gtk_editable_set_text(GTK_EDITABLE(form->owner->passwordEntry), "");
+            if (form->prior) form->owner->passwordDraft.clear();
             form->owner->configuredSsh.reset();
             form->owner->enteredSshSecret.clear();
             form->owner->updateControls();
@@ -365,7 +536,7 @@
             if (form->prior && form->prior->host == settings.host && form->prior->port == value &&
                 !gtk_check_button_get_active(GTK_CHECK_BUTTON(form->trust))) settings.hostKey = form->prior->hostKey;
             if (!form->prior || !settings.matchesAuthentication(*form->prior))
-                gtk_editable_set_text(GTK_EDITABLE(form->owner->passwordEntry), "");
+                form->owner->passwordDraft.clear();
             form->owner->configuredSsh = std::move(settings);
             form->owner->enteredSshSecret = text(form->secret);
             form->owner->updateControls();
@@ -378,7 +549,7 @@
         if (busy || uri.empty() || !profileStoreReady) return;
         std::unique_ptr<char, decltype(&g_free)> text(g_strdup(gtk_editable_get_text(GTK_EDITABLE(profileName))), g_free);
         if (!*g_strstrip(text.get())) {
-            gtk_label_set_text(GTK_LABEL(profileNotice), "Enter a profile name.");
+            gtk_label_set_text(GTK_LABEL(profileNotice), "Enter a connection name.");
             return;
         }
         try {
@@ -444,22 +615,15 @@
                 if (settingsWereCurrent) activeProfileSettings = profile;
                 if (settingsWereCurrent) { connectionFailures.erase(profile.id); retryPassword.erase(profile.id); }
                 sessionProfilePasswords.remember(password, profile, profile.address, connectedSsh);
-                const auto displayName = profile.displayName();
                 activeProfile = profile.id;
                 activeProduction = profile.production;
-                if (isNew) {
-                    workspaceWritable = true;
-                    gtk_string_list_append(profileNames(), displayName.c_str());
-                } else {
-                    const char* replacement[] = {displayName.c_str(), nullptr};
-                    gtk_string_list_splice(profileNames(), index + 1, 1, replacement);
-                }
-                gtk_drop_down_set_selected(GTK_DROP_DOWN(profilePicker), index + 1);
+                if (isNew) workspaceWritable = true;
+                selectedProfileId = profile.id;
                 pickProfile();
-                gtk_menu_button_popdown(GTK_MENU_BUTTON(profileSave));
+                gtk_menu_button_popdown(GTK_MENU_BUTTON(connectionMenu));
                 gtk_label_set_text(GTK_LABEL(status), ("Saved " + profile.name + "." + outcome.connectionLabel).c_str());
                 flushDrafts();
-            }, password, "Saving PostgreSQL profile…");
+            }, password, "Saving the connection…");
         } catch (const std::exception& error) {
             gtk_label_set_text(GTK_LABEL(profileNotice), error.what());
         }
@@ -469,16 +633,16 @@
         auto found = std::ranges::find(profiles, id, &SavedConnection::id);
         const auto target = id.empty() ? selectedConnection() : found == profiles.end() ? nullptr : &*found;
         if (!target || busy || !profileStoreReady) return;
-        auto alert = gtk_alert_dialog_new("Remove saved profile?");
+        auto alert = gtk_alert_dialog_new("Remove saved connection?");
         auto details = target->name + " and its remembered password will be removed from the connection list. Saved SQL and the current session are kept.";
         gtk_alert_dialog_set_detail(alert, details.c_str());
-        const char* buttons[] = {"Cancel", "Remove profile", nullptr};
+        const char* buttons[] = {"Cancel", "Remove connection", nullptr};
         gtk_alert_dialog_set_buttons(alert, buttons);
         gtk_alert_dialog_set_cancel_button(alert, 0);
         gtk_alert_dialog_set_default_button(alert, 0);
         struct Removal { Workspace* owner; std::string id; };
         auto removal = new Removal{this, target->id};
-        gtk_menu_button_popdown(GTK_MENU_BUTTON(profileSave));
+        gtk_menu_button_popdown(GTK_MENU_BUTTON(connectionMenu));
         gtk_alert_dialog_choose(alert, GTK_WINDOW(window), nullptr, +[](GObject* source, GAsyncResult* result, gpointer data) {
             std::unique_ptr<Removal> removal(static_cast<Removal*>(data));
             if (gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(source), result, nullptr) == 1)
@@ -504,17 +668,12 @@
             sessionProfilePasswords.remove(profile.id);
             connectionFailures.erase(profile.id);
             retryPassword.erase(profile.id);
-            const auto currentSelection = gtk_drop_down_get_selected(GTK_DROP_DOWN(profilePicker));
-            const auto removedSelection = index + 1;
-            syncingProfileNames = true;
             profiles = std::move(*saved);
-            gtk_string_list_remove(profileNames(), index + 1);
-            if (currentSelection != GTK_INVALID_LIST_POSITION) {
-                gtk_drop_down_set_selected(GTK_DROP_DOWN(profilePicker),
-                    currentSelection == removedSelection ? 0 : currentSelection - (currentSelection > removedSelection));
+            if (selectedProfileId == profile.id) {
+                selectedProfileId.clear();
+                pickProfile();
             }
-            syncingProfileNames = false;
-            if (currentSelection == removedSelection) pickProfile();
-            gtk_label_set_text(GTK_LABEL(status), ("Removed saved profile " + profile.name + "." + outcome.connectionLabel).c_str());
-        }, {}, "Removing saved profile…");
+            gtk_label_set_text(GTK_LABEL(status), ("Removed saved connection " + profile.name + "." + outcome.connectionLabel).c_str());
+            updateControls();
+        }, {}, "Removing saved connection…");
     }

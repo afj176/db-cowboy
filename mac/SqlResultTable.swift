@@ -53,6 +53,7 @@ struct SqlResultTable: View {
     @State private var selectedRows: Set<Int> = []
     @State private var copyFeedback = ""
     @State private var inspectedCell: InspectedCell?
+    @Environment(\.trail) private var theme
 
     private var visibleRows: [Int] {
         options?.wrappedValue.visibleRows(in: output) ?? Array(output.rows.indices)
@@ -61,7 +62,7 @@ struct SqlResultTable: View {
     var body: some View {
         Group {
             if output.columns.isEmpty {
-                Text("Choose a table or run a SELECT query.").foregroundStyle(.secondary)
+                Text("Choose a table or run a SELECT query.").font(.trail(13.5)).foregroundStyle(theme.ink3)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 let rows = visibleRows
@@ -88,7 +89,7 @@ struct SqlResultTable: View {
             LazyVStack(alignment: .leading, spacing: 0) {
                     HStack(spacing: 0) {
                         if options != nil {
-                            Text("Select").font(.caption).frame(width: 54)
+                            Color.clear.frame(width: 54, height: 1).accessibilityLabel("Select")
                         }
                         ForEach(output.columns.indices, id: \.self) { index in
                             HStack(spacing: 0) {
@@ -99,7 +100,10 @@ struct SqlResultTable: View {
                                     set: { widths[index] = $0 }))
                             }.frame(width: width(index))
                         }
-                    }.background(.regularMaterial)
+                    }
+                    .frame(minHeight: 40)
+                    .background(theme.gridHeader)
+                    .overlay(alignment: .bottom) { Rectangle().fill(theme.line).frame(height: 1) }
                     ForEach(rows, id: \.self) { row in
                         HStack(spacing: 0) {
                             if options != nil {
@@ -127,7 +131,12 @@ struct SqlResultTable: View {
                                     }
                             }
                         }
-                        Divider()
+                        .frame(minHeight: 40)
+                        .background(selectedRows.contains(row) ? theme.selectedRow : Color.clear)
+                        .overlay(alignment: .leading) {
+                            if selectedRows.contains(row) { Rectangle().fill(theme.ok).frame(width: 3) }
+                        }
+                        .overlay(alignment: .bottom) { Rectangle().fill(theme.rowLine).frame(height: 1) }
                     }
                 }
         }
@@ -141,6 +150,7 @@ struct SqlResultTable: View {
                 Button("Copy selection") { copySelection(rows) }.disabled(selectedRows.isEmpty)
                 Button("Reset view") { options.wrappedValue = ResultGridOptions() }
             }
+            .buttonStyle(.trail)
             if !copyFeedback.isEmpty { Text(copyFeedback).font(.caption).foregroundStyle(.secondary) }
             HStack {
                 let selected = min(column, output.columns.count - 1)
@@ -178,10 +188,11 @@ struct SqlResultTable: View {
     }
 
     private func cell(_ content: String, header: Bool) -> some View {
-        Text(content).font(header ? .callout.weight(.semibold) : .system(.callout, design: .monospaced))
+        Text(content).font(header ? .trail(13, .bold) : .trailMono(12.5)).foregroundStyle(theme.ink)
             .lineLimit(1).textSelection(.enabled).help(content)
-            .padding(.horizontal, 8).padding(.vertical, 5)
+            .padding(.horizontal, 14).padding(.vertical, 5)
     }
+
 
     private func width(_ column: Int) -> CGFloat {
         widths[column] ?? ResultColumnGrip.initialWidth(output.columns[column])

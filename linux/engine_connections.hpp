@@ -1,7 +1,7 @@
 #pragma once
 
 // Saved connections for MongoDB, Redis, SQLite, MySQL/MariaDB, ArangoDB and Cassandra/ScyllaDB
-// (docs/engine-connections.md): the shared library and the connection-area controls each engine page embeds.
+// (README, Saved connections): the shared library and the connection-area controls each engine page embeds.
 
 #include "engine_uri.hpp"
 #include "profile_passwords.hpp"
@@ -131,6 +131,35 @@ public:
     void unsubscribe(int id) { listeners.erase(id); }
 };
 
+// Saves a connection made in the New connection dialog (README, Saved connections): the secret goes to the
+// desktop keyring first when the policy keeps it there, then the record (never the password) is published.
+// `done` runs on the GTK main thread with an empty string on success, else the reason.
+inline void saveEngineConnection(EngineConnectionLibrary& library, EngineConnection item, std::string secret,
+                                 std::function<void(const std::string&)> done) {
+    struct Job { EngineConnectionLibrary* library; EngineConnection item; std::string secret, error; std::function<void(const std::string&)> done; };
+    auto job = new Job{&library, std::move(item), std::move(secret), {}, std::move(done)};
+    std::thread([job] {
+        try {
+            if (job->item.passwordPolicy == ProfilePasswordPolicy::keyring && !job->secret.empty())
+                EngineConnectionPasswords::write(job->item.id, job->secret);
+        } catch (const std::exception& error) { job->error = error.what(); }
+        g_idle_add(+[](gpointer data) -> gboolean {
+            std::unique_ptr<Job> finished(static_cast<Job*>(data));
+            if (finished->error.empty()) {
+                try {
+                    finished->library->put(finished->item);
+                    if (finished->item.passwordPolicy == ProfilePasswordPolicy::session && !finished->secret.empty())
+                        finished->library->rememberForSession(finished->item.id, finished->secret);
+                } catch (const std::exception& error) {
+                    finished->error = std::string("Could not save the connection. ") + error.what();
+                }
+            }
+            finished->done(finished->error);
+            return G_SOURCE_REMOVE;
+        }, job);
+    }).detach();
+}
+
 // How one engine splits, restores and recognises passwords in its own addresses (each workspace class's parser).
 struct EngineAddressRules {
     std::function<SplitAddress(const std::string&)> split;
@@ -150,7 +179,7 @@ private:
     EngineAddressRules rules;
     Connect connect;
     Entered entered;
-    GtkWidget *box{}, *picker{}, *saveButton{}, *removeButton{}, *badge{}, *notice{};
+    GtkWidget *box{}, *picker{}, *saveButton{}, *removeButton{}, *notice{};
     std::vector<std::string> shown;  // picker position - 1 -> id
     int listener = 0;
     bool syncing = false;
@@ -208,15 +237,13 @@ private:
         gtk_widget_set_sensitive(picker, library.ready() && !shown.empty());
         gtk_widget_set_sensitive(saveButton, library.ready());
         gtk_widget_set_sensitive(removeButton, library.ready() && !selectedId().empty());
-        const auto active = activeId.empty() ? std::nullopt : library.find(activeId);
-        gtk_widget_set_visible(badge, active && active->production);
         if (!library.loadError.empty()) say(library.loadError);
     }
 
     static GtkWidget* field(GtkWidget* box, const char* title, GtkWidget* input) {
         auto caption = gtk_label_new(title);
         gtk_label_set_xalign(GTK_LABEL(caption), 0);
-        gtk_widget_add_css_class(caption, "survey-caps");
+        gtk_widget_add_css_class(caption, "caps");
         gtk_box_append(GTK_BOX(box), caption);
         gtk_box_append(GTK_BOX(box), input);
         return input;
@@ -381,10 +408,6 @@ public:
         removeButton = gtk_button_new_with_label("Remove");
         gtk_widget_set_tooltip_text(removeButton, "Remove the selected saved connection");
         gtk_box_append(GTK_BOX(box), removeButton);
-        badge = gtk_label_new("Production");
-        gtk_widget_add_css_class(badge, "production-badge");
-        gtk_widget_set_valign(badge, GTK_ALIGN_CENTER);
-        gtk_widget_set_visible(badge, false);
         notice = gtk_label_new("");
         gtk_label_set_xalign(GTK_LABEL(notice), 0);
         gtk_label_set_wrap(GTK_LABEL(notice), true);
@@ -411,7 +434,6 @@ public:
     EngineConnectionBar& operator=(const EngineConnectionBar&) = delete;
 
     GtkWidget* widget() const { return box; }
-    GtkWidget* productionBadge() const { return badge; }
     GtkWidget* message() const { return notice; }
     const std::string& activeConnection() const { return activeId; }
 
@@ -442,6 +464,23 @@ public:
                 if (secret && !secret->empty()) connectWith(*current, *secret, true);
                 else askPassword(*current);
             });
+    }
+
+    // The New connection dialog: connect with the connection it just saved and the password typed there.
+    void connectNow(const std::string& id, const std::string& secret) {
+        const auto item = library.find(id);
+        if (!item) return;
+        populate();
+        if (const auto position = std::ranges::find(shown, id); position != shown.end()) {
+            syncing = true;
+            gtk_drop_down_set_selected(GTK_DROP_DOWN(picker), static_cast<guint>(position - shown.begin() + 1));
+            syncing = false;
+            refresh();
+        }
+        bool signsIn = false;
+        try { signsIn = item->engine != "sqlite" && rules.signsIn(item->address); } catch (const std::exception&) {}
+        if (signsIn && secret.empty()) return choose(id);
+        connectWith(*item, secret);
     }
 
     // The engine page reports each successful connection with the exact address it used.

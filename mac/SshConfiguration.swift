@@ -47,7 +47,8 @@ struct SshConfiguration: View {
             }
             SecureField("SSH password or key passphrase", text: $secret,
                         prompt: Text(needsSecretForRoute ? "Re-enter for this SSH route" : "SSH password or key passphrase"))
-            Toggle("Remember SSH secret when saving the profile", isOn: $draft.rememberSecret)
+            Toggle("Remember SSH secret when saving the connection", isOn: $draft.rememberSecret)
+
             if prior?.hostKey.isEmpty == false {
                 Toggle("Reset recorded SSH host key on reconnect", isOn: trustReset)
                     .disabled(prior?.host != draft.host || prior?.port != Int(port))

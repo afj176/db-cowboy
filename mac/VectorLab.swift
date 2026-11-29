@@ -97,8 +97,7 @@ struct VectorLab: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                RowdyArt(pose: "05-vector-exploration", size: 48)
-                Text("Vector Lab").font(.title2.bold())
+                Text("Vector Lab").font(.trail(22, .heavy))
                 Text(endpoint).foregroundStyle(.secondary)
                 Spacer()
                 Label("Read-only", systemImage: "lock")
@@ -228,7 +227,8 @@ struct VectorLab: View {
                     Button(view.name) { Task { await restoreInvestigation(view) } }
                 }
             } else if profileID == nil {
-                Text("Save this connection as a profile to keep investigations.")
+                Text("Save this connection to keep investigations.")
+
             } else {
                 Text("No saved investigations")
             }

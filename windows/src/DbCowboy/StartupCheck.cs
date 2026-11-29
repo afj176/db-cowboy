@@ -10,7 +10,7 @@ namespace DbCowboy;
 
 internal sealed class StartupCheck
 {
-    internal const string DraftTitle = "Survey Office startup fixture";
+    internal const string DraftTitle = "Trail Map startup fixture";
     internal const string DraftSql = "SELECT 42 AS startup_probe;";
 
     readonly string directory = Path.Combine(Path.GetTempPath(), "dbcowboy-window-fixture-" + Guid.NewGuid().ToString("N"));
@@ -45,7 +45,7 @@ internal sealed class StartupCheck
         }
         catch (Exception error) { failure ??= error; }
         var message = failure is null
-            ? "Windows startup check passed: Survey Office themes, restored SQL draft, scoped PostgreSQL history, and six engine workspaces." +
+            ? "Windows startup check passed: Light and Dark appearances, restored SQL draft, scoped PostgreSQL history, and six engine workspaces in the shared shell." +
               (PostgresFixtureVerified ? " PostgreSQL workbench, read-only controls, and staged insert verified against the local fixture." : "") +
               (MongoFixtureVerified ? " MongoDB aggregation provenance verified against the local fixture." : "") +
               (RedisFixtureVerified ? " Redis paging and database switching verified against the local fixture." : "") +
@@ -177,13 +177,19 @@ public sealed partial class MainWindow
 
     async Task VerifySurveyAppearances()
     {
-        if (nav.PaneFooter is not ThemeSwitch picker)
-            throw new InvalidOperationException("The Survey Office appearance menu was not mounted.");
-        if (SurveyPalette.ParsePreference("Light") != SurveyAppearance.SurveyPaper ||
-            SurveyPalette.ParsePreference("Dark") != SurveyAppearance.PineNight ||
+        if (appearanceSwitch is not ThemeSwitch picker || picker.XamlRoot is null)
+            throw new InvalidOperationException("The appearance button was not mounted on the connection rail.");
+        // Light and Dark keep their mode; the retired palettes and anything unknown follow the system.
+        if (SurveyPalette.ParsePreference("Light") != SurveyAppearance.Light ||
+            SurveyPalette.ParsePreference("SurveyPaper") != SurveyAppearance.Light ||
+            SurveyPalette.ParsePreference("Dark") != SurveyAppearance.Dark ||
+            SurveyPalette.ParsePreference("PineNight") != SurveyAppearance.Dark ||
+            SurveyPalette.ParsePreference("Blueprint") != SurveyAppearance.System ||
+            SurveyPalette.ParsePreference("CanyonClay") != SurveyAppearance.System ||
+            SurveyPalette.ParsePreference("MidnightTransit") != SurveyAppearance.System ||
             SurveyPalette.ParsePreference("Default") != SurveyAppearance.System ||
             SurveyPalette.ParsePreference("3") != SurveyAppearance.System)
-            throw new InvalidOperationException("Older appearance preferences no longer map to the same mode.");
+            throw new InvalidOperationException("Older appearance preferences no longer map to the expected mode.");
 
         var original = appearance;
         try
@@ -191,17 +197,13 @@ public sealed partial class MainWindow
             foreach (var choice in Enum.GetValues<SurveyAppearance>().Where(choice => choice != SurveyAppearance.System))
             {
                 picker.Choose(choice);
-                var palette = SurveyPalette.For(choice);
+                var tokens = Trail.Of(choice == SurveyAppearance.Dark);
                 var theme = SurveyPalette.RequestedTheme(choice);
-                var paper = SurveyPalette.Color(palette.Paper);
-                var accent = SurveyPalette.Color(palette.Accent);
-                var header = SurveyPalette.Color(palette.Header);
                 bool Applied() => root.RequestedTheme == theme &&
                     (HighContrast ||
-                    (titleBar?.Background is SolidColorBrush titleBrush && titleBrush.Color == header &&
-                     run.Background is SolidColorBrush runBrush && runBrush.Color == accent &&
-                     nav.Resources.ThemeDictionaries[palette.Dark ? "Default" : "Light"] is ResourceDictionary resources &&
-                     resources["NavigationViewContentBackground"] is SolidColorBrush pageBrush && pageBrush.Color == paper));
+                    (railPane?.Background is SolidColorBrush railBrush && railBrush.Color == tokens.Rail &&
+                     run.Background is SolidColorBrush runBrush && runBrush.Color == tokens.Accent &&
+                     shellMain.Background is SolidColorBrush pageBrush && pageBrush.Color == tokens.Paper));
                 for (int attempt = 0; attempt < 25 && !Applied(); attempt++) await Task.Delay(20);
 
                 var saved = Store.Load<WorkspaceState>(WorkspaceState.File, []);
@@ -1309,8 +1311,10 @@ public sealed partial class MainWindow
     T RequireControl<T>(string route, Predicate<T> matches, string? name = null) where T : FrameworkElement =>
         FindControl(route, matches) ?? throw new InvalidOperationException($"The {route} control {name ?? typeof(T).Name} is unavailable.");
 
+    /// <summary>Finds a control on a route's page or, for the engines, in its object explorer in the sidebar.</summary>
     T? FindControl<T>(string route, Predicate<T> matches) where T : FrameworkElement =>
-        FindVisualControl(pages[route], matches);
+        FindVisualControl(pages[route], matches) ??
+        (engineExplorers.TryGetValue(route, out var explorer) ? FindVisualControl(explorer, matches) : null);
 
     static T? FindVisualControl<T>(DependencyObject? rootElement, Predicate<T> matches) where T : FrameworkElement
     {

@@ -9,7 +9,7 @@ using Windows.UI.ViewManagement;
 namespace DbCowboy;
 
 /// <summary>
-/// Survey Office palette shared by the database pages.
+/// Trail Map look shared by the database pages.
 /// Windows high contrast always wins over them.
 /// </summary>
 public sealed partial class MainWindow
@@ -18,9 +18,9 @@ public sealed partial class MainWindow
 
     static class Brand
     {
-        public static readonly Color Paper = Hex(0xFAF9F3), Ink = Hex(0x183B31), Muted = Hex(0x52685C), Copper = Hex(0xC84D20), Action = Hex(0xB4441B),
-            Night = Hex(0x10221C), Raised = Hex(0x1B342A), Silver = Hex(0xBCD2C3), Amber = Hex(0xF5B761), Line = Hex(0x829789),
-            Teal = Hex(0x287A58), Mint = Hex(0x8ED3B0), Danger = Hex(0xB43D3C), Cream = Hex(0xFFF0D2);
+        public static readonly Color Paper = Hex(0xF7F5EF), Ink = Hex(0x17221D), Muted = Hex(0x5B6A62), Copper = Hex(0xC2461B), Action = Hex(0xC2461B),
+            Night = Hex(0x111C18), Raised = Hex(0x16241F), Silver = Hex(0xA9B8B0), Amber = Hex(0xF0A27A), Line = Hex(0xCFCAB9),
+            Teal = Hex(0x1F7A6A), Mint = Hex(0x4FC3A1), Danger = Hex(0x9A3412), Cream = Hex(0xFBE7DC);
         static Color Hex(int rgb) => Color.FromArgb(255, (byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb);
         public static Color Fade(Color color, byte alpha) => Color.FromArgb(alpha, color.R, color.G, color.B);
         public static readonly FontFamily Display = new("ms-appx:///Assets/Manrope.ttf#Manrope");
@@ -60,7 +60,7 @@ public sealed partial class MainWindow
         // The stock dialog is capped at 548 px, which clipped the row editor and the connection form.
         dialog.Resources["ContentDialogMaxWidth"] = 720d;
         if (dialog.Title is string title) dialog.Title = Display(title, 20);
-        dialog.CornerRadius = new CornerRadius(12);
+        dialog.CornerRadius = new CornerRadius(16);
         return dialog;
     }
 
@@ -107,12 +107,13 @@ public sealed partial class MainWindow
     /// <summary>Runs <paramref name="apply"/> now and whenever the element's theme changes, passing whether it is dark.</summary>
     static T Themed<T>(T element, Action<T, bool> apply) where T : FrameworkElement => BrandUi.Themed(element, apply);
 
-    /// <summary>A Manrope heading. Body text and controls stay on the system font.</summary>
+    /// <summary>A Manrope heading: 800 weight with tight tracking for titles, 700 for card headings.</summary>
     static TextBlock Display(string text, double size = 28)
     {
         var label = Text(text, size);
-        label.FontSize = size; label.FontFamily = Brand.Display; label.FontWeight = Microsoft.UI.Text.FontWeights.Bold;
-        label.LineHeight = size * 1.15; label.CharacterSpacing = -10;
+        label.FontSize = size; label.FontFamily = Brand.Display;
+        label.FontWeight = size >= 20 ? Microsoft.UI.Text.FontWeights.ExtraBold : Microsoft.UI.Text.FontWeights.Bold;
+        label.LineHeight = size * 1.15; label.CharacterSpacing = size >= 20 ? -26 : -8;
         return label;
     }
 
@@ -122,11 +123,11 @@ public sealed partial class MainWindow
         return Themed(label, (l, dark) => l.Foreground = HighContrast ? SystemText() : BrandUi.MutedBrush(dark));
     }
 
-    /// <summary>A small uppercase section label.</summary>
+    /// <summary>A caps label: 11px, 700, uppercase, 1px tracking, ink-3.</summary>
     static TextBlock Eyebrow(string text)
     {
         var label = Muted(text.ToUpperInvariant(), 11);
-        label.CharacterSpacing = 80; label.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+        label.FontSize = 11; label.CharacterSpacing = 90; label.FontWeight = Microsoft.UI.Text.FontWeights.Bold;
         return label;
     }
 
@@ -135,27 +136,52 @@ public sealed partial class MainWindow
 
     static Color ToneColor(Tone tone, bool dark) => tone switch
     {
-        Tone.Accent => SurveyPalette.Color(BrandUi.Palette(dark).Accent),
-        Tone.Good => dark ? Brand.Mint : Brand.Teal,
-        Tone.Warn => dark ? Color.FromArgb(255, 240, 140, 135) : Brand.Danger,
-        _ => SurveyPalette.Color(BrandUi.Palette(dark).Muted)
+        Tone.Accent => Trail.Of(dark).Accent,
+        Tone.Good => Trail.Of(dark).Ok,
+        Tone.Warn => dark ? Color.FromArgb(255, 0xF0, 0xA2, 0x7A) : Brand.Danger,
+        _ => Trail.Of(dark).Ink3
     };
+
+    /// <summary>The soft fill and text colour of a pill in each tone.</summary>
+    static (Color Back, Color Text) PillColors(Tone tone, bool dark)
+    {
+        var t = Trail.Of(dark);
+        return tone switch
+        {
+            Tone.Good => (t.OkSoft, t.OkText),
+            Tone.Warn => (t.ProductionBack, t.ProductionText),
+            Tone.Accent => dark ? (Color.FromArgb(255, 0x3A, 0x24, 0x18), Color.FromArgb(255, 0xF3, 0xC2, 0xA6)) : (Color.FromArgb(255, 0xFB, 0xEB, 0xDD), Color.FromArgb(255, 0x8A, 0x3A, 0x12)),
+            _ => (t.Track, t.Ink2)
+        };
+    }
 
     /// <summary>A compact status label: tinted fill with matching text so state reads at a glance.</summary>
     static Border Pill(string text, Tone tone = Tone.Neutral)
     {
         var label = new TextBlock { Text = text, FontSize = 12, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextWrapping = TextWrapping.NoWrap };
-        var pill = new Border { Child = label, Padding = new Thickness(9, 3, 9, 4), CornerRadius = new CornerRadius(10), VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Left, BorderThickness = new Thickness(1) };
+        var pill = new Border { Child = label, Padding = new Thickness(9, 3, 9, 4), CornerRadius = new CornerRadius(11), VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Left, BorderThickness = new Thickness(0) };
         return Themed(pill, (p, dark) =>
         {
-            if (HighContrast) { p.ClearValue(Border.BackgroundProperty); label.ClearValue(TextBlock.ForegroundProperty); p.BorderBrush = label.Foreground; return; }
-            var color = ToneColor(tone, dark);
-            p.Background = new SolidColorBrush(Brand.Fade(color, dark ? (byte)46 : (byte)30)); p.BorderBrush = new SolidColorBrush(Brand.Fade(color, 90)); label.Foreground = new SolidColorBrush(color);
+            if (HighContrast) { p.ClearValue(Border.BackgroundProperty); label.ClearValue(TextBlock.ForegroundProperty); p.BorderThickness = new Thickness(1); p.BorderBrush = label.Foreground; return; }
+            var (back, ink) = PillColors(tone, dark);
+            p.Background = new SolidColorBrush(back); label.Foreground = new SolidColorBrush(ink);
+        });
+    }
+
+    /// <summary>The small caps PRODUCTION badge.</summary>
+    static Border ProductionBadge()
+    {
+        var label = new TextBlock { Text = "PRODUCTION", FontSize = 10.5, FontWeight = Microsoft.UI.Text.FontWeights.Bold, CharacterSpacing = 30 };
+        var badge = new Border { Child = label, Padding = new Thickness(6, 2, 6, 3), CornerRadius = new CornerRadius(5), VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Left };
+        return Themed(badge, (b, dark) =>
+        {
+            if (HighContrast) { b.ClearValue(Border.BackgroundProperty); label.ClearValue(TextBlock.ForegroundProperty); b.BorderThickness = new Thickness(1); b.BorderBrush = SystemText(); return; }
+            var t = Trail.Of(dark); b.Background = new SolidColorBrush(t.ProductionBack); label.Foreground = new SolidColorBrush(t.ProductionText);
         });
     }
 
     /// <summary>A brand surface: white on paper in light, raised on night in dark.</summary>
-    static Border Surface(FrameworkElement child, double padding = 20, double radius = 12) => BrandUi.Card(child, padding, radius);
+    static Border Surface(FrameworkElement child, double padding = 20, double radius = 14) => BrandUi.Card(child, padding, radius);
 
     /// <summary>One headline number with its label; <paramref name="set"/> updates it in place.</summary>
     static Border Tile(string label, string value, out Action<string, string?> set, string caption = "")
@@ -297,16 +323,16 @@ public sealed partial class MainWindow
     }
 
     static Grid PageHeader(string title, string description, params UIElement[] actions) =>
-        PageHeader(Display(title, 30), Muted(description, 14), actions.Length == 0 ? null : ScrollTools(Row(actions)));
+        PageHeader(Display(title, 26), Muted(description, 13), actions.Length == 0 ? null : ScrollTools(Row(actions)));
 
     /// <summary>A toolbar button with an icon and a label. The tooltip says what it does and names its shortcut.</summary>
     static Button ToolButton(Symbol icon, string label, RoutedEventHandler handler, string? tip = null, bool accent = false)
     {
         var text = new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center };
         var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        content.Children.Add(new Viewbox { Width = 15, Height = 15, Child = new SymbolIcon(icon), VerticalAlignment = VerticalAlignment.Center });
+        content.Children.Add(new Viewbox { Width = 13, Height = 13, Child = new SymbolIcon(icon), VerticalAlignment = VerticalAlignment.Center });
         content.Children.Add(text);
-        var button = new Button { Content = content, Padding = new Thickness(11, 7, 13, 7), VerticalAlignment = VerticalAlignment.Center };
+        var button = new Button { Content = content, Padding = new Thickness(11, 6, 12, 6), MinHeight = 32, FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
         button.Click += handler;
         AutomationProperties.SetName(button, label);
         if (tip != null) ToolTipService.SetToolTip(button, tip);
@@ -326,10 +352,6 @@ public sealed partial class MainWindow
 
     static Button IconButton(Symbol icon, string name, RoutedEventHandler handler) => IconButton(new SymbolIcon(icon), name, handler);
 
-    /// <summary>A thin vertical rule that separates groups inside a command bar.</summary>
-    static Border ToolSeparator() =>
-        Themed(new Border { Width = 1, Height = 22, Margin = new Thickness(4, 0, 4, 0), VerticalAlignment = VerticalAlignment.Center },
-            (rule, dark) => rule.Background = HighContrast ? SystemAccent() : BrandUi.LineBrush(dark));
 
     /// <summary>
     /// A command bar: one group on the left, one on the right. When both no longer fit on one row,

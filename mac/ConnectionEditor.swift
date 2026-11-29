@@ -11,7 +11,9 @@ struct ConnectionEditor: View {
     let open: (SavedConnection, String, String) async throws -> Void
     let startup: EngineStartupProbe?
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.trail) private var theme
     @State private var fields: PostgresConnectionFields
+
     @State private var profile: SavedConnection
     @State private var password = ""
     @State private var needsPasswordForRoute = false
@@ -47,84 +49,26 @@ struct ConnectionEditor: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            HStack {
-                RowdyArt(pose: "03-connect", size: 48)
-                Text(original == nil ? "New PostgreSQL connection" : "Edit PostgreSQL connection").font(.title2.bold())
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(original.map { "Edit \($0.displayName)" } ?? "New PostgreSQL connection")
+                    .font(.trail(22, .heavy)).tracking(-0.5).foregroundStyle(theme.ink)
+                Text("Paste a connection string or fill in the fields. Nothing is saved until you connect.")
+                    .font(.trail(13.5)).foregroundStyle(theme.ink3)
             }
-            Form {
-                DisclosureGroup("Import or copy connection string") {
-                    SecureField("PostgreSQL URL or connection string", text: $importText)
-                    HStack {
-                        Button("Import", action: loadConnection).disabled(importText.isEmpty)
-                        Button("Copy PostgreSQL URL", action: copyConnection)
-                    }
-                }
-                Section("Endpoint") {
-                    TextField("Connection name", text: $profile.name)
-                    TextField("Host", text: routeField(\.host)).focused($field, equals: .host)
-                    TextField("Port", text: routeField(\.port))
-                    TextField("Database", text: routeField(\.database)).focused($field, equals: .database)
-                    TextField("User", text: routeField(\.user))
-                    SecureField("Password", text: $password, prompt: Text(needsPasswordForRoute ? "Re-enter for this endpoint" : "Password"))
-                        .focused($field, equals: .password)
-                }
-                Section("Security") {
-                    Picker("Password storage", selection: $profile.passwordPolicy) {
-                        ForEach(ProfilePasswordPolicy.allCases, id: \.self) { policy in Text(policy.rawValue).tag(policy) }
-                    }
-                    Picker("TLS", selection: routeField(\.sslMode)) {
-                        ForEach(PostgresConnectionFields.sslModes, id: \.self) { mode in
-                            Text(mode.isEmpty ? (original == nil ? "Automatic" : "Driver default") : mode).tag(mode)
-                        }
-                    }.focused($field, equals: .tls)
-                    DisclosureGroup("TLS certificates", isExpanded: $showCertificates) {
-                        certificateField("Root CA", text: routeField(\.rootCertificate))
-                        certificateField("Client certificate", text: routeField(\.clientCertificate))
-                        certificateField("Client private key", text: routeField(\.clientKey))
-                    }
-                    LabeledContent("Transport") {
-                        Button {
-                            showSsh = true
-                        } label: {
-                            Text(profile.ssh.map { "\($0.user)@\($0.host):\($0.port)" } ?? "Direct · Configure SSH…")
-                        }
-                    }
-                }
-                Section("Profile") {
-                    TextField("Tag", text: Binding(get: { profile.tag ?? "" }, set: { profile.tag = $0 }))
-                    Toggle("Favorite", isOn: Binding(get: { profile.favorite == true }, set: { profile.favorite = $0 }))
-                    Toggle("Production connection", isOn: Binding(get: { profile.production == true }, set: { profile.production = $0 }))
-                    Picker("On connect", selection: Binding(get: { profile.startsReadOnly != false },
-                                                             set: { profile.startsReadOnly = $0 })) {
-                        Text("Read-only").tag(true)
-                        Text("Review writes before applying").tag(false)
-                    }
-                }
-            }.frame(minHeight: 400, maxHeight: 510).disabled(working)
-            if let failure {
-                VStack(alignment: .leading, spacing: 4) {
-                    Label(failure.headline, systemImage: "exclamationmark.circle").font(.callout.bold())
-                    Text(failure.advice).font(.callout)
-                    HStack {
-                        Button(failure.actionTitle) { focusOnFailure(failure.stage) }
-                        Button("Copy diagnostic summary") { copyDiagnostic(failure.summary, asTechnical: false, to: .general) }
-                        if !copyFeedback.isEmpty { Text(copyFeedback).font(.caption) }
-                    }
-                    if !failure.details.isEmpty {
-                        DisclosureGroup("Technical details") {
-                            ScrollView {
-                                Text(failure.details).font(.caption.monospaced()).textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }.frame(maxHeight: 100)
-                            Button("Copy technical details") { copyDiagnostic(failure.technicalReport, asTechnical: true, to: .general) }
-                        }.id(failure.headline)
-                    }
-                }
-            } else if !status.isEmpty { Text(status).textSelection(.enabled).font(.callout) }
-            HStack {
+            .padding(EdgeInsets(top: 24, leading: 28, bottom: 4, trailing: 28))
+            ScrollView {
+                fieldsForm.padding(EdgeInsets(top: 18, leading: 28, bottom: 18, trailing: 28))
+            }
+            .disabled(working)
+            VStack(alignment: .leading, spacing: 10) {
+                checkStrip
+                diagnostics
+            }
+            .padding(.horizontal, 28)
+            HStack(spacing: 10) {
                 if working { ProgressView().controlSize(.small) }
-                Button("Test connection") { runProbe() }.disabled(working)
+                Button("Test") { runProbe() }.disabled(working)
                 Spacer()
                 Button(probe == nil ? "Cancel" : "Cancel test") {
                     if let probe {
@@ -133,12 +77,19 @@ struct ConnectionEditor: View {
                         probe.cancel()
                     } else { dismiss() }
                 }.keyboardShortcut(.cancelAction).disabled(cancellingProbe || (working && probe == nil))
-                Button("Save profile") { saveProfile(using: save, progress: "Saving profile…") }.disabled(working)
-                Button("Save & connect") {
+                Button("Save") { saveProfile(using: save, progress: "Saving connection…") }
+                    .disabled(working).help("Save without connecting")
+                Button("Connect") {
                     saveProfile(using: open, progress: "Checking the connection…")
-                }.keyboardShortcut(.defaultAction).disabled(working || !canOpen)
+                }
+                .buttonStyle(.trailPrimary)
+                .keyboardShortcut(.defaultAction).disabled(working || !canOpen)
             }
-        }.padding(20).frame(width: 530).interactiveDismissDisabled(working)
+            .buttonStyle(.trail)
+            .padding(EdgeInsets(top: 18, leading: 28, bottom: 22, trailing: 28))
+        }
+        .frame(minWidth: 560, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .interactiveDismissDisabled(working)
             .onChange(of: fields) { _ in clearTestResult() }
             .onChange(of: password) { _ in clearTestResult() }
             .onChange(of: profile.passwordPolicy) { _ in clearTestResult() }
@@ -148,6 +99,190 @@ struct ConnectionEditor: View {
             .task {
                 if let startup { await startup.run { try await verifyStartup(startup) } }
             }
+    }
+
+    private var fieldsForm: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            TrailLabeled("Connection string") {
+                HStack(spacing: 8) {
+                    SecureField("Connection string", text: $importText,
+                                prompt: Text("postgresql://user@host:5432/database"))
+                        .trailField(mono: true).onSubmit(loadConnection)
+                    Button("Fill fields", action: loadConnection).disabled(importText.isEmpty)
+                    Button("Copy URL", action: copyConnection).help("Copy the PostgreSQL URL without the password")
+                }
+                .buttonStyle(.trail)
+            }
+            HStack(alignment: .top, spacing: 12) {
+                TrailLabeled("Host") {
+                    TextField("Host", text: routeField(\.host)).focused($field, equals: .host).trailField()
+                }
+                TrailLabeled("Port") { TextField("Port", text: routeField(\.port)).trailField() }.frame(width: 120)
+            }
+            HStack(alignment: .top, spacing: 12) {
+                TrailLabeled("User") { TextField("User", text: routeField(\.user)).trailField() }
+                TrailLabeled("Password") {
+                    SecureField("Password", text: $password, prompt: Text(needsPasswordForRoute ? "Re-enter for this endpoint" : "Password"))
+                        .focused($field, equals: .password).trailField()
+                }
+            }
+            HStack(alignment: .top, spacing: 12) {
+                TrailLabeled("Database") {
+                    TextField("Database", text: routeField(\.database)).focused($field, equals: .database).trailField()
+                }
+                TrailLabeled("Name") { TextField("Connection name", text: $profile.name).trailField() }
+            }
+            HStack(alignment: .top, spacing: 16) {
+                TrailLabeled("Remember password") {
+                    TrailSegmented("Remember password", selection: $profile.passwordPolicy, segments: [
+                        TrailSegment("Keychain", ProfilePasswordPolicy.keychain),
+                        TrailSegment("This session", ProfilePasswordPolicy.session),
+                        TrailSegment("Ask", ProfilePasswordPolicy.ask)
+                    ])
+                }
+                TrailLabeled("Opens as") {
+                    TrailSegmented("Opens as", selection: Binding(get: { profile.startsReadOnly != false },
+                                                                  set: { profile.startsReadOnly = $0 }),
+                                   segments: [TrailSegment("Read-only", true), TrailSegment("Editable", false)])
+                        .help("Editable sessions still review every write before it runs.")
+                }
+            }
+            disclosureRow
+            if showCertificates { tlsSettings }
+            HStack(alignment: .top, spacing: 12) {
+                TrailLabeled("Tag") {
+                    TextField("Tag", text: Binding(get: { profile.tag ?? "" }, set: { profile.tag = $0 })).trailField()
+                }
+                .frame(maxWidth: 260)
+                Spacer()
+            }
+        }
+    }
+
+    private var tlsTitle: String {
+        fields.sslMode.isEmpty ? (original == nil ? "automatic" : "driver default") : fields.sslMode
+    }
+
+    private var disclosureRow: some View {
+        HStack(spacing: 18) {
+            Button { showCertificates.toggle() } label: {
+                Label("TLS: \(tlsTitle)", systemImage: showCertificates ? "chevron.down" : "chevron.right")
+            }
+            Button { showSsh = true } label: {
+                Label("SSH tunnel: " + (profile.ssh.map { "\($0.user)@\($0.host):\($0.port)" } ?? "off"),
+                      systemImage: "chevron.right")
+            }
+            Toggle("Production", isOn: Binding(get: { profile.production == true }, set: { profile.production = $0 }))
+                .toggleStyle(.checkbox)
+            Toggle("Favorite", isOn: Binding(get: { profile.favorite == true }, set: { profile.favorite = $0 }))
+                .toggleStyle(.checkbox)
+        }
+        .buttonStyle(.plain)
+        .font(.trail(13.5, .semibold))
+        .foregroundStyle(theme.ink)
+    }
+
+    private var tlsSettings: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Picker("TLS mode", selection: routeField(\.sslMode)) {
+                ForEach(PostgresConnectionFields.sslModes, id: \.self) { mode in
+                    Text(mode.isEmpty ? (original == nil ? "Automatic" : "Driver default") : mode).tag(mode)
+                }
+            }
+            .focused($field, equals: .tls)
+            .frame(maxWidth: 320)
+            certificateField("Root CA", text: routeField(\.rootCertificate))
+            certificateField("Client certificate", text: routeField(\.clientCertificate))
+            certificateField("Client private key", text: routeField(\.clientKey))
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 12).fill(theme.surface))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(theme.line, lineWidth: 1))
+    }
+
+    private enum StepState { case waiting, running, done, failed }
+
+    private struct CheckStep {
+        let stage: ConnectionProbeFailure.Stage
+        let title: String
+    }
+
+    private var checkSteps: [CheckStep] {
+        var steps: [CheckStep] = []
+        if profile.ssh != nil { steps.append(CheckStep(stage: .ssh, title: "SSH tunnel")) }
+        steps.append(CheckStep(stage: .reach, title: "Reached host"))
+        steps.append(CheckStep(stage: .encryption, title: fields.sslMode == "disable" ? "TLS off" : "TLS verified"))
+        steps.append(CheckStep(stage: .signIn, title: "Signed in"))
+        steps.append(CheckStep(stage: .database, title: "Opening \(fields.database.isEmpty ? "database" : fields.database)"))
+        return steps
+    }
+
+    private func stepState(_ index: Int, of steps: [CheckStep]) -> StepState {
+        if completedTest { return .done }
+        if let failure, let failed = steps.firstIndex(where: { $0.stage == failure.stage }) {
+            return index < failed ? .done : index == failed ? .failed : .waiting
+        }
+        if working { return index == 0 ? .running : .waiting }
+        return .waiting
+    }
+
+    private func stepColor(_ state: StepState) -> Color {
+        switch state {
+        case .done: return theme.ok
+        case .failed: return theme.warningText
+        case .running, .waiting: return theme.ink2
+        }
+    }
+
+    /// The staged check: Reached host → TLS verified → Signed in → Opening the database, on a soft teal panel.
+    private var checkStrip: some View {
+        let steps = checkSteps
+        return HStack(spacing: 16) {
+            ForEach(Array(steps.enumerated()), id: \.offset) { item in
+                let state = stepState(item.offset, of: steps)
+                HStack(spacing: 6) {
+                    if state == .running {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: state == .done ? "checkmark.circle.fill" : state == .failed ? "xmark.circle.fill" : "circle.dashed")
+                            .foregroundStyle(stepColor(state))
+                    }
+                    Text(item.element.title).font(.trail(13, .semibold)).foregroundStyle(stepColor(state))
+                }
+                .accessibilityElement(children: .combine)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .background(RoundedRectangle(cornerRadius: 12).fill(theme.okSoft))
+    }
+
+    @ViewBuilder private var diagnostics: some View {
+        if let failure {
+            VStack(alignment: .leading, spacing: 4) {
+                Label(failure.headline, systemImage: "exclamationmark.circle").font(.trail(13.5, .bold))
+                Text(failure.advice).font(.trail(13))
+                HStack {
+                    Button(failure.actionTitle) { focusOnFailure(failure.stage) }
+                    Button("Copy diagnostic summary") { copyDiagnostic(failure.summary, asTechnical: false, to: .general) }
+                    if !copyFeedback.isEmpty { Text(copyFeedback).font(.trail(12)) }
+                }
+                .buttonStyle(.trail)
+                if !failure.details.isEmpty {
+                    DisclosureGroup("Technical details") {
+                        ScrollView {
+                            Text(failure.details).font(.trailMono(11)).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }.frame(maxHeight: 100)
+                        Button("Copy technical details") { copyDiagnostic(failure.technicalReport, asTechnical: true, to: .general) }
+                    }.id(failure.headline)
+                }
+            }
+            .foregroundStyle(theme.ink)
+        } else if !status.isEmpty {
+            Text(status).textSelection(.enabled).font(.trail(13)).foregroundStyle(theme.ink2)
+        }
     }
 
     private func applySsh(_ settings: SshSettings?, secret: String) {

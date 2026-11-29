@@ -9,7 +9,7 @@ public sealed partial class MainWindow
     bool tablePartialProjection;
     bool tableHasNextPage;
     ContentDialog? activeConfirmation;
-    Db Connected() => db ?? throw new InvalidOperationException("Connect to a Postgres database first.");
+    Db Connected() => db ?? throw new InvalidOperationException("Connect to a PostgreSQL database first.");
     /// <summary>The line every write confirmation carries for a connection marked as production.</summary>
     static string ProductionNote(Db active) => active.Profile.Production ? "\n\nThis connection is marked as PRODUCTION." : "";
     async Task Notice(string title, string message)
@@ -97,12 +97,12 @@ public sealed partial class MainWindow
             catch(SshHostKeyChangedException){connectionErrors[p.Id]="The SSH server's host key changed · edit the connection to review it";throw;}
             catch{connectionErrors[p.Id]=db==null?"Could not connect · check saved details":"Could not connect · "+db.Profile.Name+" remains active";throw;}
             var prepared=opened;
-            SaveWorkspace();var previous=db;db=prepared.Database;activeSessionKey=ConnectionProfiles.SessionKey(p,password);passwords[p.Id]=password;requestPassword.Remove(p.Id);connectionErrors.Remove(p.Id);
+            string version="";try{version=await prepared.Database.Test(ct);}catch(Exception)when(!ct.IsCancellationRequested){}
+            SaveWorkspace();var previous=db;db=prepared.Database;pgVersion=ShortVersion(version);openTables.Clear();openPages.RemoveAll(route=>route!="Activity"&&route!="Extensions"&&route!="Overview");activeSessionKey=ConnectionProfiles.SessionKey(p,password);passwords[p.Id]=password;requestPassword.Remove(p.Id);connectionErrors.Remove(p.Id);
             relations=prepared.Relations;completionCatalog=prepared.Completions;foreignKeys=prepared.ForeignKeys;current=null;keys=[];currentColumns=[];rowEditAccess=default;filter.Text="";
             tableGrid.Clear();columnsGrid.Clear();indexesGrid.Clear();foreignKeysGrid.Clear();ResetVectorExploration();vectorColumn.ItemsSource=prepared.Vectors;vectorColumn.SelectedIndex=prepared.Vectors.Count>0?0:-1;
             sqlReadOnly.IsChecked = p.ReadOnly;
             enableRowEdits.IsChecked = !p.ReadOnly;
-            UpdateConnectionIdentity(p);
             LoadWorkspace(p.Id);RenderVectorSources(prepared.Vectors,prepared.Sources);RenderObjects();
             SaveProfile(ConnectionProfiles.WithCredentials(p,password,credential.Value.Remember) with{LastConnected=DateTimeOffset.Now,SshHostKey=prepared.Database.TunnelHostKey??p.SshHostKey});
             if(previous!=null)await previous.DisposeAsync();
@@ -132,11 +132,16 @@ public sealed partial class MainWindow
         SaveWorkspace(); if (db != null) { await db.DisposeAsync(); db = null; }
         sqlReadOnly.IsChecked = true;
         enableRowEdits.IsChecked = false;
-        activeSessionKey=null;relations = []; current = null; tableOpened?.Invoke(); foreignKeys = []; completionCatalog = []; RenderObjects(); LoadWorkspace(null); tableGrid.Clear(); columnsGrid.Clear(); indexesGrid.Clear(); foreignKeysGrid.Clear();ResetVectorExploration(); vectorColumn.ItemsSource = null; vectorSources.Clear();vectorCards.Children.Clear();AddVectorDisconnectedState();ShowVectorSurface("sources"); status.Text = "Disconnected · saved connections are ready to reopen"; UpdateConnectionIdentity(null);RefreshConnectionChrome();
+        activeSessionKey=null;relations = []; current = null; tableOpened?.Invoke(); foreignKeys = []; completionCatalog = []; RenderObjects(); LoadWorkspace(null); tableGrid.Clear(); columnsGrid.Clear(); indexesGrid.Clear(); foreignKeysGrid.Clear();ResetVectorExploration(); vectorColumn.ItemsSource = null; vectorSources.Clear();vectorCards.Children.Clear();AddVectorDisconnectedState();ShowVectorSurface("sources"); status.Text = "Disconnected · saved connections are ready to reopen"; pgVersion=""; openTables.Clear(); RefreshConnectionChrome();
     }
-    void RenderObjects()
+    /// <summary>Redraws the sidebar's object list after the catalog or the Find text changed.</summary>
+    void RenderObjects() => RenderPostgresSidebar();
+
+    /// <summary>"PostgreSQL 17.2 on x86_64…" or "17.2 (Debian…)" → "17.2".</summary>
+    static string ShortVersion(string version)
     {
-        tree.RootNodes.Clear(); foreach (var group in relations.Where(x => (x.Schema + "." + x.Name).Contains(filter.Text, StringComparison.OrdinalIgnoreCase)).GroupBy(x => x.Schema)) { var schema = new TreeViewNode { Content = group.Key, IsExpanded = true }; foreach (var relation in group) schema.Children.Add(new TreeViewNode { Content = relation }); tree.RootNodes.Add(schema); }
+        var match = System.Text.RegularExpressions.Regex.Match(version, @"\d+(\.\d+)?");
+        return match.Success ? match.Value : "";
     }
     const string TableReadCancelled = "Table read cancelled · previously loaded results kept";
     const string SchemaReadCancelled = "Schema refresh cancelled · previously loaded results kept";
@@ -190,7 +195,6 @@ public sealed partial class MainWindow
         InstallExtensionInventory(active, latestExtensions, refreshNavigation: sources is not null);
         if (tableChanged) tableOpened?.Invoke();
     }
-    async void ObjectOpen(TreeView sender, TreeViewItemInvokedEventArgs e) { if (e.InvokedItem is TreeViewNode { Content: Relation relation }) await OpenRelation(relation); }
     async Task ResumeLastTable()
     {
         if (db is not { } active || operation is not null || dialogOpen) return;
@@ -219,6 +223,7 @@ public sealed partial class MainWindow
     async Task ShowOpenedTable(Relation relation, CancellationToken ct, string? section)
     {
         await LoadTable(relation, 0, ct);
+        if (current is { } opened) NoteOpenTable(opened);
         Navigate("Table");
         tableOpened?.Invoke();
         if (section is not null) restoreTableSection?.Invoke(section);

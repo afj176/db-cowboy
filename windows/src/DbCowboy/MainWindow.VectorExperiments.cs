@@ -88,7 +88,7 @@ public sealed partial class MainWindow
         ExperimentHeader("Search quality",ExperimentLabel(anchor)+" · "+scope);
         string metricName=selectedMetric==1?"L2":selectedMetric==2?"negative inner product":"cosine";
         vectorHealthBody.Children.Add(Text($"{metricName} · top 25 including anchor · same repeatable-read snapshot",12));
-        vectorHealthBody.Children.Add(Text(report.Planned.Approximate?$"{report.Recall:P1} overlap with exact results":"Postgres chose an exact search plan",24));
+        vectorHealthBody.Children.Add(Text(report.Planned.Approximate?$"{report.Recall:P1} overlap with exact results":"PostgreSQL chose an exact search plan",24));
         vectorHealthBody.Children.Add(Text(report.Planned.Approximate?$"{report.Shared} of {report.Denominator} exact neighbors returned · {report.Planned.Rows.Count} planned results":"No HNSW or IVFFlat index was used. This is an exact-plan comparison, not an ANN recall measurement.",14));
         var summary=new Grid{ColumnSpacing=10};for(int i=0;i<3;i++)summary.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
         void Card(int column,string title,string value,string caption){var card=new Border{Padding=new Thickness(14),CornerRadius=new CornerRadius(8),Background=new SolidColorBrush(Windows.UI.Color.FromArgb(22,111,194,200)),Child=Stack(Text(title,11),Text(value,26),Text(caption,11))};Grid.SetColumn(card,column);summary.Children.Add(card);}

@@ -611,7 +611,8 @@ enum Database {
     }
 
     static func profileEndpoint(_ uri: String) -> String {
-        guard let parts = try? parseAddress(uri) else { return "Saved PostgreSQL profile" }
+        guard let parts = try? parseAddress(uri) else { return "Saved PostgreSQL connection" }
+
         func option(_ key: String) -> String { parts.first(where: { $0.name == key })?.value ?? "" }
         let host = option("host").isEmpty ? option("hostaddr") : option("host")
         let name = host.isEmpty ? "Local socket" : host

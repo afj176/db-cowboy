@@ -298,7 +298,6 @@
         pad(root, 14);
         gtk_window_set_child(GTK_WINDOW(modal), root);
         auto heading = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-        gtk_box_append(GTK_BOX(heading), rowdyArt("05-vector-exploration", 48));
         auto identity = label(std::string(gtk_label_get_text(GTK_LABEL(endpoint))) + " · Read-only");
         gtk_widget_set_hexpand(identity, true);
         gtk_box_append(GTK_BOX(heading), identity);
@@ -1360,7 +1359,7 @@
         }
         panel->clearOutput(panel->savedInvestigations);
         if (panel->profileID.empty()) {
-            gtk_box_append(GTK_BOX(panel->savedInvestigations), label("Save this connection as a profile to keep investigations."));
+            gtk_box_append(GTK_BOX(panel->savedInvestigations), label("Save this connection to keep investigations."));
         } else if (panel->investigations.saved.empty()) {
             gtk_box_append(GTK_BOX(panel->savedInvestigations), label("No saved investigations"));
         }

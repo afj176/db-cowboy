@@ -24,17 +24,18 @@ public sealed partial class MainWindow
         var connect = Button("Connect", accent: true);
         var disconnect = Button("Disconnect");
         var refresh = Button("Refresh schema");
-        var schema = new ListView { Height = 330, SelectionMode = ListViewSelectionMode.Single };
+        var schema = new ListView { SelectionMode = ListViewSelectionMode.Single };
         AutomationProperties.SetName(schema, "MySQL and MariaDB tables and views");
         var editor = new TextBox
         {
             Header = "SQL query", PlaceholderText = "SELECT * FROM shipments LIMIT 100;", AcceptsReturn = true,
-            TextWrapping = TextWrapping.Wrap, FontFamily = new FontFamily("Consolas"), MinHeight = 80, MaxHeight = 180
+            TextWrapping = TextWrapping.Wrap, FontFamily = Trail.Mono, FontSize = 13, MinHeight = 64, MaxHeight = 160
         };
         var output = new ResultGrid
         {
-            Height = 320, InitialTitle = "SQL workspace", InitialMessage = "Choose a table or run a SELECT query."
+            InitialTitle = "SQL workspace", InitialMessage = "Choose a table in the sidebar or run a SELECT query."
         };
+        var header = ObjectHeader("mysql");
         var heading = Text("Results", 15);
         var versionPair = new ComboBox { Header = "Row comparison", MinWidth = 230 };
         var comparison = new ResultGrid { Height = 160, InitialTitle = "Changed columns" };
@@ -101,6 +102,11 @@ public sealed partial class MainWindow
             cancel.Visibility = idle ? Visibility.Collapsed : Visibility.Visible;
             copyCsv.IsEnabled = idle && output.Table is { Columns.Count: > 0 };
             export.IsEnabled = copyCsv.IsEnabled;
+            var relation = schema.SelectedItem as MySqlWorkspace.Relation;
+            header.Set(mySqlSession?.Identity ?? "", relation?.Name ?? (connected ? mySqlEngine : "MySQL · MariaDB"),
+                relation is null ? null : relation.Kind.Contains("VIEW", StringComparison.OrdinalIgnoreCase) ? "View" : "Table",
+                relation is null ? (connected ? notice.Text : "Not connected") : heading.Text.Replace(relation.Name + " · ", ""));
+            RefreshShell();
         }
 
         void ShowSchema(MySqlWorkspace.Overview catalog)
@@ -116,7 +122,7 @@ public sealed partial class MainWindow
             paging = more = false;
             heading.Text = "Results";
             ShowResult(new DataTable());
-            UpdateTitleConnection();
+            RefreshShell();
         }
 
         async Task Work(string message, Func<CancellationToken, Task> operation)
@@ -244,7 +250,7 @@ public sealed partial class MainWindow
             heading.Text = "Results";
             paging = more = false;
             saved.Disconnected();
-            UpdateTitleConnection();
+            RefreshShell();
             Controls();
         };
         refresh.Click += async (_, _) => await Work("Refreshing schema…", async token =>
@@ -277,19 +283,31 @@ public sealed partial class MainWindow
         copyCsv.Click += (_, _) => { if (copyCsv.IsEnabled) CopyResultCsv(output, notice); };
         export.Click += (_, _) => Export(output.VisibleTable);
         runMySqlQuery = async () => { if (run.IsEnabled) await Query(false); };
-        Controls();
 
-        var workbench = new Grid { ColumnSpacing = 16 };
-        workbench.ColumnDefinitions.Add(new() { Width = new GridLength(220) });
-        workbench.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-        workbench.Children.Add(Surface(Stack(Eyebrow("Tables and views"), refresh, schema), 12));
-        var queryPane = Surface(Stack(new WrapRow([browse, columns, indexes, foreignKeys, history]), editor, Row(run, plan, digests, cancel), heading, Row(previous, next, copyCsv, export), output, comparisonPanel), 12);
-        Grid.SetColumn(queryPane, 1);
-        workbench.Children.Add(queryPane);
-        return new ScrollViewer
+        // ---- Sidebar, tabs and inspector ----
+        engineExplorers[MySqlRoute] = EngineExplorer(null, Row(refresh), SidebarGroup("Tables and views", first: true), SidebarList(schema));
+        engineObjects[MySqlRoute] = (() => (schema.SelectedItem as MySqlWorkspace.Relation)?.Name, name =>
         {
-            Content = Stack(PageHeader(Display("MySQL and MariaDB", 30), identity, Pill("Read-only", Tone.Good)),
-                Surface(ScrollTools(Row(saved.Picker, endpoint, connect, disconnect, saved.Save, saved.Remove, saved.Badge)), 12), notice, workbench)
-        };
+            schema.SelectedItem = (schema.ItemsSource as IEnumerable<MySqlWorkspace.Relation>)?.FirstOrDefault(r => r.Name == name);
+            return Task.CompletedTask;
+        });
+        engineDisconnect[MySqlRoute] = () => InvokeButton(disconnect);
+        inspectors[MySqlRoute] = RowInspector(output, () => (schema.SelectedItem as MySqlWorkspace.Relation)?.Name ?? "Result", "Select a row to see each value here.");
+
+        // ---- Page: connection strip, object header, view switch, query, result ----
+        var strip = Surface(ScrollTools(Row(saved.Picker, endpoint, connect, disconnect, saved.Save, saved.Remove, saved.Badge)), 12);
+        engineConnectionStrips[MySqlRoute] = strip;
+        var views = SegmentedButtons(0, browse, columns, indexes, foreignKeys, history);
+        var modeRow = CommandRow([views], [previous, next, copyCsv, export]);
+        var queryCard = Surface(Stack(editor, Row(run, plan, digests, cancel)), 14);
+        heading.Visibility = Visibility.Collapsed;
+        var results = new Grid { RowSpacing = 12 };
+        results.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
+        results.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        results.Children.Add(output);
+        Grid.SetRow(comparisonPanel, 1); results.Children.Add(comparisonPanel);
+        var layout = EnginePage(strip, header.Root, modeRow, queryCard, notice, results);
+        Controls();
+        return layout;
     }
 }

@@ -27,6 +27,7 @@ find_package(SQLite3 REQUIRED)
 pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4>=4.12)
 pkg_check_modules(PIXBUF REQUIRED IMPORTED_TARGET gdk-pixbuf-2.0)
 pkg_check_modules(ADWAITA REQUIRED IMPORTED_TARGET libadwaita-1)
+pkg_check_modules(FONTCONFIG REQUIRED IMPORTED_TARGET fontconfig pangoft2)
 pkg_check_modules(SECRET REQUIRED IMPORTED_TARGET libsecret-1)
 pkg_check_modules(JSONGLIB REQUIRED IMPORTED_TARGET json-glib-1.0)
 pkg_check_modules(MONGO REQUIRED IMPORTED_TARGET libmongoc-1.0)
@@ -46,9 +47,12 @@ set(rowdy_assets "${CMAKE_CURRENT_SOURCE_DIR}/../mascots")
 set(rowdy_resource "${CMAKE_CURRENT_BINARY_DIR}/rowdy-resources.c")
 file(GLOB rowdy_sources CONFIGURE_DEPENDS "${rowdy_assets}/*.png")
 list(APPEND rowdy_sources "${CMAKE_CURRENT_SOURCE_DIR}/../designs/rowdy-review.png")
+# Manrope (SIL Open Font License 1.1) is shared with the Windows edition; the app registers it at startup.
+set(font_assets "${CMAKE_CURRENT_SOURCE_DIR}/../windows/src/DbCowboy/Assets")
+list(APPEND rowdy_sources "${font_assets}/Manrope.ttf" "${font_assets}/LICENSE-Manrope.txt")
 add_custom_command(OUTPUT "${rowdy_resource}"
     COMMAND "${GLIB_COMPILE_RESOURCES}" "${rowdy_manifest}" --sourcedir "${rowdy_assets}"
-        --sourcedir "${CMAKE_CURRENT_SOURCE_DIR}/../designs"
+        --sourcedir "${CMAKE_CURRENT_SOURCE_DIR}/../designs" --sourcedir "${font_assets}"
         --generate-source --target "${rowdy_resource}"
     DEPENDS "${rowdy_manifest}" ${rowdy_sources}
     VERBATIM)
@@ -58,7 +62,7 @@ target_compile_features(dbcowboy PRIVATE cxx_std_20)
 target_compile_options(dbcowboy PRIVATE -fstack-protector-strong)
 target_link_options(dbcowboy PRIVATE -Wl,-z,relro,-z,now)
 target_include_directories(dbcowboy PRIVATE "${cql_driver_SOURCE_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(dbcowboy PRIVATE PkgConfig::GTK4 PkgConfig::ADWAITA PkgConfig::SECRET PkgConfig::JSONGLIB
+target_link_libraries(dbcowboy PRIVATE PkgConfig::GTK4 PkgConfig::ADWAITA PkgConfig::FONTCONFIG PkgConfig::SECRET PkgConfig::JSONGLIB
     PkgConfig::MONGO PkgConfig::REDIS PkgConfig::MYSQL PkgConfig::CURL PostgreSQL::PostgreSQL SQLite::SQLite3 Threads::Threads cassandra_static)
 install(TARGETS dbcowboy)
 install(FILES com.dbcowboy.App.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
@@ -81,6 +85,7 @@ add_custom_target(dbcowboy-launcher-icons DEPENDS ${launcher_icons})
 add_dependencies(dbcowboy dbcowboy-launcher-icons)
 
 install(FILES ../LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/dbcowboy RENAME copyright)
+install(FILES "${font_assets}/LICENSE-Manrope.txt" DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/dbcowboy/manrope)
 install(FILES "${cql_driver_SOURCE_DIR}/LICENSE.txt"
     DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/dbcowboy/cql-driver)
 

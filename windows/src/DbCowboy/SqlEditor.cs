@@ -11,8 +11,13 @@ namespace DbCowboy;
 /// <summary>Native RichEdit SQL surface with lexical coloring, completion and caret diagnostics.</summary>
 public sealed class SqlEditor : Grid
 {
-    readonly RichEditBox box = new() { AcceptsReturn = true, IsSpellCheckEnabled = false, IsTextPredictionEnabled = false, TextWrapping = TextWrapping.NoWrap, FontFamily = new FontFamily("Cascadia Mono, Consolas"), FontSize = 14, Padding = new Thickness(16, 6, 16, 6) };
+    const double LineHeight = 22;
+    readonly RichEditBox box = new() { AcceptsReturn = true, IsSpellCheckEnabled = false, IsTextPredictionEnabled = false, TextWrapping = TextWrapping.NoWrap, FontFamily = new FontFamily("Cascadia Mono, Consolas"), FontSize = 13.5, Padding = new Thickness(16, 6, 16, 6) };
     readonly TextBlock caret = new() { FontSize = 11, Opacity = .65, Margin = new Thickness(12, 4, 12, 4) };
+    // Line numbers in a gutter that scrolls with the text.
+    readonly TextBlock gutter = new() { FontFamily = new FontFamily("Cascadia Mono, Consolas"), FontSize = 13.5, LineHeight = LineHeight, LineStackingStrategy = LineStackingStrategy.BlockLineHeight, TextAlignment = TextAlignment.Right, IsHitTestVisible = false };
+    readonly TranslateTransform gutterShift = new();
+    int gutterLines;
     readonly DispatcherTimer highlight = new() { Interval = TimeSpan.FromMilliseconds(180) };
     readonly ListView suggestions = new() { MaxHeight = 260, MinWidth = 320, SelectionMode = ListViewSelectionMode.Single, IsItemClickEnabled = true };
     readonly Flyout completion = new();
@@ -32,11 +37,28 @@ public sealed class SqlEditor : Grid
     public SqlEditor()
     {
         RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) }); RowDefinitions.Add(new() { Height = GridLength.Auto });
-        Children.Add(box); SetRow(caret, 1); Children.Add(caret);
+        ColumnDefinitions.Add(new() { Width = new GridLength(44) }); ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        var gutterClip = new Grid { Padding = new Thickness(0, 12, 0, 0) };
+        gutter.RenderTransform = gutterShift;
+        gutterClip.Children.Add(gutter);
+        gutterClip.SizeChanged += (_, _) => gutterClip.Clip = new RectangleGeometry { Rect = new(0, 0, gutterClip.ActualWidth, gutterClip.ActualHeight) };
+        AutomationProperties.SetAccessibilityView(gutterClip, Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw);
+        Children.Add(gutterClip);
+        SetColumn(box, 1); Children.Add(box); SetRow(caret, 1); SetColumnSpan(caret, 2); Children.Add(caret);
+        BrandUi.Themed(gutter, (g, dark) => { if (BrandUi.HighContrast) g.ClearValue(TextBlock.ForegroundProperty); else g.Foreground = new SolidColorBrush(dark ? Windows.UI.Color.FromArgb(255, 0x5E, 0x72, 0x68) : Windows.UI.Color.FromArgb(255, 0xA3, 0xAC, 0xA6)); });
+        box.Loaded += (_, _) =>
+        {
+            var format = box.Document.GetDefaultParagraphFormat();
+            // RichEdit measures line spacing in points; the gutter uses pixels.
+            format.SetLineSpacing(LineSpacingRule.Exactly, (float)(LineHeight * 0.75));
+            box.Document.SetDefaultParagraphFormat(format);
+            if (FindScroller(box) is { } scroller) scroller.ViewChanging += (_, e) => gutterShift.Y = -e.NextView.VerticalOffset;
+            UpdateGutter();
+        };
         AutomationProperties.SetName(box, "SQL editor");
         ScrollViewer.SetHorizontalScrollBarVisibility(box, ScrollBarVisibility.Auto);
         ScrollViewer.SetVerticalScrollBarVisibility(box, ScrollBarVisibility.Auto);
-        box.TextChanged += (_, _) => { if (!coloring) { Schedule(); Changed?.Invoke(); } };
+        box.TextChanged += (_, _) => { UpdateGutter(); if (!coloring) { Schedule(); Changed?.Invoke(); } };
         box.SelectionChanged += (_, _) => UpdateCaret();
         ActualThemeChanged += (_, _) => { lastText = ""; Schedule(); };
         highlight.Tick += (_, _) => { highlight.Stop(); Colorize(); UpdateCaret(); };
@@ -61,8 +83,29 @@ public sealed class SqlEditor : Grid
         foreach (var key in new[] { "TextControlBackground", "TextControlBackgroundPointerOver", "TextControlBackgroundFocused", "TextControlBorderBrush", "TextControlBorderBrushPointerOver", "TextControlBorderBrushFocused" })
             box.Resources[key] = clear;
         box.BorderThickness = new Thickness(0);
-        box.Padding = new Thickness(16, 12, 16, 8);
+        box.Padding = new Thickness(14, 12, 16, 8);
         caret.Margin = new Thickness(16, 4, 16, 8);
+    }
+
+    void UpdateGutter()
+    {
+        box.Document.GetText(TextGetOptions.None, out string value);
+        int lines = Math.Max(1, value.TrimEnd('\r').Count(c => c == '\r') + 1);
+        if (lines == gutterLines) return;
+        gutterLines = lines;
+        gutter.Text = string.Join("\n", Enumerable.Range(1, Math.Min(lines, 100_000)));
+        gutter.Margin = new Thickness(0, 0, 12, 0);
+    }
+
+    static ScrollViewer? FindScroller(DependencyObject parent)
+    {
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, i);
+            if (child is ScrollViewer scroller) return scroller;
+            if (FindScroller(child) is { } found) return found;
+        }
+        return null;
     }
     void Schedule() { highlight.Stop(); highlight.Start(); }
     void UpdateCaret()
@@ -76,11 +119,12 @@ public sealed class SqlEditor : Grid
         coloring = true;
         try
         {
-            var baseColor = ActualTheme == ElementTheme.Light ? Windows.UI.Color.FromArgb(255, 35, 49, 68) : Windows.UI.Color.FromArgb(255, 221, 229, 241);
+            var baseColor = ActualTheme == ElementTheme.Light ? Windows.UI.Color.FromArgb(255, 0x17, 0x22, 0x1D) : Windows.UI.Color.FromArgb(255, 0xE8, 0xEF, 0xEA);
             box.Document.GetRange(0, sql.Length).CharacterFormat.ForegroundColor = baseColor;
             foreach (var token in SqlLanguage.Tokens(sql))
             {
-                var rgb = token.Kind switch { SqlTokenKind.Keyword => ActualTheme == ElementTheme.Light ? (106, 60, 159) : (201, 163, 255), SqlTokenKind.String => ActualTheme == ElementTheme.Light ? (36, 111, 69) : (148, 209, 166), SqlTokenKind.Comment => ActualTheme == ElementTheme.Light ? (103, 116, 132) : (118, 142, 166), SqlTokenKind.Number => ActualTheme == ElementTheme.Light ? (153, 88, 27) : (237, 188, 121), SqlTokenKind.Identifier => ActualTheme == ElementTheme.Light ? (30, 108, 153) : (124, 200, 231), _ => (-1, -1, -1) };
+                bool light = ActualTheme == ElementTheme.Light;
+                var rgb = token.Kind switch { SqlTokenKind.Keyword => light ? (0x9A, 0x34, 0x12) : (0xF0, 0xA2, 0x7A), SqlTokenKind.String => light ? (0x17, 0x60, 0x4F) : (0x8F, 0xDC, 0xC0), SqlTokenKind.Comment => light ? (0x7C, 0x87, 0x7F) : (0x7E, 0x93, 0x88), SqlTokenKind.Number => light ? (0x7A, 0x4B, 0x9C) : (0xC9, 0xA6, 0xE8), SqlTokenKind.Identifier => light ? (0x2F, 0x4A, 0x63) : (0x9C, 0xC2, 0xE4), _ => (-1, -1, -1) };
                 if (rgb.Item1 >= 0) box.Document.GetRange(token.Start, token.Start + token.Length).CharacterFormat.ForegroundColor = Windows.UI.Color.FromArgb(255, (byte)rgb.Item1, (byte)rgb.Item2, (byte)rgb.Item3);
             }
         }

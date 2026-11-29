@@ -6,8 +6,6 @@ struct RedisView: View {
     private enum PageMove: Sendable { case first, previous, next }
 
     private let startup: EngineStartupProbe?
-    private let close: (() -> Void)?
-    @Environment(\.dismiss) private var dismiss
     @State private var endpoint = ""
     @State private var editingConnection = false
     @Binding private var session: RedisWorkspace?
@@ -46,9 +44,8 @@ struct RedisView: View {
         var entryStarts = ["0"]
     }
 
-    init(state: Binding<WorkspaceState>, startup: EngineStartupProbe? = nil, close: (() -> Void)? = nil) {
+    init(state: Binding<WorkspaceState>, startup: EngineStartupProbe? = nil) {
         self.startup = startup
-        self.close = close
         _session = state.session
         _keys = state.keys
         _keyGroups = state.keyGroups
@@ -68,30 +65,18 @@ struct RedisView: View {
     }
 
     var body: some View {
-        Group {
-            if let session {
-                HSplitView {
-                    keyBrowser(session).frame(minWidth: 210, idealWidth: 240, maxWidth: 360).disabled(operation != nil)
-                    VStack(alignment: .leading, spacing: 0) {
-                        pageHeader
-                        DisclosureGroup("Use another URI", isExpanded: $editingConnection) {
-                            connectionForm(switching: true).padding(.top, 8)
-                        }.padding(.horizontal, 26).padding(.vertical, 6).disabled(operation != nil)
-                        keyDetails(session).disabled(operation != nil)
-                        statusLine
-                    }.frame(minWidth: 560)
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 0) {
-                    pageHeader
-                    VStack(spacing: 18) {
-                        RowdyArt(pose: "03-connect", size: 96)
-                        connectionForm(switching: false).frame(maxWidth: 480)
-                    }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
-                    statusLine
+        HStack(spacing: 0) {
+            sidebar
+            EngineMain(tabs: tabs) {
+                if let session {
+                    keyPane(session).disabled(operation != nil)
+                } else {
+                    EngineConnectPane(engine: .redis) { connectionForm(switching: false) }
                 }
             }
-        }.frame(minWidth: 810, minHeight: 560)
+            if let session, selectedKey != nil { keyInspector(session) }
+        }
+        .frame(minWidth: 810, minHeight: 560)
             .onDisappear { operation?.cancel() }
             .task { @MainActor in
                 if let startup { await startup.run { try await verifyStartup(startup) } }
@@ -103,15 +88,24 @@ struct RedisView: View {
         return keys.values[selection]
     }
 
-    private var pageHeader: some View {
-        EnginePageHeader(engine: "Redis", path: selectedKey == nil ? [] : [session?.databaseName ?? ""],
-                         title: selectedKey.map { RedisWorkspace.display($0) } ?? session?.databaseName ?? "Redis",
-                         badge: headerBadge, closeShortcut: operation == nil, close: leave) {
-            EngineConnectionMenu(engine: .redis, draft: endpoint, connected: session != nil, busy: operation != nil,
-                                 report: { status = $0 }, open: { endpoint = $0; connect() })
-            Label("Read-only", systemImage: "lock").font(.callout.weight(.semibold))
-                .help("Browse keys and inspect their values and expiration.")
+    private var sidebar: some View {
+        EngineSidebar(engine: .redis, connected: session != nil, fallback: session?.databaseName ?? "Redis",
+                      detail: session.map { "Redis · \($0.identity)" } ?? "", busy: operation != nil, draft: endpoint,
+                      switching: $editingConnection, switchForm: AnyView(connectionForm(switching: true)),
+                      report: { status = $0 }, open: { endpoint = $0; connect() }, disconnect: disconnect) {
+            if let session { keyBrowser(session).disabled(operation != nil) }
         }
+    }
+
+    private var tabs: [TrailTab] {
+        if let key = selectedKey {
+            return [TrailTab(id: "key", title: RedisWorkspace.display(key), systemImage: "key", active: true,
+                             select: {}, close: { selection = nil })]
+        }
+        if let session {
+            return [TrailTab(id: "database", title: session.databaseName, systemImage: "cylinder", active: true, select: {})]
+        }
+        return [TrailTab(id: "connect", title: "Connect", systemImage: "bolt.horizontal", active: true, select: {})]
     }
 
     private var headerBadge: String? {
@@ -121,23 +115,14 @@ struct RedisView: View {
         return detail.type.capitalized
     }
 
-    private var statusLine: some View {
-        HStack {
-            if operation != nil { ProgressView().controlSize(.small) }
-            Text(status).textSelection(.enabled)
-            Spacer()
-            if operation != nil {
-                Button("Cancel") {
-                    operation?.cancel()
-                    status = "Canceling…"
-                }.keyboardShortcut(.cancelAction)
-            }
-        }.engineNote()
-    }
-
-    private func leave() {
-        operation?.cancel()
-        if let close { close() } else { dismiss() }
+    /// "6 fields · expires in 2 h 14 m".
+    private var headerMeta: String? {
+        guard selectedKey != nil, let detail, detail.type != "none" else { return nil }
+        var parts: [String] = []
+        if let count = detail.count { parts.append("\(count.formatted()) \(countLabel(detail).lowercased())") }
+        parts.append(detail.ttl >= 0 ? "expires in \(RedisWorkspace.describeExpiration(detail.ttl))" :
+                        RedisWorkspace.describeExpiration(detail.ttl))
+        return parts.joined(separator: " · ")
     }
 
     @MainActor
@@ -261,46 +246,46 @@ struct RedisView: View {
     }
 
     private func keyBrowser(_ session: RedisWorkspace) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            EngineSectionCaption("Key browser").padding(.top, 10)
-            TextField("Key pattern", text: $keyPattern, prompt: Text("*")).engineField()
+        VStack(alignment: .leading, spacing: 0) {
+            TrailFindField(label: "Match keys", prompt: "*", text: $keyPattern, mono: true)
                 .onSubmit { scan(session, move: .first) }
-            Button("Scan") { scan(session, move: .first) }.keyboardShortcut(.return, modifiers: .command)
-            HStack {
-                Button("Previous keys") { scan(session, move: .previous) }
+            HStack(spacing: 6) {
+                Button("Scan") { scan(session, move: .first) }.keyboardShortcut(.return, modifiers: .command)
+                Button { scan(session, move: .previous) } label: { Image(systemName: "chevron.left") }
+                    .accessibilityLabel("Previous keys").help("Previous keys")
                     .disabled(keyStarts.count < 2 || !matchesKeyPattern)
-                Button("Next keys") { scan(session, move: .next) }
+                Button { scan(session, move: .next) } label: { Image(systemName: "chevron.right") }
+                    .accessibilityLabel("Next keys").help("Next keys")
                     .disabled(keys.cursor == "0" || !matchesKeyPattern)
+                Spacer()
             }
+            .buttonStyle(.trail)
+            .controlSize(.small)
+            .padding(.horizontal, 12)
+            .padding(.bottom, 4)
             if !matchesKeyPattern {
-                Text("Showing the previous scan. Scan to apply the key pattern.").font(.caption).foregroundStyle(.secondary)
+                Text("Showing the previous scan. Scan to apply the key pattern.")
+                    .font(.trail(12)).foregroundStyle(.secondary).padding(.horizontal, 16).padding(.vertical, 4)
             }
             if keys.values.isEmpty {
-                Text("No matching keys on this page.").foregroundStyle(.secondary)
-                    .frame(maxHeight: .infinity)
+                TrailEmptyState(text: "No matching keys on this page.", size: 72)
             } else {
-                List(selection: $selection) {
-                    ForEach(keyGroups) { group in
-                        DisclosureGroup(isExpanded: Binding(
-                            get: { !collapsedKeyGroups.contains(group.id) },
-                            set: { expanded in
-                                if expanded { collapsedKeyGroups.remove(group.id) }
-                                else { collapsedKeyGroups.insert(group.id) }
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 1) {
+                        ForEach(keyGroups) { group in
+                            keyGroupHeader(group, first: group.id == keyGroups.first?.id)
+                            if !collapsedKeyGroups.contains(group.id) {
+                                ForEach(group.indexes, id: \.self) { index in
+                                    TrailSidebarRow(title: RedisWorkspace.display(keys.values[index]), mono: true,
+                                                    selected: index == selection) { selection = index }
+                                }
                             }
-                        )) {
-                            ForEach(group.indexes, id: \.self) { index in
-                                Text(RedisWorkspace.display(keys.values[index]))
-                                    .fontWeight(index == selection ? .semibold : .regular).lineLimit(1).tag(index)
-                            }
-                        } label: {
-                            Text(group.label).lineLimit(1)
                         }
                     }
-                }.scrollContentBackground(.hidden)
+                    .padding(8)
+                }
             }
-            Spacer(minLength: 0)
-            Button("Disconnect", action: disconnect)
-        }.padding(14).engineSidebar()
+        }
             .onChange(of: selection) { selected in
                 detail = nil
                 chosenEntry = nil
@@ -311,22 +296,45 @@ struct RedisView: View {
             }
     }
 
-    private func keyDetails(_ session: RedisWorkspace) -> some View {
-        HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 10) {
-                if let selection, keys.values.indices.contains(selection) {
+    private func keyGroupHeader(_ group: RedisWorkspace.KeyGroup, first: Bool) -> some View {
+        let collapsed = collapsedKeyGroups.contains(group.id)
+        return Button {
+            if collapsed { collapsedKeyGroups.remove(group.id) } else { collapsedKeyGroups.insert(group.id) }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: collapsed ? "chevron.right" : "chevron.down").font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(.secondary).accessibilityHidden(true)
+                TrailCaps("\(group.label) · \(group.indexes.count)")
+                Spacer(minLength: 0)
+            }
+            .padding(EdgeInsets(top: first ? 8 : 14, leading: 10, bottom: 6, trailing: 10))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(collapsed ? "Expand \(group.label)" : "Collapse \(group.label)")
+    }
+
+    private func keyPane(_ session: RedisWorkspace) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            TrailObjectHeader(path: selectedKey == nil ? "Redis" : session.databaseName,
+                              title: selectedKey.map { RedisWorkspace.display($0) } ?? session.databaseName,
+                              mono: selectedKey != nil, type: headerBadge, meta: headerMeta) {
+                EngineReadOnlyPill(engine: .redis)
+            }
+            if let selection, keys.values.indices.contains(selection) {
+                TrailViewBar {
                     if let detail {
-                        EngineTabStrip("Key inspector", selection: $inspectorTab, tabs: [
-                            EngineTab(detail.type == "hash" ? "Fields" : "Entries", InspectorTab.entries),
-                            EngineTab("Key details", InspectorTab.details),
-                            EngineTab("TTL", InspectorTab.ttl)
+                        TrailSegmented("Key view", selection: $inspectorTab, segments: [
+                            TrailSegment(detail.type == "hash" ? "Fields" : "Entries", InspectorTab.entries),
+                            TrailSegment("Key details", InspectorTab.details),
+                            TrailSegment("TTL", InspectorTab.ttl)
                         ])
                     }
-                    HStack(spacing: 8) {
-                        Button("Copy key") { copyKey(keys.values[selection]) }
-                        Button("Refresh key") { inspect(session, move: .first) }
-                        Spacer()
-                    }.buttonStyle(.surveyTool).padding(.top, 8)
+                } tools: {
+                    Button("Copy key") { copyKey(keys.values[selection]) }
+                    Button("Refresh key") { inspect(session, move: .first) }
+                }
+                VStack(alignment: .leading, spacing: 10) {
                     if let detail {
                         if detail.type == "none" {
                             Text("The key has expired or been removed.").foregroundStyle(.secondary)
@@ -353,15 +361,13 @@ struct RedisView: View {
                             }
                         }
                     }
-                } else {
-                    VStack(spacing: 10) {
-                        RowdyArt(pose: "04-find-object", size: 72)
-                        Text("Select a key to inspect its type, TTL and value.").foregroundStyle(.secondary)
-                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 0)
-            }.padding(.horizontal, 26).padding(.top, 4).padding(.bottom, 8)
-            if selectedKey != nil { keyInspector(session) }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 12)
+            } else {
+                TrailEmptyState(text: "Select a key to inspect its type, TTL and value.")
+            }
         }
     }
 
@@ -372,15 +378,12 @@ struct RedisView: View {
     private func keyInspector(_ session: RedisWorkspace) -> some View {
         var facts: [EngineFact] = []
         if let detail, detail.type != "none" {
-            facts.append(EngineFact("Type", detail.type.capitalized))
-            if let count = detail.count { facts.append(EngineFact(countLabel(detail), count.formatted())) }
+            facts.append(EngineFact("Type", detail.type.capitalized + (detail.count.map { " · \($0.formatted()) \(countLabel(detail).lowercased())" } ?? "")))
             facts.append(EngineFact(detail.ttl >= 0 ? "Expires in" : "Expiration", RedisWorkspace.describeExpiration(detail.ttl)))
         }
         facts.append(EngineFact("Logical database", session.databaseName))
-        let actions = detail?.type == "hash" ? ["Set field", "Delete field", "Change TTL", "Delete key"] :
-            ["Set value", "Change TTL", "Delete key"]
-        return EngineInspector("Key inspector", title: selectedKey.map { RedisWorkspace.display($0) },
-                               facts: facts, writeActions: actions)
+        return EngineInspector(engine: .redis, "Key", title: selectedKey.map { RedisWorkspace.display($0) }, mono: true,
+                               facts: facts)
     }
 
     private func entryPreview(_ detail: RedisWorkspace.Inspection, key: Data, session: RedisWorkspace) -> some View {
@@ -401,18 +404,23 @@ struct RedisView: View {
             }
             List(detail.entries, selection: $chosenEntry) { entry in
                 HStack(alignment: .firstTextBaseline) {
-                    Text(entry.name).lineLimit(1).frame(width: 150, alignment: .leading)
-                    Text(entry.value).font(.system(.body, design: .monospaced)).lineLimit(1)
-                }.tag(entry.id)
+                    Text(entry.name).font(.trailMono(12.5)).lineLimit(1).frame(width: 170, alignment: .leading)
+                    Text(entry.value).lineLimit(1)
+                }
+                .padding(.vertical, 6)
+                .tag(entry.id)
             }
+            .scrollContentBackground(.hidden)
+            .trailPanel()
             if let chosenEntry, let entry = detail.entries.first(where: { $0.id == chosenEntry }) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(entry.value).font(.system(.callout, design: .monospaced))
+                    Text(entry.value).font(.trailMono(12.5))
                         .textSelection(.enabled).lineLimit(5)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(8).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
+                        .padding(10).trailPanel()
                         .accessibilityLabel(Text("Selected value preview, \(entry.value)"))
-                    Button("Copy value preview") {
+                    Button("Copy value") {
+
                         NSPasteboard.general.clearContents()
                         status = NSPasteboard.general.setString(entry.value, forType: .string)
                             ? "Value preview copied." : "Could not copy the value preview."

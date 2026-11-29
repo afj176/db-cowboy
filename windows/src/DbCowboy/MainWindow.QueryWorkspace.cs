@@ -4,7 +4,7 @@ using Microsoft.UI.Xaml.Controls;
 
 namespace DbCowboy;
 
-/// <summary>The SQL page: its header, the command bar, and the tabbed editor with framed results.</summary>
+/// <summary>The SQL tab: the command bar (Run, Explain, Format, the read-only transaction state), the editor and the results.</summary>
 public sealed partial class MainWindow
 {
     Action? refreshSqlChrome;
@@ -17,16 +17,24 @@ public sealed partial class MainWindow
     {
         // run and cancel are created in the constructor because Work() toggles them; they get their look here.
         var runContent = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        runContent.Children.Add(new Viewbox { Width = 14, Height = 14, Child = new SymbolIcon(Symbol.Play) });
-        runContent.Children.Add(new TextBlock { Text = "Run statement" });
-        run.Content = runContent;
+        runContent.Children.Add(new FontIcon { Glyph = "\uF5B0", FontSize = 11 });
+        runContent.Children.Add(new TextBlock { Text = "Run", FontWeight = Microsoft.UI.Text.FontWeights.Bold, FontSize = 13.5 });
+        runContent.Children.Add(new TextBlock { Text = "Ctrl ⏎", FontFamily = Trail.Mono, FontSize = 11, Opacity = .85, VerticalAlignment = VerticalAlignment.Center });
+        run.Content = runContent; run.Height = 34; run.Padding = new Thickness(16, 0, 16, 0); run.CornerRadius = new CornerRadius(9);
         AutomationProperties.SetName(run, "Run statement");
         ToolTipService.SetToolTip(run, "Run the statement at the caret, or the selection (Ctrl+Enter)");
 
-        var runAll = ToolButton(Symbol.Forward, "Run all", RunAllClick, "Run every statement in this tab (Ctrl+Shift+Enter)");
-        var explain = ToolButton(Symbol.View, "Explain plan", ExplainClick, "Show the planner's estimate for the current statement. The query is not executed.");
-        var format = ToolButton(Symbol.AlignLeft, "Format", (_, _) => editor.Format(), "Format the selection, or the whole tab (Ctrl+Shift+F)");
-        var chart = ToolButton(Symbol.ThreeBars, "Chart", (_, _) => ActiveQuery.ShowChart(), "Chart the visible rows of the current result");
+        Button runAll;
+        Button Tool(string label, RoutedEventHandler click, string tip, string? name = null)
+        {
+            var button = new Button { Content = label, Height = 32, Padding = new Thickness(12, 0, 12, 0), FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
+            button.Click += click; ToolTipService.SetToolTip(button, tip); AutomationProperties.SetName(button, name ?? label);
+            return button;
+        }
+        var explain = Tool("Explain", ExplainClick, "Show the planner's estimate for the current statement. The query is not executed.", "Explain plan");
+        var format = Tool("Format", (_, _) => editor.Format(), "Format the selection, or the whole tab (Ctrl+Shift+F)");
+        var chart = Tool("Chart", (_, _) => ActiveQuery.ShowChart(), "Chart the visible rows of the current result");
+        runAll = Tool("Run all", RunAllClick, "Run every statement in this tab (Ctrl+Shift+Enter)");
 
         // Cancel only exists while something is running.
         ToolTipService.SetToolTip(cancel, "Cancel the running statement (Esc)");
@@ -35,8 +43,30 @@ public sealed partial class MainWindow
         ShowCancel();
 
         ToolTipService.SetToolTip(sqlReadOnly, "Turn off to review and confirm each run that can write to PostgreSQL.");
+        // The transaction state: read-only by default; opens the session's editing switches.
+        var lockGlyph = new FontIcon { Glyph = "\uE72E", FontSize = 12 };
+        var transaction = new TextBlock { FontSize = 12.5, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
+        var transactionContent = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        transactionContent.Children.Add(lockGlyph); transactionContent.Children.Add(transaction);
+        sqlTransaction = new Button { Content = transactionContent, BorderThickness = new Thickness(0), Padding = new Thickness(8, 4, 8, 4), Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent) };
+        BrandUi.SetBrush(sqlTransaction.Resources, "ButtonBackground", Microsoft.UI.Colors.Transparent);
+        sqlTransaction.Click += (_, _) => { if (db is not null) EditingFlyout().ShowAt(sqlTransaction); };
+        refreshSqlTransaction = () =>
+        {
+            bool reviewed = db is not null && sqlReadOnly.IsChecked == false;
+            transaction.Text = db is null ? "Not connected" : reviewed ? "Writes reviewed before they run" : "Read-only transaction";
+            lockGlyph.Glyph = reviewed ? "\uE785" : "\uE72E";
+            AutomationProperties.SetName(sqlTransaction, transaction.Text + (db is null ? "" : ". Change editing for this session"));
+            ToolTipService.SetToolTip(sqlTransaction, db is null ? "Connect to run statements" : "Editing switches for this session");
+            if (HighContrast) { transaction.ClearValue(TextBlock.ForegroundProperty); lockGlyph.ClearValue(IconElement.ForegroundProperty); return; }
+            var tokens = Trail.Of(sqlTransaction.ActualTheme == ElementTheme.Dark);
+            var ink = new Microsoft.UI.Xaml.Media.SolidColorBrush(db is null ? tokens.Ink3 : reviewed ? tokens.Accent : tokens.OkText);
+            transaction.Foreground = ink; lockGlyph.Foreground = ink;
+        };
+        sqlTransaction.Loaded += (_, _) => refreshSqlTransaction(); sqlTransaction.ActualThemeChanged += (_, _) => refreshSqlTransaction();
+        readOnlyPills.Add(() => refreshSqlTransaction?.Invoke());
 
-        var more = new DropDownButton { Content = "More", Padding = new Thickness(12, 7, 10, 7), VerticalAlignment = VerticalAlignment.Center };
+        var more = new DropDownButton { Content = "More", Height = 32, Padding = new Thickness(12, 0, 10, 0), FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
         AutomationProperties.SetName(more, "More SQL commands");
         var menu = Fluent.Acrylic(new MenuFlyout { Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.BottomEdgeAlignedRight });
         more.Flyout = menu;
@@ -63,13 +93,21 @@ public sealed partial class MainWindow
         menu.Items.Add(new MenuFlyoutSeparator());
         Item("Browse tables", Symbol.List, (_, _) => Navigate("Table"));
 
-        var bar = CommandRow([run, runAll, explain, cancel, ToolSeparator(), format, chart], [sqlReadOnly, more]);
-        var page = new Grid { RowSpacing = 4 };
+        var bar = CommandRow([run, explain, format, runAll, chart, cancel], [sqlTransaction, more]);
+        bar.Padding = new Thickness(16, 10, 16, 10);
+        var barFrame = Themed(new Border { Child = bar, BorderThickness = new Thickness(0, 0, 0, 1) }, (b, dark) =>
+        {
+            if (HighContrast) { b.ClearValue(Border.BackgroundProperty); b.BorderBrush = SystemText(); return; }
+            var t = Trail.Of(dark); b.Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(t.Surface); b.BorderBrush = new Microsoft.UI.Xaml.Media.SolidColorBrush(t.Track);
+        });
+        var page = new Grid();
         page.RowDefinitions.Add(new() { Height = GridLength.Auto });
         page.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
-        page.Children.Add(bar);
+        page.Children.Add(barFrame);
         // TabView aligns to the top by default; the editor and results should use the whole page.
         queryTabs.VerticalAlignment = VerticalAlignment.Stretch;
+        // The shell's tab strip shows the SQL tabs, so the TabView keeps only its content.
+        queryTabs.Loaded += (_, _) => HideTabHeader(queryTabs);
         Grid.SetRow(queryTabs, 1); page.Children.Add(queryTabs);
         return page;
     }
@@ -136,28 +174,48 @@ public sealed partial class MainWindow
         finally { dialogOpen = false; }
     }
 
-    /// <summary>Wraps the editor view with the page header.</summary>
+    Button sqlTransaction = null!;
+    Action? refreshSqlTransaction;
+
+    /// <summary>The SQL tab has no object header: the editor starts right under the tab strip.</summary>
     FrameworkElement BuildQueryWorkspace(FrameworkElement editorView)
     {
-        var target = new ContentControl { VerticalAlignment = VerticalAlignment.Center };
-        var header = PageHeader(Display("SQL", 30), Muted("Write queries, read plans and chart results. Tabs are saved per connection.", 14), target);
-
-        // Says where Run will send the statement, so a production target is never a surprise.
+        // The command bar says where Run sends the statement; the connection header and status bar say which database.
         refreshSqlChrome = () =>
         {
             sqlReadOnly.IsEnabled = db is not null && operation is null;
-            if (db == null) { target.Content = Row(Pill("Not connected"), Button("Connections", ConnectionsClick)); return; }
-            var pills = Row(Pill("Runs on " + db.Profile.Name, Tone.Good));
-            if (db.Profile.Production) pills.Children.Add(Pill("Production", Tone.Warn));
-            target.Content = pills;
+            refreshSqlTransaction?.Invoke();
         };
         refreshSqlChrome();
+        return editorView;
+    }
 
-        var page = new Grid { RowSpacing = 8 };
-        page.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        page.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
-        page.Children.Add(header);
-        Grid.SetRow(editorView, 1); page.Children.Add(editorView);
-        return page;
+    /// <summary>Collapses a TabView's own strip when the shell draws the tabs. The template may arrive after Loaded,
+    /// so it keeps trying on layout until the strip is found.</summary>
+    static void HideTabHeader(TabView tabs)
+    {
+        static Microsoft.UI.Xaml.Controls.Primitives.TabViewListView? FindList(DependencyObject parent)
+        {
+            for (int i = 0; i < Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChildrenCount(parent); i++)
+            {
+                var child = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChild(parent, i);
+                if (child is Microsoft.UI.Xaml.Controls.Primitives.TabViewListView list) return list;
+                if (FindList(child) is { } match) return match;
+            }
+            return null;
+        }
+        bool Hide()
+        {
+            if (FindList(tabs) is not { } list) return false;
+            // The strip is the list's ancestor in the template's first row; collapse that whole row.
+            FrameworkElement strip = list;
+            while (Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(strip) is FrameworkElement parent && Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(parent) is not TabView)
+                strip = parent;
+            strip.Visibility = Visibility.Collapsed;
+            return true;
+        }
+        if (Hide()) return;
+        void Retry(object? sender, object e) { if (Hide()) tabs.LayoutUpdated -= Retry; }
+        tabs.LayoutUpdated += Retry;
     }
 }

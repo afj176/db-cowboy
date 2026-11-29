@@ -1,6 +1,6 @@
 #pragma once
 
-// Settles an SSH bastion's host key before DB Cowboy sends any credential (docs/engine-connections.md):
+// Settles an SSH bastion's host key before DB Cowboy sends any credential (README, Saved connections):
 // a key in the user's ~/.ssh/known_hosts is trusted as is; otherwise the key is fetched without
 // authenticating and its fingerprint is shown to the user before it is recorded.
 

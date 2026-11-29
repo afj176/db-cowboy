@@ -10,7 +10,6 @@ public sealed partial class MainWindow
     readonly StackPanel connectionCards=new(){Spacing=12};
     readonly TextBox connectionSearch=new(){PlaceholderText="Find by name, host, database or user…",HorizontalAlignment=HorizontalAlignment.Stretch};
     readonly TextBlock connectionCount=Text("",12);
-    readonly Button disconnectSession=new(){Content="Disconnect"};
     readonly Dictionary<Guid,string> connectionErrors=[];
     readonly HashSet<Guid> requestPassword=[];
     Guid? connectingProfile;
@@ -24,10 +23,10 @@ public sealed partial class MainWindow
     {
         connectionSearch.TextChanged += (_, _) => RenderConnectionLibrary();
         connectionSearch.HorizontalAlignment = HorizontalAlignment.Left; connectionSearch.MinWidth = 320; connectionSearch.MaxWidth = 460;
-        AutomationProperties.SetName(connectionSearch, "Search saved Postgres connections");
+        AutomationProperties.SetName(connectionSearch, "Search saved PostgreSQL connections");
         BrandControl(connectionSearch);
 
-        var add = ToolButton(Symbol.Add, "New connection", NewConnectionClick, "Save the details of another Postgres database", accent: true);
+        var add = ToolButton(Symbol.Add, "New connection", NewConnectionClick, "Save the details of another PostgreSQL database", accent: true);
         var header = PageHeader("Connections", "Saved on this computer. Open one to start working, switch databases, or keep a few favorites close.", add);
 
         var count = Muted("", 13);
@@ -53,7 +52,7 @@ public sealed partial class MainWindow
     void RefreshConnectionChrome()
     {
         if (connect == null) return;
-        UpdateTitleConnection();
+        RefreshShell();
         ExtensionsConnectionChanged(); RefreshExtensionChangeControls(); refreshHome?.Invoke(); refreshTableChrome?.Invoke(); refreshVectorChrome?.Invoke(); refreshActivityChrome?.Invoke(); refreshSqlChrome?.Invoke();
         var selected = connections.SelectedItem as Profile;
         bool busy = operation != null || connectingProfile != null;
@@ -66,13 +65,9 @@ public sealed partial class MainWindow
             : db != null && selected.Id == db.Profile.Id ? "Reconnect"
             : db != null ? "Switch" : "Connect";
         connect.Content = action;
-        AutomationProperties.SetName(connect, selected == null ? "Create Postgres connection" : (SavedSettingsAreActive(selected) ? "Open active workspace " : "Connect to ") + selected.Name);
-        ToolTipService.SetToolTip(connect, selected == null ? "Save the details of a Postgres database" : action + " · " + selected.Name);
+        AutomationProperties.SetName(connect, selected == null ? "Create PostgreSQL connection" : (SavedSettingsAreActive(selected) ? "Open active workspace " : "Connect to ") + selected.Name);
+        ToolTipService.SetToolTip(connect, selected == null ? "Save the details of a PostgreSQL database" : action + " · " + selected.Name);
         connect.IsEnabled = connections.IsEnabled = !busy;
-        disconnectSession.IsEnabled = db != null && !busy;
-        // Disconnect only means something while a session is live.
-        disconnectSession.Visibility = db != null ? Visibility.Visible : Visibility.Collapsed;
-        RenderConnectionState();
         RenderConnectionLibrary();
     }
 
@@ -188,11 +183,11 @@ public sealed partial class MainWindow
         menu.Items.Add(new MenuFlyoutSeparator());var remove=new MenuFlyoutItem{Text="Remove saved connection…"};remove.Click+=async(_,_)=>
         {
             if(operation!=null||connectingProfile!=null)return;
-            if(!await Confirm("Remove saved connection?",profile.Name+"\n\nRemoves this saved profile from DB Cowboy. Database tables and saved SQL workspaces are unaffected."+(db?.Profile.Id==profile.Id?" The active session will remain open until you disconnect.":""),"Remove profile"))return;
+            if(!await Confirm("Remove saved connection?",profile.Name+"\n\nRemoves this saved profile from DB Cowboy. Database tables and saved SQL workspaces are unaffected."+(db?.Profile.Id==profile.Id?" The active session will remain open until you disconnect.":""),"Remove connection"))return;
             try{WriteProfiles(profiles.Where(p=>p.Id!=profile.Id).ToList());}
-            catch(Exception ex){feedback.Title="Could not remove connection";feedback.Message=ex.Message;feedback.Severity=InfoBarSeverity.Error;feedback.IsOpen=true;status.Text="Saved profile was not removed · check local storage";return;}
+            catch(Exception ex){feedback.Title="Could not remove connection";feedback.Message=ex.Message;feedback.Severity=InfoBarSeverity.Error;feedback.IsOpen=true;status.Text="Saved connection was not removed · check local storage";return;}
             passwords.Remove(profile.Id);requestPassword.Remove(profile.Id);connectionErrors.Remove(profile.Id);RefreshProfiles();
-            status.Text=Store.IsUnreadable(Store.ConnectionsFile)?"Profile removed for this session only · connections.json is left unchanged":"Saved profile removed · database untouched";
+            status.Text=Store.IsUnreadable(Store.ConnectionsFile)?"Profile removed for this session only · connections.json is left unchanged":"Saved connection removed · database untouched";
         };menu.Items.Add(remove);menu.ShowAt(anchor);
     }
     /// <summary>

@@ -306,7 +306,6 @@
         auto title = label("Review changes");
         gtk_widget_add_css_class(title, "title-2");
         auto titleRow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-        gtk_box_append(GTK_BOX(titleRow), rowdyArt("06-review-changes", 48));
         gtk_box_append(GTK_BOX(titleRow), title);
         gtk_box_append(GTK_BOX(body), titleRow);
         auto target = std::string(gtk_label_get_text(GTK_LABEL(endpoint)));

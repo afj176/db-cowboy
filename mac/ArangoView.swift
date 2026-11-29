@@ -2,7 +2,6 @@ import AppKit
 import SwiftUI
 
 struct ArangoView: View {
-    @Environment(\.dismiss) private var dismiss
     @State private var endpoint = ""
     @State private var editingConnection = false
     @Binding private var session: ArangoWorkspace?
@@ -20,7 +19,6 @@ struct ArangoView: View {
     @Binding private var status: String
     @Binding private var operation: Task<Void, Never>?
     private let startup: EngineStartupProbe?
-    private let close: (() -> Void)?
 
     struct WorkspaceState {
         var session: ArangoWorkspace?
@@ -39,9 +37,9 @@ struct ArangoView: View {
         var operation: Task<Void, Never>?
     }
 
-    init(state: Binding<WorkspaceState>, startup: EngineStartupProbe? = nil, close: (() -> Void)? = nil) {
+    init(state: Binding<WorkspaceState>, startup: EngineStartupProbe? = nil) {
         self.startup = startup
-        self.close = close
+
         _session = state.session
         _collections = state.collections
         _graphs = state.graphs
@@ -59,30 +57,18 @@ struct ArangoView: View {
     }
 
     var body: some View {
-        Group {
-            if let session {
-                HSplitView {
-                    explorer(session).frame(minWidth: 180, idealWidth: 222, maxWidth: 340).disabled(operation != nil)
-                    VStack(alignment: .leading, spacing: 0) {
-                        pageHeader
-                        DisclosureGroup("Use another URI", isExpanded: $editingConnection) {
-                            connectionForm(switching: true).padding(.top, 8)
-                        }.padding(.horizontal, 26).padding(.vertical, 6).disabled(operation != nil)
-                        inspector(session).disabled(operation != nil)
-                        statusLine
-                    }.frame(minWidth: 600)
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 0) {
-                    pageHeader
-                    VStack(spacing: 18) {
-                        RowdyArt(pose: "03-connect", size: 96)
-                        connectionForm(switching: false).frame(maxWidth: 480).disabled(operation != nil)
-                    }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
-                    statusLine
+        HStack(spacing: 0) {
+            sidebar
+            EngineMain(tabs: tabs) {
+                if let session {
+                    content(session).disabled(operation != nil)
+                } else {
+                    EngineConnectPane(engine: .arango) { connectionForm(switching: false).disabled(operation != nil) }
                 }
             }
-        }.frame(minWidth: 810, minHeight: 600)
+            if session != nil { inspector }
+        }
+        .frame(minWidth: 810, minHeight: 600)
             .onDisappear { operation?.cancel() }
             .task { @MainActor in
                 if let startup { await startup.run { try await verifyStartup(startup) } }
@@ -95,30 +81,26 @@ struct ArangoView: View {
         return identity.split(separator: "/").last.map(String.init) ?? identity
     }
 
-    private var pageHeader: some View {
-        EnginePageHeader(engine: "ArangoDB", path: (selectedCollection ?? selectedGraph) == nil ? [] : [sessionName ?? ""],
-                         title: (selectedCollection ?? selectedGraph) ?? sessionName ?? "ArangoDB",
-                         badge: headerBadge, closeShortcut: operation == nil, close: leave) {
-            EngineConnectionMenu(engine: .arango, draft: endpoint, connected: session != nil, busy: operation != nil,
-                                 report: { status = $0 }, open: { connect($0) })
-            Label("Read-only", systemImage: "lock").font(.callout.weight(.semibold))
+    private var sidebar: some View {
+        EngineSidebar(engine: .arango, connected: session != nil, fallback: sessionName ?? "ArangoDB",
+                      detail: session.map { "ArangoDB · \($0.identity)" } ?? "", busy: operation != nil, draft: endpoint,
+                      switching: $editingConnection, switchForm: AnyView(connectionForm(switching: true)),
+                      report: { status = $0 }, open: { connect($0) }, disconnect: disconnect) {
+            if let session { explorer(session).disabled(operation != nil) }
         }
     }
 
-    private var statusLine: some View {
-        HStack {
-            if operation != nil { ProgressView().controlSize(.small) }
-            Text(status).textSelection(.enabled)
-            Spacer()
-            if operation != nil {
-                Button("Cancel") { operation?.cancel() }.keyboardShortcut(.cancelAction)
-            }
-        }.engineNote()
-    }
-
-    private func leave() {
-        operation?.cancel()
-        if let close { close() } else { dismiss() }
+    private var tabs: [TrailTab] {
+        if let session, let name = selectedCollection ?? selectedGraph {
+            return [TrailTab(id: "object", title: name, systemImage: graph != nil ? "point.3.connected.trianglepath.dotted" : "doc.on.doc",
+                             active: true, select: {}, close: {
+                                 if selectedGraph != nil { selectedGraph = nil } else { selectCollection(nil, in: session) }
+                             })]
+        }
+        if session != nil {
+            return [TrailTab(id: "database", title: sessionName ?? "ArangoDB", systemImage: "cylinder", active: true, select: {})]
+        }
+        return [TrailTab(id: "connect", title: "Connect", systemImage: "bolt.horizontal", active: true, select: {})]
     }
 
     private var collection: ArangoWorkspace.Collection? { collections.first { $0.id == selectedCollection } }
@@ -134,86 +116,120 @@ struct ArangoView: View {
     private var showingPreviousRead: Bool { activeField != nil && !matchesFilter }
 
     private func explorer(_ session: ArangoWorkspace) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                EngineSectionCaption("Collections")
-                Spacer()
-                Button { loadCollections(session) } label: { Image(systemName: "arrow.clockwise") }
-                    .buttonStyle(.borderless).help("Refresh collections").accessibilityLabel("Refresh collections")
-            }.padding(.top, 10)
-            List(collections, selection: Binding(get: { selectedCollection }, set: { selectCollection($0, in: session) })) { item in
-                Label(item.name, systemImage: item.edge ? "point.topleft.down.curvedto.point.bottomright.up" : "doc")
-                    .tag(item.id).help(item.edge ? "Edge collection" : "Document collection")
-            }.scrollContentBackground(.hidden)
-            HStack {
-                EngineSectionCaption("Graphs")
-                Spacer()
-                Button("Load graphs") { loadGraphs(session) }.controlSize(.small)
+        VStack(alignment: .leading, spacing: 0) {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 1) {
+                    HStack {
+                        TrailGroupHeader(title: "Collections", count: collections.count, first: true)
+                        Spacer()
+                        Button { loadCollections(session) } label: { Image(systemName: "arrow.clockwise") }
+                            .buttonStyle(.borderless).help("Refresh collections").accessibilityLabel("Refresh collections")
+                    }
+                    ForEach(collections) { item in
+                        TrailSidebarRow(title: item.name, detail: item.edge ? "EDGE" : nil,
+                                        systemImage: item.edge ? "point.topleft.down.curvedto.point.bottomright.up" : "doc",
+                                        selected: item.id == selectedCollection) { selectCollection(item.id, in: session) }
+                            .help(item.edge ? "Edge collection" : "Document collection")
+                    }
+                    HStack {
+                        TrailGroupHeader(title: "Graphs", count: graphs.isEmpty ? nil : graphs.count)
+                        Spacer()
+                        Button("Load graphs") { loadGraphs(session) }.buttonStyle(.link).controlSize(.small)
+                    }
+                    ForEach(graphs) { item in
+                        TrailSidebarRow(title: item.name, systemImage: "point.3.connected.trianglepath.dotted",
+                                        selected: item.id == selectedGraph) { selectedGraph = item.id }
+                    }
+                }
+                .padding(8)
             }
-            List(graphs, selection: $selectedGraph) { graph in Text(graph.name).tag(graph.id) }
-                .scrollContentBackground(.hidden)
-            Button("Disconnect", action: disconnect)
-        }.padding(14).engineSidebar()
+        }
             .onChange(of: selectedGraph) { selected in
                 if selected != nil { selectCollection(nil, in: session) }
             }
     }
 
-    private func inspector(_ session: ArangoWorkspace) -> some View {
-        HStack(spacing: 0) {
-            browser(session).padding(.horizontal, 26).padding(.vertical, 8)
-            if let collection {
-                EngineInspector("Document inspector", title: document?.title ?? collection.name, facts: [
-                    EngineFact("Kind", collection.edge ? "Edge collection" : "Document collection"),
-                    EngineFact("Documents on this page", preview.documents.count.formatted()),
-                    EngineFact("Page", (page + 1).formatted() + (preview.more ? " · more available" : ""))
-                ], writeActions: ["Insert document", "Edit document", "Delete document"])
-            } else if let graph {
-                EngineInspector("Graph inspector", title: graph.name, facts: [
-                    EngineFact("Edge definitions", graph.edges.count.formatted()),
-                    EngineFact("Orphan collections", graph.orphanCollections.count.formatted())
-                ], writeActions: ["Edit graph", "Delete graph"])
+    @ViewBuilder private var inspector: some View {
+        if let collection {
+            EngineInspector(engine: .arango, collection.edge ? "Edge" : "Document", title: document?.title ?? collection.name,
+                            facts: [
+                                EngineFact("Kind", collection.edge ? "Edge collection" : "Document collection"),
+                                EngineFact("Documents on this page", preview.documents.count.formatted()),
+                                EngineFact("Page", (page + 1).formatted() + (preview.more ? " · more available" : ""))
+                            ]) {
+                Button("Copy JSON", action: copyDocument).disabled(document == nil)
             }
+        } else if let graph {
+            EngineInspector(engine: .arango, "Graph", title: graph.name, facts: [
+                EngineFact("Edge definitions", graph.edges.count.formatted()),
+                EngineFact("Orphan collections", graph.orphanCollections.count.formatted())
+            ])
+        }
+    }
+
+    private func content(_ session: ArangoWorkspace) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            TrailObjectHeader(path: (selectedCollection ?? selectedGraph) == nil ? "ArangoDB" : (sessionName ?? "ArangoDB"),
+                              title: (selectedCollection ?? selectedGraph) ?? sessionName ?? "ArangoDB", type: headerBadge,
+                              meta: collection == nil ? nil : "Page \(page + 1) · \(preview.documents.count) documents") {
+                EngineReadOnlyPill(engine: .arango)
+            }
+            if collection != nil {
+                TrailViewBar {
+                    HStack(spacing: 8) {
+                        TextField("Filter field", text: $field, prompt: Text("state")).trailField(mono: true).frame(width: 160)
+                        TextField("JSON value", text: $value, prompt: Text("\"received\"")).trailField(mono: true).frame(width: 200)
+                    }
+                } tools: {
+                    Button { browse(session, page: page - 1) } label: { Image(systemName: "chevron.left") }
+                        .accessibilityLabel("Previous page").help("Previous page")
+                        .disabled(page == 0 || !matchesFilter)
+                    Button { browse(session, page: page + 1) } label: { Image(systemName: "chevron.right") }
+                        .accessibilityLabel("Next page").help("Next page")
+                        .disabled(!preview.more || !matchesFilter)
+                    Button("Find") { browse(session, page: 0) }.buttonStyle(.trailPrimary)
+                        .keyboardShortcut(.return, modifiers: .command)
+                }
+            }
+            browser(session).padding(.horizontal, 24).padding(.vertical, 12)
         }
     }
 
     private func browser(_ session: ArangoWorkspace) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             if let collection {
-                EngineSectionCaption(collection.edge ? "Edges" : "Documents")
-                HStack {
-                    TextField("Filter field", text: $field, prompt: Text("state"))
-                    TextField("JSON value", text: $value, prompt: Text("\"received\""))
-                    Button("Browse") { browse(session, page: 0) }.buttonStyle(.surveyTool)
-                        .keyboardShortcut(.return, modifiers: .command)
-                }
-                HStack {
-                    Text("Page \(page + 1)").foregroundStyle(.secondary)
-                    Button("Previous page") { browse(session, page: page - 1) }
-                        .disabled(page == 0 || !matchesFilter)
-                    Button("Next page") { browse(session, page: page + 1) }
-                        .disabled(!preview.more || !matchesFilter)
-                    Spacer()
-                    Button("Copy JSON", action: copyDocument).disabled(document == nil)
-                }
                 if showingPreviousRead {
-                    Text("Previous read · Browse to apply the edited filter.").font(.caption).foregroundStyle(.secondary)
+                    Text("Previous read · Find to apply the edited filter.").font(.trail(12)).foregroundStyle(.secondary)
                 }
-                List(preview.documents, selection: $selectedDocument) { item in Text(item.title).lineLimit(1).tag(item.id) }
-                if let document, document.from != nil || document.to != nil {
-                    VStack(alignment: .leading, spacing: 4) {
-                        edgeEndpoint("From", target: document.from, in: session)
-                        edgeEndpoint("To", target: document.to, in: session)
+                HSplitView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        TrailCaps(collection.edge ? "Edges" : "Documents")
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 6) {
+                                ForEach(preview.documents) { item in documentCard(item) }
+                            }
+                        }
                     }
+                    .frame(minWidth: 200, idealWidth: 260)
+                    VStack(alignment: .leading, spacing: 8) {
+                        if let document, document.from != nil || document.to != nil {
+                            VStack(alignment: .leading, spacing: 4) {
+                                edgeEndpoint("From", target: document.from, in: session)
+                                edgeEndpoint("To", target: document.to, in: session)
+                            }
+                        }
+                        ScrollView {
+                            Text(document?.json ?? "Select a document to inspect its JSON.")
+                                .font(.trailMono(12.5)).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(12)
+                        }
+                        .trailPanel()
+                    }
+                    .frame(minWidth: 260)
                 }
-                Divider()
-                ScrollView {
-                    Text(document?.json ?? "Select a document to inspect its JSON.")
-                        .font(.system(.callout, design: .monospaced)).textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }.frame(maxHeight: 225)
             } else if let graph {
-                EngineSectionCaption("Named graph")
+                TrailCaps("Named graph")
                 List {
                     ForEach(graph.edges) { edge in
                         Section("Edge collection") {
@@ -231,13 +247,29 @@ struct ArangoView: View {
                         Text("No collections are declared for this graph.").foregroundStyle(.secondary)
                     }
                 }
+                .scrollContentBackground(.hidden)
+                .trailPanel()
             } else {
-                VStack(spacing: 10) {
-                    RowdyArt(pose: "04-find-object", size: 72)
-                    Text("Select a collection or a named graph.").foregroundStyle(.secondary)
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                TrailEmptyState(text: "Select a collection or a named graph.")
             }
         }
+    }
+
+    private func documentCard(_ item: ArangoWorkspace.Document) -> some View {
+        let active = item.id == selectedDocument
+        return Button { selectedDocument = item.id } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.title).font(.trailMono(11.5)).foregroundStyle(.secondary).lineLimit(1)
+                Text(item.json.replacingOccurrences(of: "\n", with: " ")).font(.trail(12.5)).lineLimit(2)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 10).fill(active ? Color.accentColor.opacity(0.10) : Color.clear))
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.secondary.opacity(active ? 0.45 : 0.2), lineWidth: 1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? AccessibilityTraits.isSelected : [])
     }
 
     private func graphCollections(_ role: String, names: [String], in session: ArangoWorkspace) -> some View {

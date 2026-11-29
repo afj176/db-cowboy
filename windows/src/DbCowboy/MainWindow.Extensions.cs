@@ -122,7 +122,7 @@ public sealed partial class MainWindow
         {
             extensionChangeMode.Set(extensionChangeToggle.IsChecked == true && CanEnableExtensionChanges, ExtensionChangeScope);
             RefreshExtensionChangeControls();
-            if (currentRoute == "Extensions") RenderConnectionState();
+            RefreshShell();
         }
         extensionChangeToggle.Checked += (_, _) => ToggleExtensionChanges();
         extensionChangeToggle.Unchecked += (_, _) => ToggleExtensionChanges();
@@ -168,9 +168,10 @@ public sealed partial class MainWindow
             }
         };
 
-        var title = Display("Extensions", 30);
-        var intro = Muted("See what your Postgres server offers, install what you need, and look inside the extensions already at work.", 14);
-        var filters = Stack(ScrollTools(Row(search, show, category, refresh, extensionChangeToggle)), extensionChangeHint);
+        var header = ObjectHeader("postgres");
+        header.Set("", "Extensions", null, "");
+        var intro = Muted("See what your PostgreSQL server offers, install what you need, and look inside the extensions already at work. Turn on editing to install, update or remove one.", 13);
+        var filters = ScrollTools(Row(search, show, category, refresh));
         var tiles = Flow(170, installedTile, readyTile, updateTile, visualTile);
 
         var listCard = Surface(list, 6);
@@ -197,7 +198,7 @@ public sealed partial class MainWindow
 
         var page = new Grid { RowSpacing = 14 };
         foreach (var height in new[] { GridLength.Auto, GridLength.Auto, GridLength.Auto, new GridLength(1, GridUnitType.Star) }) page.RowDefinitions.Add(new() { Height = height });
-        var heading = Stack(title, intro, source); heading.Spacing = 4;
+        var heading = Stack(header.Root, intro, source); heading.Spacing = 4;
         page.Children.Add(heading);
         Grid.SetRow(tiles, 1); page.Children.Add(tiles);
         Grid.SetRow(filters, 2); page.Children.Add(filters);
@@ -318,9 +319,9 @@ public sealed partial class MainWindow
         else if (!online)
             panel.Children.Add(Muted("Connect to a database to see whether this server offers it, install it, and inspect what it is doing.", 13));
         else if (!state.Available && !state.Installed)
-            panel.Children.Add(Muted("This server does not ship the extension, so it cannot be installed from here. It has to be added to the Postgres installation (or enabled by your hosting provider) first.", 13));
+            panel.Children.Add(Muted("This server does not ship the extension, so it cannot be installed from here. It has to be added to the PostgreSQL installation (or enabled by your hosting provider) first.", 13));
         if (state.Guide?.Preload == true && online && !state.Installed && state.Available)
-            panel.Children.Add(Muted($"{state.Title} loads at server start. Add it to shared_preload_libraries and restart Postgres, otherwise it installs but stays inactive.", 12));
+            panel.Children.Add(Muted($"{state.Title} loads at server start. Add it to shared_preload_libraries and restart PostgreSQL, otherwise it installs but stays inactive.", 12));
 
         if (online && state.Installed)
         {

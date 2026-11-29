@@ -112,6 +112,7 @@ class CqlView : public EnginePage {
         previousStarts.clear();
         display({});
         gtk_label_set_text(GTK_LABEL(resultTitle), "Results");
+        announceObject({});
     }
     void showCatalogue(CqlWorkspace::Catalogue value) {
         const auto previous = table();
@@ -203,6 +204,8 @@ class CqlView : public EnginePage {
             const auto heading = mode == Mode::query ? "CQL results" :
                 mode == Mode::columns ? source + " · Columns and keys" : mode == Mode::indexes ? source + " · Indexes" : source;
             gtk_label_set_text(GTK_LABEL(resultTitle), heading.c_str());
+            if (session) announceObject({session->identity(), mode == Mode::query ? "CQL query" : source,
+                mode == Mode::query ? "Query" : "Table", "Page " + std::to_string(page)});
             const auto units = mode == Mode::columns ? " columns" : mode == Mode::indexes ? " indexes" : " rows";
             message(mode == Mode::indexes && page == 1 && results.rows.rows.empty() && results.next.empty()
                 ? "No secondary indexes are visible for this table."
@@ -334,20 +337,17 @@ public:
     CqlView(GtkWindow* window, GApplication* app, EngineConnectionLibrary* library = nullptr)
         : EnginePage(library), window(window), app(app) {
         auto panel = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
-        for (auto margin : {gtk_widget_set_margin_top, gtk_widget_set_margin_bottom, gtk_widget_set_margin_start, gtk_widget_set_margin_end})
-            margin(panel, 16);
+        gtk_widget_add_css_class(panel, "engine-content");
         pageRoot = panel;
-        title = caption("Cassandra and ScyllaDB · Survey Office");
-        gtk_widget_add_css_class(title, "title-2");
-        gtk_box_append(GTK_BOX(panel), title);
-        gtk_box_append(GTK_BOX(panel), caption("Read only · Partition keys, clustering keys and TTL"));
+        // Connection controls; the shell shows them from the sidebar's connection menu.
+        title = caption("Cassandra and ScyllaDB · Not connected");
         auto connection = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-        gtk_box_append(GTK_BOX(panel), connection);
         address = gtk_password_entry_new();
         gtk_widget_set_tooltip_text(address, "CQL connection URI with a keyspace");
         gtk_widget_set_hexpand(address, true);
         gtk_box_append(GTK_BOX(connection), address);
         connectButton = button(connection, "Connect", G_CALLBACK(+[](CqlView* self) { self->open(); }), this);
+        gtk_widget_add_css_class(connectButton, "suggested-action");
         disconnect = button(connection, "Disconnect", G_CALLBACK(+[](CqlView* self) {
             self->session.reset();
             gtk_editable_set_text(GTK_EDITABLE(self->address), "");
@@ -355,32 +355,53 @@ public:
             gtk_drop_down_set_model(GTK_DROP_DOWN(self->picker), nullptr);
             gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(self->editor)), "", 0);
             self->resetResults();
-            gtk_label_set_text(GTK_LABEL(self->title), "Cassandra and ScyllaDB · Survey Office");
+            gtk_label_set_text(GTK_LABEL(self->title), "Cassandra and ScyllaDB · Not connected");
             self->message("Enter a CQL connection URI.");
             self->announceDisconnected();
             self->controls();
         }), this);
+        auto area = connectionArea(title, connection);
         attachSavedConnections("cql", {CqlWorkspace::splitPassword, CqlWorkspace::withPassword, CqlWorkspace::signsIn},
-            [this](const std::string& value) { connectAddress(value); }, [this] { return input(); }, connection, connection);
-        auto tables = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-        gtk_box_append(GTK_BOX(panel), tables);
+            [this](const std::string& value) { connectAddress(value); }, [this] { return input(); }, connection);
+
+        // Sidebar: the keyspace's tables.
+        auto tables = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+        gtk_widget_add_css_class(tables, "sidebar-objects");
+        gtk_box_append(GTK_BOX(tables), capsLabel("Tables"));
         picker = gtk_drop_down_new(nullptr, nullptr);
-        gtk_widget_set_hexpand(picker, true);
+        gtk_accessible_update_property(GTK_ACCESSIBLE(picker), GTK_ACCESSIBLE_PROPERTY_LABEL, "Table", -1);
         gtk_box_append(GTK_BOX(tables), picker);
         refresh = button(tables, "Refresh schema", G_CALLBACK(+[](CqlView* self) { self->refreshCatalogue(); }), this);
-        read = button(tables, "Browse rows", G_CALLBACK(+[](CqlView* self) { self->fetch(Mode::rows); }), this);
-        structure = button(tables, "Columns and keys", G_CALLBACK(+[](CqlView* self) { self->fetch(Mode::columns); }), this);
-        indexes = button(tables, "Indexes", G_CALLBACK(+[](CqlView* self) { self->fetch(Mode::indexes); }), this);
+        gtk_widget_add_css_class(refresh, "flat");
+        sidebarRoot = tables;
+
+        // Content: Rows / Columns and keys / Indexes, the CQL editor, then results.
+        auto modes = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+        read = button(modes, "Browse rows", G_CALLBACK(+[](CqlView* self) { self->fetch(Mode::rows); }), this);
+        structure = button(modes, "Columns and keys", G_CALLBACK(+[](CqlView* self) { self->fetch(Mode::columns); }), this);
+        indexes = button(modes, "Indexes", G_CALLBACK(+[](CqlView* self) { self->fetch(Mode::indexes); }), this);
+        gtk_box_append(GTK_BOX(panel), toolbarRow(segmented(modes), {}));
+        auto queryCaption = caption("CQL query · one read-only SELECT");
+        gtk_widget_add_css_class(queryCaption, "fact-caption");
+        gtk_box_append(GTK_BOX(panel), queryCaption);
         editor = gtk_text_view_new();
         gtk_text_view_set_monospace(GTK_TEXT_VIEW(editor), true);
+        gtk_widget_add_css_class(editor, "sql-editor");
         gtk_widget_set_tooltip_text(editor, "One read-only CQL SELECT statement");
         auto queryScroll = gtk_scrolled_window_new();
+        gtk_widget_add_css_class(queryScroll, "editor-frame");
         gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(queryScroll), 80);
         gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(queryScroll), editor);
         gtk_box_append(GTK_BOX(panel), queryScroll);
         auto tools = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         gtk_box_append(GTK_BOX(panel), tools);
         run = button(tools, "Run SELECT", G_CALLBACK(+[](CqlView* self) { self->fetch(Mode::query); }), this);
+        gtk_widget_add_css_class(run, "suggested-action");
+        resultTitle = caption("Results");
+        gtk_widget_add_css_class(resultTitle, "fact-caption");
+        gtk_widget_set_hexpand(resultTitle, true);
+        gtk_widget_set_margin_start(resultTitle, 8);
+        gtk_box_append(GTK_BOX(tools), resultTitle);
         previous = button(tools, "Previous page",
             G_CALLBACK(+[](CqlView* self) { self->fetch(self->activeMode, PageMove::previous); }), this);
         next = button(tools, "Next page",
@@ -391,16 +412,17 @@ public:
         exportCsv = button(tools, "Export CSV", G_CALLBACK(+[](CqlView* self) { self->exportResults(false); }), this);
         exportJson = button(tools, "Export JSON", G_CALLBACK(+[](CqlView* self) { self->exportResults(true); }), this);
         cancel = button(tools, "Cancel", G_CALLBACK(+[](CqlView* self) { g_cancellable_cancel(self->operation); }), this);
+        for (auto tool : {previous, next, copy, exportCsv, exportJson, cancel}) gtk_widget_add_css_class(tool, "tool");
+        cancelButton = cancel;
         bindWorkspaceShortcuts(panel, run, cancel);
-        resultTitle = caption("Results");
-        gtk_widget_add_css_class(resultTitle, "heading");
-        gtk_box_append(GTK_BOX(panel), resultTitle);
         grid = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
         gtk_widget_set_vexpand(grid, true);
         gtk_box_append(GTK_BOX(panel), grid);
         status = caption("Enter a CQL connection URI, including its keyspace.");
         gtk_label_set_selectable(GTK_LABEL(status), true);
-        gtk_box_append(GTK_BOX(panel), status);
+        gtk_label_set_wrap(GTK_LABEL(status), true);
+        gtk_box_append(GTK_BOX(area), status);
+        adoptNotice(status);
         g_signal_connect_swapped(address, "changed", G_CALLBACK(+[](CqlView* self) { self->controls(); }), this);
         g_signal_connect_swapped(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), "changed",
             G_CALLBACK(+[](CqlView* self) { self->controls(); }), this);

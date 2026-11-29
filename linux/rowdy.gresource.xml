@@ -2,13 +2,12 @@
 <gresources>
   <gresource prefix="/com/dbcowboy/App/Rowdy">
     <file>01-welcome.png</file>
-    <file>02-choose-engine.png</file>
     <file>03-connect.png</file>
-    <file>04-find-object.png</file>
-    <file>05-vector-exploration.png</file>
-    <file>06-review-changes.png</file>
     <file>07-empty-search.png</file>
-    <file>10-offline.png</file>
     <file>rowdy-review.png</file>
+  </gresource>
+  <gresource prefix="/com/dbcowboy/App/Fonts">
+    <file>Manrope.ttf</file>
+    <file>LICENSE-Manrope.txt</file>
   </gresource>
 </gresources>

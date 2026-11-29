@@ -1,4 +1,4 @@
-// Saved engine connections and SSH host-key parsing (docs/engine-connections.md). No server needed.
+// Saved engine connections and SSH host-key parsing (README, Saved connections). No server needed.
 // Runs as part of `dbcowboy --check` and on its own as `dbcowboy --check-connections`.
 // Included inside main.cpp's anonymous namespace.
 void checkEngineConnections() {

@@ -13,7 +13,6 @@ public sealed partial class MainWindow
 {
     const string ExtensionViewPage = "Extension view", ExtensionRoutePrefix = "ext:", VectorLabRoute = "Vector lab";
 
-    readonly List<object> databaseNavItems = [];   // the header and items this file added to the navigation
     string? currentExtensionKey;                   // which extension page "Extension view" is showing
     string? pendingRoute;                          // a route asked for before this session's extension list arrived
     Action<string>? showExtensionPage;
@@ -21,13 +20,6 @@ public sealed partial class MainWindow
 
     static string ExtensionRoute(string key) => key == "vector" ? VectorLabRoute : ExtensionRoutePrefix + key;
 
-    static Symbol ExtensionIcon(string key) => key switch
-    {
-        "vector" => Symbol.World, "statements" => Symbol.ThreeBars, "postgis" => Symbol.Map, "timescaledb" => Symbol.Library,
-        "cron" => Symbol.Calendar, "trgm" => Symbol.Font, "buffercache" => Symbol.Bullets, "fdw" => Symbol.Link,
-        "partman" => Symbol.Folder, "pgmq" => Symbol.Mail, "citus" => Symbol.Globe, "age" => Symbol.Shuffle,
-        _ => Symbol.AllApps
-    };
 
     /// <summary>The extension list belongs to the live session only once it has been read from that session.</summary>
     bool ExtensionListIsCurrent => db != null && extensionSession == db.SessionIdentity;
@@ -45,23 +37,8 @@ public sealed partial class MainWindow
     /// </summary>
     void RebuildDatabaseNavigation()
     {
-        foreach (var item in databaseNavItems) nav.MenuItems.Remove(item);
-        databaseNavItems.Clear();
-        var available = AvailableExtensionPages();
-        if (available.Count > 0)
-        {
-            // No header without items: an empty group would only raise a question.
-            databaseNavItems.Add(new NavigationViewItemHeader { Content = "IN THIS DATABASE" });
-            foreach (var (page, extensions) in available)
-            {
-                var item = new NavigationViewItem { Content = page.Label, Tag = ExtensionRoute(page.Key), Icon = new SymbolIcon(ExtensionIcon(page.Key)), Height = 36, MinHeight = 36, FontSize = 15 };
-                // Vector lab already knows how many columns it found; the other pages read their numbers when opened.
-                string hint = page.Key == "vector" && vectorColumn.ItemsSource is IEnumerable<VectorColumn> columns ? $"\n{columns.Count()} vector {(columns.Count() == 1 ? "column" : "columns")} found." : "";
-                ToolTipService.SetToolTip(item, page.Description + "\nFrom " + string.Join(", ", extensions.Select(e => e.Title + " " + e.InstalledVersion)) + "." + hint);
-                databaseNavItems.Add(item);
-            }
-            foreach (var item in databaseNavItems) nav.MenuItems.Add(item);
-        }
+        // The sidebar's Extensions group lists the pages; it is redrawn from the current list.
+        RenderPostgresSidebar();
 
         // A route asked for while the list was still loading (restoring the last page after connect).
         if (pendingRoute is { } wanted && ExtensionListIsCurrent)
@@ -77,16 +54,16 @@ public sealed partial class MainWindow
             bool stillLoading = db != null && !ExtensionListIsCurrent && extensionFailedSession != db.SessionIdentity;
             if (!stillLoading) Navigate(db != null ? "Extensions" : "Home");
         }
-        else if (nav.MenuItems.Concat(nav.FooterMenuItems).OfType<NavigationViewItem>().FirstOrDefault(i => Equals(i.Tag, onScreen)) is { } selected)
-            nav.SelectedItem = selected;   // the item object was recreated above
+        openPages.RemoveAll(route => (route == VectorLabRoute || route.StartsWith(ExtensionRoutePrefix)) && !RouteAvailable(route));
+        RenderTabs();
         refreshHome?.Invoke();
     }
 
     /// <summary>One page hosts every extension view; it is filled for the extension that was opened.</summary>
     FrameworkElement BuildExtensionViewPage()
     {
-        var title = Display("", 30);
-        var description = Muted("", 14);
+        var objectHeader = ObjectHeader("postgres");
+        var description = Muted("", 13);
         var refresh = ToolButton(Symbol.Refresh, "Refresh", async (_, _) =>
         {
             // Re-read the extension list first: if the extension was removed outside the app, the navigation
@@ -103,7 +80,7 @@ public sealed partial class MainWindow
             if (owner != null) selectedExtension = owner.Name;
             Navigate("Extensions"); renderExtensionList?.Invoke();
         }, "Version, footprint and settings on the Extensions page");
-        var header = PageHeader(title, description, ScrollTools(Row(Pill("Read-only"), refresh, details)));
+        var header = Stack(objectHeader.Root, description, ScrollTools(Row(refresh, details)));
 
         var body = new StackPanel { Spacing = 14 };
         var scroll = new ScrollViewer { Content = LeftCapped(body, 1180), VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Padding = new Thickness(0, 0, 14, 12) };
@@ -117,7 +94,7 @@ public sealed partial class MainWindow
             var active = db;
             // RebuildDatabaseNavigation moves off a page that no longer applies; a cancelled earlier load may have left Refresh off.
             if (entry.Page == null || active == null) { refresh.IsEnabled = true; return; }
-            title.Text = entry.Page.Label;
+            objectHeader.Set(active.Profile.Database + " / extensions", entry.Page.Label, "Extension", string.Join(", ", entry.Extensions.Select(e => e.Name + " " + e.InstalledVersion)));
             description.Text = entry.Page.Description + " From " + string.Join(", ", entry.Extensions.Select(e => e.Title)) + " in " + active.Profile.Database + ".";
             body.Children.Clear();
             refresh.IsEnabled = false;

@@ -7,7 +7,7 @@ namespace DbCowboy;
 
 /// <summary>
 /// Saved connections for the engines other than PostgreSQL: a picker, Save connection… and Remove in each engine
-/// page's connection row, and the most recent ones on Survey Office. The address is saved without its password; the
+/// page's connection strip, on the connection rail and on Home. The address is saved without its password; the
 /// password is kept for this Windows account, for this session, or asked for each time.
 /// </summary>
 public sealed partial class MainWindow
@@ -17,6 +17,8 @@ public sealed partial class MainWindow
     /// <summary>The saved connection each engine workspace is connected through, by engine.</summary>
     readonly Dictionary<string, EngineConnection> activeEngineConnections = [];
     readonly Dictionary<string, Func<EngineConnection, Task>> openEngineConnection = [];
+    /// <summary>Each engine page's connect: fills its address box with a full address, connects, and says whether that worked.</summary>
+    readonly Dictionary<string, Func<string, Task<bool>>> engineConnectors = [];
     readonly List<Action> refreshEngineBars = [];
 
     /// <summary>The connection-row controls for one engine. The page calls Connected after each successful connect and Disconnected when it closes.</summary>
@@ -26,14 +28,6 @@ public sealed partial class MainWindow
     {
         "mongodb" => MongoRoute, "redis" => RedisRoute, "sqlite" => SqliteRoute, "mysql" => MySqlRoute, "arango" => ArangoRoute, _ => CqlRoute
     };
-
-    /// <summary>The page's title pills, with Production added while it is connected through a saved connection marked so.</summary>
-    StackPanel EngineTitle(string engine, params UIElement[] pills)
-    {
-        var row = Row(pills);
-        if (activeEngineConnections.TryGetValue(engine, out var saved) && saved.Production) row.Children.Add(Pill("Production", Tone.Warn));
-        return row;
-    }
 
     bool WriteEngineConnections(List<EngineConnection> next)
     {
@@ -145,7 +139,7 @@ public sealed partial class MainWindow
             if (tested) { activeEngineConnections[engine] = edited; chosen = edited.Id; }
             if (!WriteEngineConnections(EngineConnections.Upsert(engineConnections, edited))) return;
             status.Text = (Store.IsUnreadable(EngineConnections.ConnectionsFile) ? "Saved for this session only · " : "Saved connection · ") + edited.Name;
-            UpdateTitleConnection();
+            RefreshShell();
         };
 
         remove.Click += async (_, _) =>
@@ -159,11 +153,12 @@ public sealed partial class MainWindow
             if (activeEngineConnections.TryGetValue(engine, out active) && active.Id == saved.Id) activeEngineConnections.Remove(engine);
             if (chosen == saved.Id) chosen = null;
             if (WriteEngineConnections(engineConnections.Where(c => c.Id != saved.Id).ToList())) status.Text = "Saved connection removed · " + saved.Name;
-            UpdateTitleConnection();
+            RefreshShell();
         };
 
         refreshEngineBars.Add(Show);
         openEngineConnection[engine] = Open;
+        engineConnectors[engine] = connect;
         Show();
         return new(picker, save, remove, badge, Connected, Disconnected);
     }

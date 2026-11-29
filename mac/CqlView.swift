@@ -5,10 +5,9 @@ import UniformTypeIdentifiers
 struct CqlView: View {
     private enum PageMove { case first, previous, next }
     private let startup: EngineStartupProbe?
-    private let close: (() -> Void)?
 
-    @Environment(\.dismiss) private var dismiss
     @State private var address = ""
+    @State private var objectSearch = ""
     @State private var editingConnection = false
     @Binding private var session: CqlWorkspace?
     @Binding private var tables: [CqlWorkspace.Table]
@@ -40,9 +39,9 @@ struct CqlView: View {
         var operation: Task<Void, Never>?
     }
 
-    init(state: Binding<WorkspaceState>, startup: EngineStartupProbe? = nil, close: (() -> Void)? = nil) {
+    init(state: Binding<WorkspaceState>, startup: EngineStartupProbe? = nil) {
         self.startup = startup
-        self.close = close
+
         _session = state.session
         _tables = state.tables
         _selection = state.selection
@@ -59,30 +58,18 @@ struct CqlView: View {
     }
 
     var body: some View {
-        Group {
-            if let session {
-                HSplitView {
-                    tableList(session).frame(minWidth: 175, idealWidth: 222, maxWidth: 340).disabled(operation != nil)
-                    VStack(alignment: .leading, spacing: 0) {
-                        pageHeader
-                        DisclosureGroup("Use another URI", isExpanded: $editingConnection) {
-                            connectionForm(switching: true).padding(.top, 8)
-                        }.padding(.horizontal, 26).padding(.vertical, 6).disabled(operation != nil)
-                        workspace(session).disabled(operation != nil)
-                        statusLine
-                    }.frame(minWidth: 600)
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 0) {
-                    pageHeader
-                    VStack(spacing: 18) {
-                        RowdyArt(pose: "03-connect", size: 96)
-                        connectionForm(switching: false).frame(maxWidth: 480).disabled(operation != nil)
-                    }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
-                    statusLine
+        HStack(spacing: 0) {
+            sidebar
+            EngineMain(tabs: tabs) {
+                if let session {
+                    workspace(session).disabled(operation != nil)
+                } else {
+                    EngineConnectPane(engine: .cql) { connectionForm(switching: false) }
                 }
             }
-        }.frame(minWidth: 810, minHeight: 560)
+            if session != nil, let table = selectedTable { inspector(table) }
+        }
+        .frame(minWidth: 810, minHeight: 560)
             .onDisappear { operation?.cancel() }
             .task { @MainActor in
                 if let startup { await startup.run { try await verifyStartup(startup) } }
@@ -90,7 +77,7 @@ struct CqlView: View {
             .onChange(of: selection) { _ in
                 if activeMode != .query && !activeSource.isEmpty {
                     resetResults()
-                    status = "Choose Browse rows or Columns and keys."
+                    status = "Choose Rows or Structure."
                 }
             }
     }
@@ -101,30 +88,26 @@ struct CqlView: View {
         return identity.split(separator: "/").last.map(String.init) ?? identity
     }
 
-    private var pageHeader: some View {
-        EnginePageHeader(engine: (session?.engine ?? "Cassandra and ScyllaDB"), path: selection == nil ? [] : [sessionName ?? ""],
-                         title: selection ?? sessionName ?? (session?.engine ?? "Cassandra and ScyllaDB"),
-                         badge: headerBadge, closeShortcut: operation == nil, close: leave) {
-            EngineConnectionMenu(engine: .cql, draft: address, connected: session != nil, busy: operation != nil,
-                                 report: { status = $0 }, open: { address = $0; connect() })
-            Label("Read-only", systemImage: "lock").font(.callout.weight(.semibold))
+    private var productName: String { session?.engine ?? "Cassandra and ScyllaDB" }
+
+    private var sidebar: some View {
+        EngineSidebar(engine: .cql, connected: session != nil, fallback: sessionName ?? productName,
+                      detail: session.map { "\(productName) · \($0.identity)" } ?? "", busy: operation != nil, draft: address,
+                      switching: $editingConnection, switchForm: AnyView(connectionForm(switching: true)),
+                      report: { status = $0 }, open: { address = $0; connect() }, disconnect: disconnect) {
+            if let session { tableList(session).disabled(operation != nil) }
         }
     }
 
-    private var statusLine: some View {
-        HStack {
-            if operation != nil { ProgressView().controlSize(.small) }
-            Text(status).textSelection(.enabled)
-            Spacer()
-            if operation != nil {
-                Button("Cancel") { operation?.cancel() }.keyboardShortcut(.cancelAction)
-            }
-        }.engineNote()
-    }
-
-    private func leave() {
-        operation?.cancel()
-        if let close { close() } else { dismiss() }
+    private var tabs: [TrailTab] {
+        if let selection {
+            return [TrailTab(id: "table", title: selection, systemImage: "tablecells", active: true, select: {},
+                             close: { self.selection = nil })]
+        }
+        if session != nil {
+            return [TrailTab(id: "keyspace", title: sessionName ?? productName, systemImage: "cylinder", active: true, select: {})]
+        }
+        return [TrailTab(id: "connect", title: "Connect", systemImage: "bolt.horizontal", active: true, select: {})]
     }
 
     private var headerBadge: String? {
@@ -134,71 +117,77 @@ struct CqlView: View {
 
     private var selectedTable: CqlWorkspace.Table? { tables.first { $0.id == selection } }
 
+    private func disconnect() {
+        session = nil
+        address = ""
+        editingConnection = false
+        tables = []
+        selection = nil
+        query = ""
+        resetResults()
+        status = "Enter a CQL connection URI, including its keyspace."
+    }
+
     private func tableList(_ session: CqlWorkspace) -> some View {
-        VStack(alignment: .leading) {
-            HStack {
-                EngineSectionCaption("Tables")
-                Spacer()
+        let visible = tables.filter { objectSearch.isEmpty || $0.name.localizedCaseInsensitiveContains(objectSearch) }
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .bottom, spacing: 4) {
+                TrailFindField(label: "Find", prompt: "Tables…", text: $objectSearch)
                 Button { refresh(session) } label: { Image(systemName: "arrow.clockwise") }
                     .buttonStyle(.borderless)
                     .accessibilityLabel("Refresh schema")
                     .help("Refresh schema")
-            }.padding(.top, 10)
-            List(tables, selection: $selection) { table in
-                VStack(alignment: .leading) {
-                    Text(table.name).fontWeight(table.id == selection ? .semibold : .regular)
-                    Text(table.ttl == "0" ? "No default TTL" : "TTL \(table.ttl) s")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Text("GC grace \(table.graceSeconds) s").font(.caption).foregroundStyle(.secondary)
-                }.tag(table.id)
-            }.scrollContentBackground(.hidden)
-            Button("Disconnect") {
-                self.session = nil
-                address = ""
-                editingConnection = false
-                tables = []
-                selection = nil
-                query = ""
-                resetResults()
-                status = "Enter a CQL connection URI, including its keyspace."
+                    .padding(.bottom, 14).padding(.trailing, 10)
             }
-        }.padding(14).engineSidebar()
-    }
-
-    private func workspace(_ session: CqlWorkspace) -> some View {
-        HStack(spacing: 0) {
-            queryPane(session).padding(.horizontal, 26).padding(.vertical, 8)
-            if let table = selectedTable {
-                EngineInspector("Table inspector", title: table.name, facts: [
-                    EngineFact("Default TTL", table.ttl == "0" ? "None" : "\(table.ttl) s"),
-                    EngineFact("GC grace", "\(table.graceSeconds) s"),
-                    EngineFact("Rows in this read", result.rows.rows.count.formatted())
-                ], writeActions: ["Insert row", "Update row", "Delete row"])
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 1) {
+                    TrailGroupHeader(title: "\(sessionName ?? "Keyspace") · Tables", count: visible.count, first: true)
+                    ForEach(visible) { table in
+                        TrailSidebarRow(title: table.name, detail: table.ttl == "0" ? nil : "TTL \(table.ttl) s",
+                                        selected: table.id == selection) { selection = table.id }
+                            .help("\(table.ttl == "0" ? "No default TTL" : "TTL \(table.ttl) s") · GC grace \(table.graceSeconds) s")
+                    }
+                }
+                .padding(8)
             }
         }
     }
 
-    private func queryPane(_ session: CqlWorkspace) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Button("Browse rows") { fetch(session, .rows) }.disabled(selection == nil)
-                Button("Columns and keys") { fetch(session, .columns) }.disabled(selection == nil)
-                Button("Indexes") { fetch(session, .indexes) }.disabled(selection == nil)
-                Spacer()
-            }.buttonStyle(.surveyTool)
-            EngineSectionCaption("CQL query").padding(.top, 6)
-            TextEditor(text: $query).font(.system(.body, design: .monospaced)).frame(height: 90)
-                .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(.secondary.opacity(0.3)))
-                .accessibilityLabel("Read-only CQL query")
-            HStack {
-                Button("Run SELECT") { fetch(session, .query) }.buttonStyle(.surveyTool)
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                Button("Previous page") { fetch(session, activeMode, move: .previous) }
-                    .disabled(!canGoPrevious)
-                Button("Next page") { fetch(session, activeMode, move: .next) }
-                    .disabled(!canGoNext)
-                Spacer()
+    private func inspector(_ table: CqlWorkspace.Table) -> some View {
+        EngineInspector(engine: .cql, "Table", title: table.name, facts: [
+            EngineFact("Default TTL", table.ttl == "0" ? "None" : "\(table.ttl) s"),
+            EngineFact("GC grace", "\(table.graceSeconds) s"),
+            EngineFact("Rows in this read", result.rows.rows.count.formatted())
+        ])
+    }
+
+    /// The table view of the current result; nil for a CQL query or before the first read.
+    private var currentMode: CqlWorkspace.Mode? {
+        activeSource.isEmpty || activeMode == .query ? nil : activeMode
+    }
+
+    private func workspace(_ session: CqlWorkspace) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            TrailObjectHeader(path: selection == nil ? productName : (sessionName ?? productName),
+                              title: selection ?? sessionName ?? productName, type: headerBadge,
+                              meta: activeSource.isEmpty ? nil : "\(result.rows.rows.count) rows · page \(page + 1)") {
+                EngineReadOnlyPill(engine: .cql)
+            }
+            TrailViewBar {
+                if selection != nil {
+                    TrailSegmented("Table view", selection: Binding(get: { currentMode }, set: { mode in
+                        if let mode { fetch(session, mode) }
+                    }), segments: [
+                        TrailSegment("Rows", Optional(CqlWorkspace.Mode.rows)),
+                        TrailSegment("Structure", Optional(CqlWorkspace.Mode.columns)),
+                        TrailSegment("Indexes", Optional(CqlWorkspace.Mode.indexes))
+                    ])
+                }
+            } tools: {
+                Button { fetch(session, activeMode, move: .previous) } label: { Image(systemName: "chevron.left") }
+                    .accessibilityLabel("Previous page").help("Previous page").disabled(!canGoPrevious)
+                Button { fetch(session, activeMode, move: .next) } label: { Image(systemName: "chevron.right") }
+                    .accessibilityLabel("Next page").help("Next page").disabled(!canGoNext)
                 Button("Copy CSV") {
                     NSPasteboard.general.clearContents()
                     if NSPasteboard.general.setString(gridOptions.projected(result.rows).csv, forType: .string) { status = "Results copied as CSV." }
@@ -206,13 +195,28 @@ struct CqlView: View {
                 Menu("Export") {
                     Button("CSV") { export(as: .commaSeparatedText) }
                     Button("JSON") { export(as: .json) }
-                }.disabled(result.rows.columns.isEmpty)
+                }.trailMenu().disabled(result.rows.columns.isEmpty)
             }
-            if !activeSource.isEmpty {
-                Text(resultTitle)
-                    .font(.headline).lineLimit(1)
+            VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        TrailCaps("CQL query")
+                        Spacer()
+                        Button("Run SELECT") { fetch(session, .query) }.buttonStyle(.trailPrimary)
+                            .keyboardShortcut(.return, modifiers: .command)
+                            .disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    TextEditor(text: $query).font(.trailMono(12.5)).frame(height: 76)
+                        .scrollContentBackground(.hidden).padding(6).trailPanel()
+                        .accessibilityLabel("Read-only CQL query")
+                }
+                if !activeSource.isEmpty { TrailCaps(resultTitle) }
+                SqlResultTable(output: result.rows, options: $gridOptions)
+                    .padding(8)
+                    .trailPanel()
             }
-            SqlResultTable(output: result.rows, options: $gridOptions)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 12)
         }
     }
 

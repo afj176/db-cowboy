@@ -33,7 +33,7 @@ public static class InterfaceTabs
         readonly SolidColorBrush railBrush=new(),selectedBrush=new();
         Grid? header;Border? rail;bool subscribed,queued;
         bool Contrast=>new AccessibilitySettings().HighContrast;
-        static readonly string[] Tokens=["TabViewItemHeaderBackground","TabViewItemHeaderBackgroundSelected","TabViewItemHeaderBackgroundPointerOver","TabViewItemHeaderBackgroundPressed","TabViewSelectedItemBorderBrush","TabViewItemHeaderForegroundSelected","TabViewSelectedItemBorderThickness","TabViewSelectedItemHeaderMargin"];
+        static readonly string[] Tokens=["TabViewItemHeaderForeground","TabViewItemHeaderForegroundPointerOver","TabViewItemHeaderBackground","TabViewItemHeaderBackgroundSelected","TabViewItemHeaderBackgroundPointerOver","TabViewItemHeaderBackgroundPressed","TabViewSelectedItemBorderBrush","TabViewItemHeaderForegroundSelected","TabViewSelectedItemBorderThickness","TabViewSelectedItemHeaderMargin"];
 
         public Presentation(TabView tabs,TabPresentation kind)
         {
@@ -70,11 +70,11 @@ public static class InterfaceTabs
             if(!tabs.IsLoaded)return;
             bool dark=tabs.ActualTheme==ElementTheme.Dark,contrast=Contrast;
             var transparent=Color.FromArgb(0,0,0,0);
-            // Survey Office tokens: selected tab text #963910, underline #C84D20 (designs/postgres.html).
-            var accent=dark?C(241,188,119):C(150,57,16);
-            var underline=dark?C(241,188,119):C(200,77,32);
-            railBrush.Color=dark?C(23,35,40):C(237,233,224);
-            selectedBrush.Color=kind==TabPresentation.Result?underline:dark?C(48,64,70):C(255,253,249);
+            // Trail Map tokens: Page and Result tabs are a segmented control (sunken track, raised white segment);
+            // Document tabs are white cards on the paper.
+            var tokens=Trail.Of(dark);
+            railBrush.Color=tokens.Track;
+            selectedBrush.Color=tokens.TrackSelected;
             if(contrast)
             {
                 foreach(var token in Tokens)tabs.Resources.Remove(token);
@@ -84,18 +84,20 @@ public static class InterfaceTabs
             {
                 tabs.Background=new SolidColorBrush(transparent);
                 Token("TabViewItemHeaderBackground",transparent);
-                Token("TabViewItemHeaderBackgroundSelected",kind==TabPresentation.Document?(dark?C(36,49,55):C(255,255,255)):transparent);
-                Token("TabViewItemHeaderBackgroundPointerOver",dark?Color.FromArgb(90,70,89,95):Color.FromArgb(90,225,217,203));
-                Token("TabViewItemHeaderBackgroundPressed",dark?C(47,63,70):C(229,222,209));
-                Token("TabViewSelectedItemBorderBrush",kind==TabPresentation.Document?(dark?C(75,90,96):C(215,208,196)):transparent);
-                Token("TabViewItemHeaderForegroundSelected",kind==TabPresentation.Result?accent:dark?C(246,242,234):C(37,48,52));
+                Token("TabViewItemHeaderBackgroundSelected",kind==TabPresentation.Document?tokens.Surface:transparent);
+                Token("TabViewItemHeaderBackgroundPointerOver",BrandUi.Fade(tokens.TrackSelected,(byte)(kind==TabPresentation.Document?255:110)));
+                Token("TabViewItemHeaderBackgroundPressed",tokens.Track);
+                Token("TabViewSelectedItemBorderBrush",kind==TabPresentation.Document?tokens.Line:transparent);
+                Token("TabViewItemHeaderForegroundSelected",tokens.Ink);
+                Token("TabViewItemHeaderForeground",tokens.Ink2);
+                Token("TabViewItemHeaderForegroundPointerOver",tokens.Ink);
                 tabs.Resources["TabViewSelectedItemBorderThickness"]=new Thickness(kind==TabPresentation.Document?1:0);
                 tabs.Resources["TabViewSelectedItemHeaderMargin"]=new Thickness(0);
             }
             header??=Find<Grid>(tabs,"TabContainerGrid");
-            if(header!=null&&kind==TabPresentation.Page&&rail==null)
+            if(header!=null&&kind!=TabPresentation.Document&&rail==null)
             {
-                rail=new Border{Background=railBrush,CornerRadius=new CornerRadius(12),HorizontalAlignment=HorizontalAlignment.Left,VerticalAlignment=VerticalAlignment.Center,IsHitTestVisible=false};
+                rail=new Border{Background=railBrush,CornerRadius=new CornerRadius(10),HorizontalAlignment=HorizontalAlignment.Left,VerticalAlignment=VerticalAlignment.Center,IsHitTestVisible=false};
                 Grid.SetColumnSpan(rail,4);header.Children.Insert(0,rail);
             }
             if(rail!=null)rail.Visibility=contrast?Visibility.Collapsed:Visibility.Visible;
@@ -111,8 +113,8 @@ public static class InterfaceTabs
                 {
                     state=new();items[item]=state;state.Loaded=(_,_)=>QueueRefresh();item.Loaded+=state.Loaded;
                 }
-                item.MinHeight=kind==TabPresentation.Document?42:44;
-                item.Margin=kind switch{TabPresentation.Page=>new Thickness(3,1,3,1),TabPresentation.Document=>new Thickness(2,5,2,0),_=>new Thickness(0,1,8,1)};
+                item.MinHeight=kind==TabPresentation.Document?36:34;
+                item.Margin=kind switch{TabPresentation.Document=>new Thickness(2,5,2,0),_=>new Thickness(2,3,2,3)};
                 item.BorderThickness=new Thickness(0);
                 if(!item.IsLoaded)continue;
                 state.Root??=Find<Grid>(item,"LayoutRoot");
@@ -123,8 +125,7 @@ public static class InterfaceTabs
                     if(Find<Grid>(item,"TabContainer") is {} container)container.CornerRadius=new CornerRadius(8);
                     if(state.Root!=null&&state.Surface==null)
                     {
-                        state.Surface=new Border{Background=selectedBrush,IsHitTestVisible=false,CornerRadius=new CornerRadius(kind==TabPresentation.Result?1:8),Margin=kind==TabPresentation.Result?new Thickness(12,0,12,0):new Thickness(1,4,1,4),VerticalAlignment=kind==TabPresentation.Result?VerticalAlignment.Bottom:VerticalAlignment.Stretch};
-                        if(kind==TabPresentation.Result)state.Surface.Height=3;
+                        state.Surface=new Border{Background=selectedBrush,IsHitTestVisible=false,CornerRadius=new CornerRadius(8),Margin=new Thickness(0),VerticalAlignment=VerticalAlignment.Stretch};
                         Grid.SetColumnSpan(state.Surface,3);state.Root.Children.Insert(0,state.Surface);
                     }
                     if(state.Surface!=null)
@@ -149,11 +150,7 @@ public static class InterfaceTabs
             var compositor=visual.Compositor;
             var easing=compositor.CreateCubicBezierEasingFunction(new(.2f,0),new(0,1));
             var fade=compositor.CreateScalarKeyFrameAnimation();fade.Duration=TimeSpan.FromMilliseconds(160);fade.InsertKeyFrame(0,selected?0:1);fade.InsertKeyFrame(1,opacity,easing);visual.StartAnimation("Opacity",fade);
-            if(selected&&kind==TabPresentation.Result)
-            {
-                visual.CenterPoint=new Vector3((float)surface.ActualWidth/2,0,0);
-                var grow=compositor.CreateScalarKeyFrameAnimation();grow.Duration=TimeSpan.FromMilliseconds(180);grow.InsertKeyFrame(0,.72f);grow.InsertKeyFrame(1,1,easing);visual.StartAnimation("Scale.X",grow);
-            }
+
         }
         void LayoutRail()
         {
@@ -162,7 +159,7 @@ public static class InterfaceTabs
             foreach(var item in items.Keys.Where(x=>x.IsLoaded&&x.ActualWidth>0))
             {
                 var position=item.TransformToVisual(header).TransformPoint(new Windows.Foundation.Point());
-                end=Math.Max(end,position.X+item.ActualWidth+3);height=Math.Max(height,item.ActualHeight+2);
+                end=Math.Max(end,position.X+item.ActualWidth+5);height=Math.Max(height,item.ActualHeight+6);
             }
             double width=Math.Min(header.ActualWidth,Math.Max(0,end));
             if(Math.Abs(rail.Width-width)>.5||double.IsNaN(rail.Width))rail.Width=width;

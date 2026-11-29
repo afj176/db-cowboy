@@ -43,67 +43,56 @@
     }
 
     bool verifyStartupConnectionEditor() {
-        const std::string previousAddress = gtk_editable_get_text(GTK_EDITABLE(entry));
-        gtk_editable_set_text(GTK_EDITABLE(passwordEntry), "quick-connection-fixture");
-        gtk_editable_set_text(GTK_EDITABLE(entry), "postgresql://fixture@other.example.invalid/postgres");
-        const bool quickRouteEdit = !*gtk_editable_get_text(GTK_EDITABLE(passwordEntry));
-        gtk_editable_set_text(GTK_EDITABLE(entry), previousAddress.c_str());
-        auto modal = queryWindow("Connection editor fixture", 560, 505);
-        auto view = new ConnectionEditor::View(GTK_WINDOW(modal), G_APPLICATION(app), {}, {});
-        g_object_set_data_full(G_OBJECT(modal), "connection-editor", view, +[](gpointer data) {
-            delete static_cast<ConnectionEditor::View*>(data);
-        });
-        view->show();
-        auto body = gtk_window_get_child(GTK_WINDOW(modal));
-        auto scroll = gtk_widget_get_first_child(body);
-        auto fields = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(scroll));
-        if (GTK_IS_VIEWPORT(fields)) fields = gtk_viewport_get_child(GTK_VIEWPORT(fields));
-        auto port = gtk_grid_get_child_at(GTK_GRID(fields), 1, 2);
-        gtk_editable_set_text(GTK_EDITABLE(port), "66000");
-        auto buttons = gtk_widget_get_last_child(body);
-        g_signal_emit_by_name(gtk_widget_get_first_child(buttons), "clicked");
-        const auto notice = gtk_widget_get_first_child(gtk_widget_get_prev_sibling(buttons));
-        const auto invalidPgPort = g_str_has_prefix(gtk_label_get_text(GTK_LABEL(notice)), "Enter a PostgreSQL port");
-        gtk_editable_set_text(GTK_EDITABLE(port), "5432");
-        auto expander = gtk_grid_get_child_at(GTK_GRID(fields), 0, 11);
-        auto ssh = gtk_expander_get_child(GTK_EXPANDER(expander));
-        gtk_check_button_set_active(GTK_CHECK_BUTTON(gtk_grid_get_child_at(GTK_GRID(ssh), 1, 0)), TRUE);
-        gtk_editable_set_text(GTK_EDITABLE(gtk_grid_get_child_at(GTK_GRID(ssh), 1, 1)), "127.0.0.1");
-        gtk_editable_set_text(GTK_EDITABLE(gtk_grid_get_child_at(GTK_GRID(ssh), 1, 2)), "67890");
-        gtk_editable_set_text(GTK_EDITABLE(gtk_grid_get_child_at(GTK_GRID(ssh), 1, 3)), "cowboy");
-        g_signal_emit_by_name(gtk_widget_get_first_child(buttons), "clicked");
-        const auto invalidSshPort = g_str_has_prefix(gtk_label_get_text(GTK_LABEL(notice)), "Enter an SSH host");
-        auto transfer = gtk_grid_get_child_at(GTK_GRID(fields), 0, 13);
-        auto row = gtk_expander_get_child(GTK_EXPANDER(transfer));
-        auto source = gtk_widget_get_first_child(row);
-        gtk_editable_set_text(GTK_EDITABLE(source),
+        const std::string previousAddress = addressDraft;
+        passwordDraft = "quick-connection-fixture";
+        setAddressDraft("postgresql://fixture@other.example.invalid/postgres");
+        const bool quickRouteEdit = passwordDraft.empty();
+        setAddressDraft(previousAddress);
+        auto dialog = showNewConnection("postgresql");
+        auto view = connectionForm(dialog);
+        if (!view) return false;
+        gtk_editable_set_text(GTK_EDITABLE(view->port), "66000");
+        g_signal_emit_by_name(view->test, "clicked");
+        const auto invalidPgPort = g_str_has_prefix(gtk_label_get_text(GTK_LABEL(view->status)), "Enter a PostgreSQL port");
+        gtk_editable_set_text(GTK_EDITABLE(view->port), "5432");
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(view->sshEnabled), TRUE);
+        gtk_editable_set_text(GTK_EDITABLE(view->sshHost), "127.0.0.1");
+        gtk_editable_set_text(GTK_EDITABLE(view->sshPort), "67890");
+        gtk_editable_set_text(GTK_EDITABLE(view->sshUser), "cowboy");
+        g_signal_emit_by_name(view->test, "clicked");
+        const auto invalidSshPort = g_str_has_prefix(gtk_label_get_text(GTK_LABEL(view->status)), "Enter an SSH host");
+        gtk_editable_set_text(GTK_EDITABLE(view->importSource),
             "Host=db.example;User ID=crew;SSL Mode=VerifyFull;Password=fixture;Root Certificate=/tmp/root.pem");
-        g_signal_emit_by_name(gtk_widget_get_next_sibling(source), "clicked");
-        auto certPanel = gtk_expander_get_child(GTK_EXPANDER(gtk_grid_get_child_at(GTK_GRID(fields), 0, 12)));
-        auto cert = gtk_widget_get_first_child(gtk_grid_get_child_at(GTK_GRID(certPanel), 1, 0));
-        auto postgresPassword = GTK_EDITABLE(gtk_grid_get_child_at(GTK_GRID(fields), 1, 5));
-        auto sshPassword = GTK_EDITABLE(gtk_grid_get_child_at(GTK_GRID(ssh), 1, 5));
+        view->loadConnection();
+        auto postgresPassword = GTK_EDITABLE(view->password);
+        auto sshPassword = GTK_EDITABLE(view->sshSecret);
         const auto passwordIs = [](GtkEditable* input, const char* expected) {
             return g_strcmp0(gtk_editable_get_text(input), expected) == 0;
         };
-        const auto imported = g_strcmp0(gtk_editable_get_text(GTK_EDITABLE(source)), "") == 0 &&
-            g_strcmp0(gtk_editable_get_text(GTK_EDITABLE(cert)), "/tmp/root.pem") == 0 &&
+        // The connection string shows the parsed address without its password.
+        const auto source = std::string(gtk_editable_get_text(GTK_EDITABLE(view->importSource)));
+        const auto imported = source.find("fixture") == std::string::npos && source.find("db.example") != std::string::npos &&
+            g_strcmp0(gtk_editable_get_text(GTK_EDITABLE(view->rootCertificate)), "/tmp/root.pem") == 0 &&
             passwordIs(postgresPassword, "fixture");
         gtk_editable_set_text(sshPassword, "ssh-fixture");
-        gtk_editable_set_text(GTK_EDITABLE(gtk_grid_get_child_at(GTK_GRID(fields), 1, 0)), "Renamed fixture");
+        gtk_editable_set_text(GTK_EDITABLE(view->name), "Renamed fixture");
         const bool nonRouteEdit = passwordIs(postgresPassword, "fixture") && passwordIs(sshPassword, "ssh-fixture");
-        gtk_editable_set_text(GTK_EDITABLE(gtk_grid_get_child_at(GTK_GRID(fields), 1, 1)), "other.example.invalid");
-        const bool hostEdit = passwordIs(postgresPassword, "") && passwordIs(sshPassword, "ssh-fixture");
-        gtk_editable_set_text(GTK_EDITABLE(source), "postgresql://crew:new-fixture@imported.example.invalid/postgres?sslmode=require");
-        g_signal_emit_by_name(gtk_widget_get_next_sibling(source), "clicked");
-        const bool newImport = passwordIs(postgresPassword, "new-fixture") && passwordIs(sshPassword, "ssh-fixture");
-        gtk_editable_set_text(GTK_EDITABLE(gtk_grid_get_child_at(GTK_GRID(ssh), 1, 1)), "other-bastion.example.invalid");
+        gtk_editable_set_text(GTK_EDITABLE(view->host), "other.example.invalid");
+        const bool hostEdit = passwordIs(postgresPassword, "") && passwordIs(sshPassword, "ssh-fixture") &&
+            std::string_view(gtk_editable_get_text(GTK_EDITABLE(view->importSource))).find("other.example.invalid") != std::string_view::npos;
+        gtk_editable_set_text(GTK_EDITABLE(view->importSource), "postgresql://crew:new-fixture@imported.example.invalid/postgres?sslmode=require");
+        const bool newImport = passwordIs(postgresPassword, "new-fixture") && passwordIs(sshPassword, "ssh-fixture") &&
+            g_strcmp0(gtk_editable_get_text(GTK_EDITABLE(view->host)), "imported.example.invalid") == 0;
+        gtk_editable_set_text(GTK_EDITABLE(view->sshHost), "other-bastion.example.invalid");
         const bool sshEdit = passwordIs(postgresPassword, "") && passwordIs(sshPassword, "");
         gtk_editable_set_text(postgresPassword, "another-fixture");
         gtk_editable_set_text(sshPassword, "same-bastion-fixture");
-        gtk_editable_set_text(GTK_EDITABLE(cert), "/tmp/another-root.pem");
+        gtk_editable_set_text(GTK_EDITABLE(view->rootCertificate), "/tmp/another-root.pem");
         const bool certificateEdit = passwordIs(postgresPassword, "") && passwordIs(sshPassword, "same-bastion-fixture");
-        gtk_window_destroy(GTK_WINDOW(modal));
+        adw_dialog_force_close(ADW_DIALOG(dialog));
+        if (!(quickRouteEdit && invalidPgPort && invalidSshPort && imported && nonRouteEdit && hostEdit && newImport && sshEdit && certificateEdit))
+            g_printerr("Connection editor fixture: quick %d port %d ssh %d import %d keep %d host %d reimport %d sshEdit %d cert %d\n",
+                quickRouteEdit, invalidPgPort, invalidSshPort, imported, nonRouteEdit, hostEdit, newImport, sshEdit, certificateEdit);
         return quickRouteEdit && invalidPgPort && invalidSshPort && imported && nonRouteEdit && hostEdit && newImport && sshEdit && certificateEdit;
     }
 
@@ -547,20 +536,21 @@
         auto picker = GTK_DROP_DOWN(appearancePicker);
         auto styles = adw_style_manager_get_default();
         auto context = gtk_widget_get_style_context(appearancePicker);
-        for (size_t index = 0; index < surveyPalettes.size(); ++index) {
-            const auto& palette = surveyPalettes[index];
+        if (g_list_model_get_n_items(gtk_drop_down_get_model(picker)) != 3) return false;
+        for (size_t index = 0; index < trailPalettes.size(); ++index) {
+            const auto& palette = trailPalettes[index];
             const auto choice = static_cast<WorkspaceAppearance>(index + 1);
             gtk_drop_down_set_selected(picker, static_cast<guint>(choice));
             if (appearance != choice || static_cast<bool>(adw_style_manager_get_dark(styles)) != palette.dark)
                 return false;
             if (adw_style_manager_get_high_contrast(styles)) {
                 GdkRGBA ignored{};
-                if (gtk_style_context_lookup_color(context, "survey_paper", &ignored)) return false;
+                if (gtk_style_context_lookup_color(context, "trail_paper", &ignored)) return false;
             } else {
                 const std::pair<const char*, const char*> expectedTokens[] = {
-                    {"survey_paper", palette.paper}, {"survey_header", palette.header}, {"accent_bg_color", palette.accent},
-                    {"survey_status", palette.statusBar}, {"survey_selected", palette.selected}, {"survey_tab", palette.tab},
-                    {"survey_caps", palette.caps}
+                    {"trail_paper", palette.paper}, {"trail_rail", palette.rail}, {"accent_bg_color", palette.accent},
+                    {"trail_sunk", palette.sunk}, {"trail_selected", palette.selected}, {"trail_line", palette.line},
+                    {"trail_ink3", palette.ink3}
                 };
                 for (const auto& [token, color] : expectedTokens) {
                     GdkRGBA expected{}, actual{};
@@ -618,8 +608,8 @@
         const auto firstHeader = gtk_list_box_row_get_header(first);
         const auto thirdHeader = gtk_list_box_row_get_header(third);
         const bool grouped = GTK_IS_LABEL(firstHeader) && GTK_IS_LABEL(thirdHeader) &&
-            g_strcmp0(gtk_label_get_text(GTK_LABEL(firstHeader)), "public") == 0 &&
-            g_strcmp0(gtk_label_get_text(GTK_LABEL(thirdHeader)), "routes.archive") == 0 &&
+            g_strcmp0(gtk_label_get_text(GTK_LABEL(firstHeader)), "public · Tables") == 0 &&
+            g_strcmp0(gtk_label_get_text(GTK_LABEL(thirdHeader)), "routes.archive · Tables") == 0 &&
             !gtk_list_box_row_get_header(second);
         gtk_editable_set_text(GTK_EDITABLE(explorerSearch), "routes.archive.shipments");
         gtk_list_box_invalidate_filter(GTK_LIST_BOX(objects));
@@ -628,9 +618,9 @@
         restoringRelationSelection = true;
         gtk_list_box_select_row(GTK_LIST_BOX(objects), third);
         restoringRelationSelection = false;
-        const bool hidden = handleTableShortcut(GDK_KEY_0, GDK_ALT_MASK) && !gtk_widget_get_visible(objectExplorer);
-        g_signal_emit_by_name(explorerToggle, "clicked");
-        const bool restored = gtk_widget_get_visible(objectExplorer) && selection == 2 &&
+        const bool hidden = handleTableShortcut(GDK_KEY_0, GDK_ALT_MASK) && !gtk_widget_get_visible(sidebarColumn);
+        toggleObjectExplorer();
+        const bool restored = gtk_widget_get_visible(sidebarColumn) && selection == 2 &&
             gtk_list_box_get_selected_row(GTK_LIST_BOX(objects)) == third &&
             g_strcmp0(gtk_editable_get_text(GTK_EDITABLE(explorerSearch)), "routes.archive.shipments") == 0;
         gtk_editable_set_text(GTK_EDITABLE(explorerSearch), "");
@@ -817,7 +807,8 @@
                 self->startupPassed = self->selection >= 0 && self->relations[self->selection].schema == "routes.archive" &&
                     self->relations[self->selection].name == "route.zone" && !self->resultRelation &&
                     self->displayed.rows.size() == 2 && self->displayed.rows.front().front() == "a" &&
-                    g_str_has_suffix(gtk_label_get_text(GTK_LABEL(self->title)), " · Columns") &&
+                    self->selectedTableSection() == RelationSection::columns && self->tableTab &&
+                    g_strcmp0(gtk_label_get_text(GTK_LABEL(self->title)), "route.zone") == 0 &&
                     gtk_check_button_get_active(GTK_CHECK_BUTTON(self->readOnlySQL));
                 if (self->startupPassed) {
                     check.phase = RestoreCheck::Phase::overview;
@@ -827,8 +818,8 @@
                 }
             } else if (check.phase == RestoreCheck::Phase::overview) {
                 self->startupPassed = gtk_stack_get_visible_child(GTK_STACK(self->mainPages)) != self->homePage &&
-                    self->selectedTableSection() == RelationSection::overview &&
-                    g_str_has_suffix(gtk_label_get_text(GTK_LABEL(self->title)), " · Overview") &&
+                    self->selectedTableSection() == RelationSection::overview && self->tableTab &&
+                    self->tableTab->meta.starts_with("Overview · ") &&
                     !self->displayed.rows.empty();
                 if (self->startupPassed) {
                     check.phase = RestoreCheck::Phase::missing;
@@ -889,26 +880,19 @@
         store = WorkspaceStore(path.get());
         profileStoreReady = true;
         profiles.clear();
-        while (g_list_model_get_n_items(G_LIST_MODEL(profileNames())) > 1) gtk_string_list_remove(profileNames(), 1);
-        auto modal = GTK_WINDOW(showConnectionEditor());
-        if (!modal) {
+        selectedProfileId.clear();
+        // The New connection dialog's PostgreSQL form, driven through its fields (the Trail Map design · New connection).
+        auto dialog = showNewConnection("postgresql");
+        auto form = connectionForm(dialog);
+        if (!form) {
             startupPassed = false;
             g_application_quit(G_APPLICATION(app));
             return;
         }
-        auto body = gtk_window_get_child(modal);
-        auto fields = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(gtk_widget_get_first_child(body)));
-        if (GTK_IS_VIEWPORT(fields)) fields = gtk_viewport_get_child(GTK_VIEWPORT(fields));
-        auto transfer = gtk_expander_get_child(GTK_EXPANDER(gtk_grid_get_child_at(GTK_GRID(fields), 0, 13)));
-        auto source = gtk_widget_get_first_child(transfer);
-        gtk_editable_set_text(GTK_EDITABLE(source), fixture);
-        g_signal_emit_by_name(gtk_widget_get_next_sibling(source), "clicked");
-        gtk_drop_down_set_selected(GTK_DROP_DOWN(gtk_grid_get_child_at(GTK_GRID(fields), 1, 6)),
-            static_cast<guint>(ProfilePasswordPolicy::session));
-        gtk_drop_down_set_selected(GTK_DROP_DOWN(gtk_grid_get_child_at(GTK_GRID(fields), 1, 14)), 1);
-        auto footer = gtk_widget_get_last_child(body);
-        auto test = gtk_widget_get_first_child(footer);
-        auto close = gtk_widget_get_next_sibling(test);
+        gtk_editable_set_text(GTK_EDITABLE(form->importSource), fixture);
+        form->loadConnection();
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(form->passwordPolicy), static_cast<guint>(ProfilePasswordPolicy::session));
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(form->access), 1);
         struct Check {
             enum class Phase { cancel, failure, openFailure, test, connect, reconnect, rejectedPassword, retriedPassword,
                                insights, table, committedRefreshCancelled, reopenAfterCommit,
@@ -918,7 +902,8 @@
                                pipelineSample, pipelineMissing, pipelineExplore };
             Workspace* workspace;
             std::string path, address;
-            GtkWindow* modal;
+            GtkWidget* dialog;
+            ConnectionEditor::View* form;
             gint64 deadline;
             GtkEditable *database, *password;
             std::string databaseName, credential;
@@ -927,14 +912,14 @@
             GtkWindow* vectorLab{};
             gulong cancelRefreshSignal{};
             guint searchView = 1;
+            bool closed = false;
         };
-        auto database = GTK_EDITABLE(gtk_grid_get_child_at(GTK_GRID(fields), 1, 3));
-        auto password = GTK_EDITABLE(gtk_grid_get_child_at(GTK_GRID(fields), 1, 5));
-        auto check = new Check{this, path.get(), Database::savedAddress(fixture), GTK_WINDOW(g_object_ref(modal)),
-            g_get_monotonic_time() + 9 * G_TIME_SPAN_SECOND, database, password,
-            gtk_editable_get_text(database), gtk_editable_get_text(password)};
-        g_signal_emit_by_name(test, "clicked");
-        g_signal_emit_by_name(close, "clicked");
+        auto check = new Check{this, path.get(), Database::savedAddress(fixture), GTK_WIDGET(g_object_ref(dialog)), form,
+            g_get_monotonic_time() + 9 * G_TIME_SPAN_SECOND, GTK_EDITABLE(form->database), GTK_EDITABLE(form->password),
+            gtk_editable_get_text(GTK_EDITABLE(form->database)), gtk_editable_get_text(GTK_EDITABLE(form->password))};
+        g_signal_connect_swapped(dialog, "closed", G_CALLBACK(+[](Check* check) { check->closed = true; }), check);
+        g_signal_emit_by_name(form->test, "clicked");
+        g_signal_emit_by_name(form->close, "clicked");
         g_timeout_add_full(G_PRIORITY_DEFAULT, 25, +[](gpointer data) -> gboolean {
             auto& check = *static_cast<Check*>(data);
             const auto self = check.workspace;
@@ -951,13 +936,12 @@
                     case Check::Phase::failure:
                     case Check::Phase::openFailure:
                     case Check::Phase::test: {
-                        auto body = gtk_window_get_child(check.modal);
-                        auto footer = gtk_widget_get_last_child(body);
-                        auto test = gtk_widget_get_first_child(footer);
+                        if (check.closed) break;
+                        auto form = check.form;
+                        auto test = form->test;
                         if (!gtk_widget_get_sensitive(test)) return G_SOURCE_CONTINUE;
-                        auto feedback = gtk_widget_get_prev_sibling(footer);
-                        auto details = gtk_widget_get_last_child(feedback);
-                        const char* report = gtk_label_get_text(GTK_LABEL(gtk_widget_get_first_child(feedback)));
+                        auto details = form->technicalDetails;
+                        const char* report = gtk_label_get_text(GTK_LABEL(form->status));
                         if (check.phase == Check::Phase::cancel && g_strcmp0(report, "Connection test cancelled.") == 0) {
                             check.phase = Check::Phase::failure;
                             gtk_editable_set_text(check.database, "dbcowboy_missing_probe_fixture");
@@ -969,19 +953,15 @@
                         if ((check.phase == Check::Phase::failure || check.phase == Check::Phase::openFailure) &&
                             g_str_has_prefix(report, "Could not open the database") &&
                             gtk_widget_get_visible(details) && !gtk_expander_get_expanded(GTK_EXPANDER(details))) {
-                            auto technical = gtk_expander_get_child(GTK_EXPANDER(details));
-                            auto scroll = gtk_widget_get_first_child(technical);
-                            auto copyTechnical = gtk_widget_get_last_child(technical);
-                            auto text = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(scroll));
-                            if (GTK_IS_VIEWPORT(text)) text = gtk_viewport_get_child(GTK_VIEWPORT(text));
+                            auto text = form->technicalText;
                             if (!GTK_IS_LABEL(text) || !g_strstr_len(gtk_label_get_text(GTK_LABEL(text)), -1, "dbcowboy_missing_probe_fixture")) break;
-                            auto diagnosisActions = gtk_widget_get_prev_sibling(details);
-                            auto edit = gtk_widget_get_first_child(diagnosisActions);
-                            auto copy = gtk_widget_get_next_sibling(edit);
+                            auto edit = form->editFailure;
+                            auto copy = form->copyDiagnostic;
+                            auto copyTechnical = form->copyTechnical;
                             if (!gtk_widget_get_visible(copy)) break;
                             const auto copied = [&](GtkWidget* button, const std::string& expected) {
                                 g_signal_emit_by_name(button, "clicked");
-                                auto provider = gdk_clipboard_get_content(gtk_widget_get_clipboard(GTK_WIDGET(check.modal)));
+                                auto provider = gdk_clipboard_get_content(gtk_widget_get_clipboard(check.dialog));
                                 GValue contents = G_VALUE_INIT;
                                 g_value_init(&contents, G_TYPE_STRING);
                                 const bool matches = provider && gdk_content_provider_get_value(provider, &contents, nullptr) &&
@@ -993,19 +973,19 @@
                             gtk_expander_set_expanded(GTK_EXPANDER(details), true);
                             if (!copied(copyTechnical, std::string(report) + "\n\n" + gtk_label_get_text(GTK_LABEL(text)))) break;
                             g_signal_emit_by_name(edit, "clicked");
-                            auto focus = gtk_window_get_focus(check.modal);
+                            auto focus = gtk_root_get_focus(gtk_widget_get_root(check.dialog));
                             auto database = GTK_WIDGET(check.database);
                             if (!focus || (focus != database && !gtk_widget_is_ancestor(focus, database))) break;
                             if (check.phase == Check::Phase::failure) {
                                 check.phase = Check::Phase::openFailure;
-                                g_signal_emit_by_name(gtk_widget_get_last_child(footer), "clicked");
+                                g_signal_emit_by_name(form->open, "clicked");
                                 return G_SOURCE_CONTINUE;
                             }
                             if (!self->profiles.empty()) break;
                             check.phase = Check::Phase::test;
                             gtk_editable_set_text(check.database, check.databaseName.c_str());
                             if (gtk_widget_get_visible(copy) || gtk_widget_get_visible(details) ||
-                                *gtk_label_get_text(GTK_LABEL(gtk_widget_get_first_child(feedback))) ||
+                                *gtk_label_get_text(GTK_LABEL(form->status)) ||
                                 *gtk_editable_get_text(check.password)) break;
                             gtk_editable_set_text(check.password, check.credential.c_str());
                             g_signal_emit_by_name(test, "clicked");
@@ -1014,14 +994,14 @@
                         if (check.phase == Check::Phase::test && g_str_has_prefix(report, "Connected as ") &&
                             !gtk_widget_get_visible(details)) {
                             check.phase = Check::Phase::connect;
-                            g_signal_emit_by_name(gtk_widget_get_last_child(footer), "clicked");
+                            g_signal_emit_by_name(form->open, "clicked");
                             return G_SOURCE_CONTINUE;
                         }
                         g_printerr("Connection editor test reported: %s\n", report);
                         break;
                     }
                     case Check::Phase::connect: {
-                        if (gtk_widget_get_visible(GTK_WIDGET(check.modal))) return G_SOURCE_CONTINUE;
+                        if (!check.closed) return G_SOURCE_CONTINUE;
                         try {
                             const auto profiles = self->store.profiles();
                             if (profiles.size() == 1 && profiles.front().id == self->activeProfile &&
@@ -1039,9 +1019,9 @@
                     case Check::Phase::reconnect: {
                         if (self->busy) return G_SOURCE_CONTINUE;
                         if (self->uri.empty() || self->sourceUri != check.address || self->password.empty() ||
-                            *gtk_editable_get_text(GTK_EDITABLE(self->passwordEntry)) != '\0') break;
+                            !self->passwordDraft.empty()) break;
                         check.phase = Check::Phase::rejectedPassword;
-                        gtk_editable_set_text(GTK_EDITABLE(self->passwordEntry), "intentionally-invalid-fixture-password");
+                        self->passwordDraft = "intentionally-invalid-fixture-password";
                         self->open();
                         return G_SOURCE_CONTINUE;
                     }
@@ -1053,10 +1033,10 @@
                             !failure->second.starts_with("Could not sign in to PostgreSQL") ||
                             !g_str_has_suffix(gtk_label_get_text(GTK_LABEL(self->status)), "The active PostgreSQL session is still open.")) break;
                         self->prepareSavedConnection(id, true);
-                        if (self->busy || *gtk_editable_get_text(GTK_EDITABLE(self->passwordEntry))) break;
+                        if (self->busy || !self->passwordDraft.empty() || !self->passwordPrompt) break;
                         self->open();
                         if (self->busy || g_strcmp0(gtk_label_get_text(GTK_LABEL(self->status)), "Enter a password to retry this connection.") != 0) break;
-                        gtk_editable_set_text(GTK_EDITABLE(self->passwordEntry), self->password.c_str());
+                        self->passwordDraft = self->password;
                         check.phase = Check::Phase::retriedPassword;
                         self->open();
                         return G_SOURCE_CONTINUE;
@@ -1213,11 +1193,9 @@
                         return G_SOURCE_CONTINUE;
                     case Check::Phase::routes: {
                         if (self->busy) return G_SOURCE_CONTINUE;
-                        if (!gtk_widget_get_visible(self->explorerExtensionMenu) || !gtk_widget_get_visible(self->homeExtensionMenu)) break;
-                        auto popover = gtk_menu_button_get_popover(GTK_MENU_BUTTON(self->explorerExtensionMenu));
-                        auto list = gtk_popover_get_child(popover);
-                        for (auto button = gtk_widget_get_first_child(list); button; button = gtk_widget_get_next_sibling(button)) {
-                            if (g_strcmp0(gtk_button_get_label(GTK_BUTTON(button)), "Foreign data · file_fdw") == 0) {
+                        // Installed extensions with a page are entries in the sidebar's Extensions group.
+                        for (auto button = gtk_widget_get_first_child(self->extensionList); button; button = gtk_widget_get_next_sibling(button)) {
+                            if (g_strcmp0(static_cast<const char*>(g_object_get_data(G_OBJECT(button), "extension-name")), "file_fdw") == 0) {
                                 check.phase = Check::Phase::extensionView;
                                 g_signal_emit_by_name(button, "clicked");
                                 return G_SOURCE_CONTINUE;
@@ -1533,8 +1511,416 @@
             return G_SOURCE_REMOVE;
         }, check, +[](gpointer data) {
             std::unique_ptr<Check> check(static_cast<Check*>(data));
-            g_object_unref(check->modal);
+            g_object_unref(check->dialog);
             std::error_code ignored;
             std::filesystem::remove_all(check->path, ignored);
         });
+    }
+
+    // The --startup-check workspace fixtures (main window controls, engine pages, charts, plans). Runs once, idle.
+    void runStartupWindowChecks() {
+        auto self = this;
+        self->workspaceWritable = false;
+        self->libraryWritable = false;
+        self->restoreDrafts(SQLWorkspace{{{"Query 1", "SELECT 1"}, {"Query 2", "SELECT '雪'", true}}, 1, 3,
+            {{"SELECT 1", false, 1800000, 1, 38}}});
+        self->workspaceWritable = true;
+        self->closeTab();
+        const bool retainedOnCloseFailure = self->queryTabs.size() == 2 && self->library.closed.empty();
+        self->workspaceWritable = false;
+        self->closeTab();
+        bool closed = self->queryTabs.size() == 1 && !self->library.closed.empty() &&
+            self->library.closed.front().sql == "SELECT '雪'";
+        self->reopenTab();
+        closed = closed && retainedOnCloseFailure && !self->library.closed.empty() &&
+            self->library.closed.front().sql == "SELECT '雪'";
+        auto inventory = self->showExtensionInventory({{"pg_trgm", "1.6", "1.6", "cowboy insights", "Text similarity", {}},
+            {"pg_cron", "", "1.6", "", "Scheduled jobs", {}}}, "");
+        auto extensions = static_cast<ExtensionPanel*>(g_object_get_data(G_OBJECT(inventory), "extension-panel"));
+        auto picker = GTK_DROP_DOWN(extensions->picker);
+        gtk_drop_down_set_selected(picker, 1);
+        bool gated = !gtk_widget_get_visible(extensions->insight) && !gtk_widget_get_visible(extensions->footprint);
+        gtk_drop_down_set_selected(picker, 0);
+        bool opens = gtk_widget_get_visible(extensions->insight) && gtk_widget_get_visible(extensions->footprint);
+        g_signal_emit_by_name(extensions->insight, "clicked");
+        auto windows = gtk_window_list_toplevels();
+        bool workbench = false;
+        for (auto node = windows; node; node = node->next) {
+            auto modal = GTK_WINDOW(node->data);
+            if (gtk_window_get_transient_for(modal) != GTK_WINDOW(inventory)) continue;
+            auto panel = static_cast<std::shared_ptr<InsightPanel>*>(g_object_get_data(G_OBJECT(modal), "extension-insight"));
+            workbench = panel && (*panel)->first && (*panel)->second &&
+                g_strcmp0(gtk_window_get_title(modal), "Text similarity") == 0;
+            gtk_window_destroy(modal);
+        }
+        g_list_free(windows);
+        gtk_window_destroy(GTK_WINDOW(inventory));
+        auto guide = self->showExtensionInventory({}, "", false);
+        const auto guidePanel = static_cast<ExtensionPanel*>(g_object_get_data(G_OBJECT(guide), "extension-panel"));
+        const bool offline = guidePanel->matches.size() == ExtensionGuide::entries().size() &&
+            guidePanel->matches.size() >= 80 && !gtk_widget_get_sensitive(guidePanel->reload) &&
+            !gtk_widget_get_visible(guidePanel->editable);
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(guidePanel->filter), 1);
+        gtk_editable_set_text(GTK_EDITABLE(guidePanel->search), "TRIGRAM");
+        const bool matchedGuide = guidePanel->matches.size() == 1 && guidePanel->selected() &&
+            guidePanel->selected()->name == "pg_trgm" && gtk_widget_get_visible(guidePanel->docs) &&
+            !gtk_widget_get_visible(guidePanel->insight) && !gtk_widget_get_visible(guidePanel->footprint) &&
+            !gtk_widget_get_visible(guidePanel->actions[0]);
+        gtk_window_destroy(GTK_WINDOW(guide));
+        auto laboratory = self->showVectorLab({{"public", "fixture", "embedding", "vector", "3", "", "fixture"}});
+        auto laboratoryData = static_cast<std::shared_ptr<VectorPanel>*>(g_object_get_data(G_OBJECT(laboratory), "vector-panel"));
+        auto experiment = *laboratoryData;
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(experiment->display), 4);
+        bool gatedExperiment = !gtk_widget_get_sensitive(experiment->quality);
+        experiment->inspection.rows.rows = {{"Anchor", "[1,0,0]", "[null,null,\"a\"]", "[1]", "[1]"}};
+        experiment->inspection.scopes.rows = {{"[null,null,\"a\"]", "Pipeline a"}, {"[null,null,\"b\"]", "Pipeline b"}};
+        gtk_list_box_append(GTK_LIST_BOX(experiment->sample), label("Anchor"));
+        gtk_list_box_select_row(GTK_LIST_BOX(experiment->sample), gtk_list_box_get_row_at_index(GTK_LIST_BOX(experiment->sample), 0));
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(experiment->targetSpace), 1);
+        bool opensExperiment = gtk_widget_get_sensitive(experiment->quality) && gtk_widget_get_sensitive(experiment->loadMatches) &&
+            !gtk_widget_get_sensitive(experiment->compare) &&
+            g_strcmp0(gtk_stack_get_visible_child_name(GTK_STACK(experiment->details)), "experiments") == 0;
+        gtk_window_destroy(GTK_WINDOW(laboratory));
+        const Relation focus{"public", "route_assignments"};
+        const Relation audit{"public", "route_audit", "r", false};
+        const Relation zone{"routes.archive", "route.zone"};
+        auto relationships = self->showRelationships(focus, false, {{
+            {"previous_assignment_fk", focus, focus, "previous_assignment", "id"},
+            {"route_audit_assignment_fkey", audit, focus, "assignment", "id"},
+            {"route_zone_fk", focus, zone, "\"Zone A\", zone_b", "a, b"}
+        }, false});
+        auto diagram = static_cast<RelationshipDiagram*>(
+            g_object_get_data(G_OBJECT(relationships), "relationship-diagram"));
+        gtk_range_set_value(GTK_RANGE(diagram->scale), 1.25);
+        bool relationshipControls = diagram->cards.size() == 3 && diagram->edges.size() == 3 &&
+            diagram->zoom == 1.25 && gtk_drawing_area_get_content_width(GTK_DRAWING_AREA(diagram->canvas)) == 945 &&
+            g_strcmp0(gtk_widget_get_tooltip_text(diagram->cards.back()),
+                      "Browse rows in routes.archive.route.zone") == 0;
+        gtk_window_destroy(GTK_WINDOW(relationships));
+        Result filterFixture;
+        filterFixture.columns = {"id", "note"};
+        const std::string jsonFixture = R"JSON({"count":9007199254740993,"count":1.00e+999,"text":"\u96ea\/🙂"})JSON";
+        filterFixture.rows = {{"10", "NULL"}, {"2", "NULL"}, {"3", jsonFixture}};
+        filterFixture.nullColumns = {{false, false}, {false, true}, {false, false}};
+        self->show(std::move(filterFixture));
+        self->selectedRow = 1;
+        gtk_editable_set_text(GTK_EDITABLE(self->gridSearch), "null");
+        bool filtered = self->visibleResultRows == std::vector<size_t>{0} && self->selectedRow == noRow;
+        g_signal_emit_by_name(self->resetGridButton, "clicked");
+        bool gridControls = filtered && self->visibleResultRows == std::vector<size_t>{0, 1, 2};
+        auto resultScroll = gtk_widget_get_first_child(self->output);
+        auto viewport = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(resultScroll));
+        auto resultGrid = GTK_GRID(gtk_viewport_get_child(GTK_VIEWPORT(viewport)));
+        auto columnToResize = gtk_grid_get_child_at(resultGrid, resultGridFirstDataColumn + 1, 0);
+        std::unique_ptr<GListModel, decltype(&g_object_unref)> resizeControllers(
+            gtk_widget_observe_controllers(columnToResize), g_object_unref);
+        bool resized = false;
+        for (guint index = 0; index < g_list_model_get_n_items(resizeControllers.get()); ++index) {
+            std::unique_ptr<GObject, decltype(&g_object_unref)> controller(
+                G_OBJECT(g_list_model_get_item(resizeControllers.get(), index)), g_object_unref);
+            if (!GTK_IS_GESTURE_DRAG(controller.get())) continue;
+            g_signal_emit_by_name(controller.get(), "drag-begin", 800.0, 2.0);
+            g_signal_emit_by_name(controller.get(), "drag-update", 1000.0, 0.0);
+            int requested = 0;
+            gtk_widget_get_size_request(columnToResize, &requested, nullptr);
+            resized = requested == 800 && self->resultColumnWidth(1) == 800;
+            g_signal_emit_by_name(controller.get(), "drag-update", -1000.0, 0.0);
+            gtk_widget_get_size_request(columnToResize, &requested, nullptr);
+            resized = resized && requested == 80 && self->resultColumnWidth(1) == 80;
+            break;
+        }
+        gridControls = gridControls && resized;
+        self->switchHome(false);
+        const auto applyCellFilter = [&](size_t row) {
+            self->showCellMenu(row, 1, 40, 20);
+            auto actions = gtk_popover_get_child(GTK_POPOVER(self->cellMenu));
+            auto filter = gtk_widget_get_last_child(actions);
+            g_signal_emit_by_name(filter, "clicked");
+            const bool correct = self->cellMenu == nullptr && self->visibleResultRows == std::vector<size_t>{row};
+            g_signal_emit_by_name(self->resetGridButton, "clicked");
+            return correct;
+        };
+        gridControls = gridControls && applyCellFilter(0) && applyCellFilter(1);
+        gridControls = gridControls && self->resultColumnWidth(1) == 80;
+        auto cellWindow = self->inspectResultCell(2, 1);
+        auto cellBody = gtk_window_get_child(GTK_WINDOW(cellWindow));
+        auto modes = gtk_widget_get_next_sibling(gtk_widget_get_first_child(cellBody));
+        if (GTK_IS_NOTEBOOK(modes)) {
+            auto rawPage = gtk_notebook_get_nth_page(GTK_NOTEBOOK(modes), 0);
+            auto rawEditor = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(rawPage));
+            auto formattedPage = gtk_notebook_get_nth_page(GTK_NOTEBOOK(modes), 1);
+            auto formattedEditor = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(formattedPage));
+            gridControls = gridControls && gtk_notebook_get_n_pages(GTK_NOTEBOOK(modes)) == 2 &&
+                self->editorContents(rawEditor) == jsonFixture &&
+                self->editorContents(formattedEditor) == "{\n  \"count\": 9007199254740993,\n  \"count\": 1.00e+999,\n"
+                    R"JSON(  "text": "\u96ea\/🙂")JSON" "\n}" &&
+                !CellJsonPreview::format(R"JSON({"count":01})JSON") && !CellJsonPreview::format("[1,]");
+        } else gridControls = false;
+        gtk_window_destroy(GTK_WINDOW(cellWindow));
+        Result reference;
+        reference.rows = {{"shipment_depot", "public.depots", "SELECT * FROM public.depots WHERE code = 'DEN' LIMIT 100;"}};
+        auto pickerWindow = self->showReferencePicker(reference);
+        auto pickerBody = gtk_window_get_child(GTK_WINDOW(pickerWindow));
+        auto pickerScroll = gtk_widget_get_first_child(pickerBody);
+        auto pickerRows = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(pickerScroll));
+        if (GTK_IS_VIEWPORT(pickerRows)) pickerRows = gtk_viewport_get_child(GTK_VIEWPORT(pickerRows));
+        auto pickerRow = gtk_widget_get_first_child(pickerRows);
+        auto openDraft = gtk_widget_get_last_child(pickerRow);
+        g_signal_emit_by_name(openDraft, "clicked");
+        bool referenceControls = self->queryTabs.size() == 3 &&
+            self->queryTabs.back().title == "Reference / public.depots" &&
+            self->editorContents(self->queryTabs.back().editor) == reference.rows[0][2] &&
+            self->queryTabs.back().result.rows.empty();
+        self->closeTab();
+        gtk_notebook_set_current_page(GTK_NOTEBOOK(self->notebook), 0);
+        auto commandWindow = self->openCommands();
+        auto commandSearch = gtk_widget_get_first_child(gtk_window_get_child(GTK_WINDOW(commandWindow)));
+        gtk_editable_set_text(GTK_EDITABLE(commandSearch), "unmatched-command");
+        gtk_editable_set_text(GTK_EDITABLE(commandSearch), "favorite query 2");
+        g_signal_emit_by_name(commandSearch, "activate");
+        const auto commandControls = gtk_notebook_get_current_page(GTK_NOTEBOOK(self->notebook)) == 1;
+        const auto selectedEditor = self->queryTabs[1].editor;
+        self->moveActiveTab(-1);
+        bool tabOrder = self->queryTabs.front().editor == selectedEditor &&
+            self->queryTabs.front().favorite && gtk_notebook_get_current_page(GTK_NOTEBOOK(self->notebook)) == 0;
+        self->moveActiveTab(1);
+        tabOrder = tabOrder && self->queryTabs.back().editor == selectedEditor &&
+            gtk_notebook_get_current_page(GTK_NOTEBOOK(self->notebook)) == 1;
+        Result chartFixture;
+        chartFixture.columns = {"day", "total", "volume"};
+        chartFixture.rows = {{"2026-01-01", "2", "3"}, {"2026-01-04", "8", "9"}};
+        auto& chartTab = self->queryTabs[1];
+        chartTab.batch = {Result{}, chartFixture};
+        chartTab.selectedResult = 1;
+        self->showTab(1);
+        auto chartWindow = ResultChart::open(GTK_WINDOW(self->window), chartFixture, {}, 1, self->chartSave(chartTab.editor));
+        auto chart = static_cast<ResultChart::View*>(g_object_get_data(G_OBJECT(chartWindow), "result-chart"));
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(chart->measures.at(2)), true);
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(chart->kind), static_cast<guint>(ResultChart::Kind::line));
+        gtk_editable_set_text(GTK_EDITABLE(chart->title), "Saved shipment chart");
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(chart->colors), static_cast<guint>(ResultChart::Palette::ocean));
+        const bool chartControls = chart->data.axis == ResultChart::Axis::time && chart->data.points.size() == 4 &&
+            chart->data.points[1].x - chart->data.points[0].x == 259'200 && gtk_widget_get_sensitive(chart->svg);
+        auto chartFooter = gtk_widget_get_last_child(gtk_window_get_child(GTK_WINDOW(chartWindow)));
+        g_signal_emit_by_name(gtk_widget_get_last_child(chartFooter), "clicked");
+        const bool chartSaved = chartTab.charts.size() == 1 && chartTab.charts.front().resultSet == 1 &&
+            chartTab.charts.front().title == "Saved shipment chart" &&
+            chartTab.charts.front().palette == ResultChart::Palette::ocean &&
+            chartTab.charts.front().measures.size() == 2 && self->chartResult(chartTab, 1).has_value() &&
+            !self->chartResult(chartTab, 0).has_value() && gtk_widget_get_sensitive(self->savedChartsButton);
+        bool chartRebound = false;
+        if (chartSaved) {
+            std::swap(chartFixture.columns[1], chartFixture.columns[2]);
+            for (auto& row : chartFixture.rows) std::swap(row[1], row[2]);
+            auto reopened = ResultChart::open(GTK_WINDOW(self->window), chartFixture, chartTab.charts.front());
+            auto view = static_cast<ResultChart::View*>(g_object_get_data(G_OBJECT(reopened), "result-chart"));
+            chartRebound = view->data.points.size() == 4 && view->data.points.front().series == "total" &&
+                view->data.points.front().value == 2;
+            gtk_window_destroy(GTK_WINDOW(reopened));
+            chartFixture.columns[1] = "new_value";
+            auto unavailable = ResultChart::open(GTK_WINDOW(self->window), chartFixture, chartTab.charts.front());
+            view = static_cast<ResultChart::View*>(g_object_get_data(G_OBJECT(unavailable), "result-chart"));
+            chartRebound = chartRebound && view->data.message.starts_with("Missing columns: volume") &&
+                !gtk_widget_get_sensitive(view->svg);
+            gtk_window_destroy(GTK_WINDOW(unavailable));
+        }
+        self->startupPassed = self->queryTabs.size() == 2 &&
+            closed && self->queryTabs.back().favorite &&
+            self->editorContents(self->queryTabs.back().editor) == "SELECT '雪'" &&
+            gtk_notebook_get_current_page(GTK_NOTEBOOK(self->notebook)) == 1 &&
+            self->history.size() == 1 && gated && opens && workbench && offline && matchedGuide && gatedExperiment && opensExperiment &&
+            relationshipControls && gridControls && referenceControls && commandControls && chartControls &&
+            chartSaved && chartRebound && tabOrder && self->verifyStartupConnectionLibrary() &&
+            self->verifyStartupConnectionEditor() && self->verifyStartupActivity() && self->verifyStartupRowEditor();
+        auto& planTab = self->queryTabs.back();
+        planTab.plans = {
+            std::make_shared<PostgresPlan>(R"JSON([{"Plan":{"Node Type":"Result","Plan Rows":1,"Total Cost":0.01}}])JSON"),
+            std::make_shared<PostgresPlan>(R"JSON([{"Plan":{"Node Type":"Nested Loop","Plan Rows":4,"Total Cost":3.5,"Plans":[{"Node Type":"Seq Scan","Relation Name":"fixture","Plan Rows":2,"Total Cost":1.4}]}}])JSON")};
+        planTab.selectedPlan = 1;
+        self->showTab(1);
+        bool planControls = gtk_widget_get_visible(self->planHost) && !gtk_widget_get_visible(self->rowPreview);
+        auto pane = gtk_widget_get_first_child(self->planHost);
+        auto split = pane ? gtk_widget_get_last_child(pane) : nullptr;
+        if (GTK_IS_PANED(split)) {
+            auto tree = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(gtk_paned_get_start_child(GTK_PANED(split))));
+            auto selection = GTK_SINGLE_SELECTION(gtk_list_view_get_model(GTK_LIST_VIEW(tree)));
+            auto inspector = gtk_paned_get_end_child(GTK_PANED(split));
+            auto actions = gtk_widget_get_first_child(inspector);
+            auto copyPlan = gtk_widget_get_last_child(actions);
+            auto detailScroll = gtk_widget_get_last_child(inspector);
+            auto details = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(detailScroll));
+            gtk_single_selection_set_selected(selection, 1);
+            const auto detail = self->editorContents(details);
+            gtk_single_selection_set_selected(selection, GTK_INVALID_LIST_POSITION);
+            planControls = planControls && GTK_IS_BUTTON(copyPlan) &&
+                g_strcmp0(gtk_button_get_label(GTK_BUTTON(copyPlan)), "Copy JSON") == 0 &&
+                gtk_widget_get_sensitive(copyPlan) && detail.find("\"Seq Scan\"") != std::string::npos &&
+                detail.find("\"Plans\"") == std::string::npos &&
+                self->editorContents(details).find("\"Plans\"") != std::string::npos;
+        } else planControls = false;
+        auto outputPicker = GTK_DROP_DOWN(self->resultPicker);
+        planControls = planControls && gtk_drop_down_get_selected(outputPicker) == 3 &&
+            gtk_widget_get_visible(self->closePlan);
+        gtk_drop_down_set_selected(outputPicker, 1);
+        planControls = planControls && self->displayed.rows == planTab.batch[1].rows &&
+            !gtk_widget_get_visible(self->planHost) && gtk_widget_get_visible(self->rowPreview);
+        gtk_drop_down_set_selected(outputPicker, 2);
+        planControls = planControls && planTab.selectedPlan == 0 && gtk_widget_get_visible(self->planHost);
+        g_signal_emit_by_name(self->closePlan, "clicked");
+        self->startupPassed = self->startupPassed && planControls && !planTab.selectedPlan && planTab.plans.size() == 1 &&
+            planTab.plans.front()->roots.front().label == "Nested Loop" && self->displayed.rows == planTab.batch[1].rows;
+        if (!self->startupPassed) g_printerr("PostgreSQL workspace control regression.\n");
+        auto draftLab = self->showVectorLab({{"public", "draft_fixture", "embedding", "sparsevec", "5000", "", "vector_schema"}});
+        auto draftPanel = *static_cast<std::shared_ptr<VectorPanel>*>(g_object_get_data(G_OBJECT(draftLab), "vector-panel"));
+        const bool draftControls = gtk_widget_get_visible(draftPanel->draftIndex) &&
+            !gtk_widget_is_sensitive(draftPanel->load) && !gtk_widget_is_sensitive(draftPanel->health);
+        const auto beforeDraft = self->queryTabs.size();
+        g_signal_emit_by_name(draftPanel->draftIndex, "clicked");
+        if (self->startupPassed && !(draftControls && self->queryTabs.size() == beforeDraft + 1)) g_printerr("Vector index draft regression.\n");
+        self->startupPassed = self->startupPassed && draftControls && self->queryTabs.size() == beforeDraft + 1 &&
+            self->queryTabs.back().title == "Index draft_fixture.embedding" &&
+            self->editorContents(self->queryTabs.back().editor).find("\"vector_schema\".\"sparsevec_cosine_ops\"") != std::string::npos &&
+            self->queryTabs.back().batch.empty() && !self->busy;
+        if (self->queryTabs.size() > beforeDraft) self->closeTab();
+        self->switchHome(true);
+        // Recent queries live in the sidebar's History group (the Trail Map design · PostgreSQL).
+        auto recent = gtk_widget_get_first_child(self->historyList);
+        const bool historyShown = GTK_IS_BUTTON(recent) &&
+            g_strcmp0(static_cast<const char*>(g_object_get_data(G_OBJECT(recent), "history-sql")), "SELECT 1") == 0 &&
+            gtk_stack_get_visible_child(GTK_STACK(self->mainPages)) == self->homePage;
+        if (self->startupPassed && !historyShown) g_printerr("Sidebar history regression.\n");
+        self->startupPassed = self->startupPassed && historyShown;
+        // Engine workspaces live in the shell: leaving one for Home keeps the view for reopening, and the
+        // sidebar, inspector and status bar show that engine's parts while it is visible.
+        const auto engineShown = [&](GtkWidget* workspace) {
+            auto current = self->visibleEngine();
+            return current && current->view->pageRoot == workspace && current->view->pageShown &&
+                g_strcmp0(gtk_stack_get_visible_child_name(GTK_STACK(self->sidebarStack)), current->key.c_str()) == 0 &&
+                gtk_widget_get_visible(self->engineNotice) && !gtk_widget_get_visible(self->status);
+        };
+        const auto checkReopen = [&](GtkWidget* workspace, const char* key, auto reopen) {
+            if (!workspace || !engineShown(workspace)) {
+                g_printerr("Engine page did not open in the main window: %s\n", key);
+                self->startupPassed = false;
+                return;
+            }
+            auto view = g_object_get_data(G_OBJECT(workspace), key);
+            self->switchHome(true);
+            const bool left = !self->visibleEngine() &&
+                gtk_stack_get_visible_child(GTK_STACK(self->mainPages)) == self->homePage;
+            const bool retained = view && left && (self->*reopen)() == workspace && engineShown(workspace) &&
+                g_object_get_data(G_OBJECT(workspace), key) == view;
+            if (!retained) g_printerr("Engine workspace did not survive reopening: %s\n", key);
+            self->startupPassed = self->startupPassed && retained;
+            self->switchHome(true);
+        };
+        const auto awaitEngineOperation = [](auto pending) {
+            const auto deadline = g_get_monotonic_time() + 3 * G_TIME_SPAN_SECOND;
+            while (pending() && g_get_monotonic_time() < deadline) {
+                if (!g_main_context_iteration(nullptr, false)) g_usleep(1000);
+            }
+            return !pending();
+        };
+        auto mongo = self->openMongoWorkspace();
+        self->startupPassed = self->startupPassed && mongo && gtk_widget_get_visible(mongo);
+        if (mongo) {
+            auto view = static_cast<MongoView*>(g_object_get_data(G_OBJECT(mongo), "mongo-workspace"));
+            const bool controls = view && view->verifyWorkspaceControls();
+            self->startupPassed = self->startupPassed && controls;
+            if (const auto fixture = g_getenv("DBCOWBOY_STARTUP_MONGO_URI")) {
+                const bool read = controls && view->verifyLiveAggregation(awaitEngineOperation, fixture);
+                if (!read) g_printerr("MongoDB live aggregation regression.\n");
+                self->startupPassed = self->startupPassed && read;
+            }
+        }
+        checkReopen(mongo, "mongo-workspace", &Workspace::openMongoWorkspace);
+        auto redis = self->openRedisWorkspace();
+        self->startupPassed = self->startupPassed && redis && gtk_widget_get_visible(redis);
+        if (redis) {
+            auto view = static_cast<RedisView*>(g_object_get_data(G_OBJECT(redis), "redis-workspace"));
+            const bool controls = view && view->verifyHashCommandPreview();
+            self->startupPassed = self->startupPassed && controls;
+            if (const auto fixture = g_getenv("DBCOWBOY_STARTUP_REDIS_URI")) {
+                const bool read = controls && view->verifyLivePatterns(awaitEngineOperation, fixture);
+                if (!read) g_printerr("Redis live pattern regression.\n");
+                self->startupPassed = self->startupPassed && read;
+            }
+        }
+        checkReopen(redis, "redis-workspace", &Workspace::openRedisWorkspace);
+        auto sqlite = self->openSqliteWorkspace();
+        if (const auto fixture = g_getenv("DBCOWBOY_STARTUP_SQLITE_FILE")) {
+            auto view = sqlite ? static_cast<SqliteView*>(g_object_get_data(G_OBJECT(sqlite), "sqlite-workspace")) : nullptr;
+            const bool passed = view && view->verifyLiveWorkspace(awaitEngineOperation, fixture,
+                g_getenv("DBCOWBOY_STARTUP_SQLITE_FAULTY_FILE"));
+            if (!passed) g_printerr("SQLite live file workspace regression.\n");
+            self->startupPassed = self->startupPassed && passed;
+        }
+        checkReopen(sqlite, "sqlite-workspace", &Workspace::openSqliteWorkspace);
+        auto mysql = self->openMySqlWorkspace();
+        if (mysql) {
+            auto view = static_cast<MySqlView*>(g_object_get_data(G_OBJECT(mysql), "mysql-workspace"));
+            const auto verified = view && view->verifyRejectedSwitch(awaitEngineOperation);
+            if (!verified) g_printerr("MySQL connection switch regression.\n");
+            self->startupPassed = self->startupPassed && verified;
+            const std::pair<const char*, bool> scopes[] = {
+                {"DBCOWBOY_STARTUP_MYSQL_URI", false}, {"DBCOWBOY_STARTUP_MARIADB_URI", true}
+            };
+            for (const auto& [variable, mariaDB] : scopes) {
+                if (const auto fixture = g_getenv(variable)) {
+                    const bool passed = verified && view->verifyLiveWorkspace(awaitEngineOperation, fixture, mariaDB);
+                    if (!passed) g_printerr("%s live workspace regression.\n", mariaDB ? "MariaDB" : "MySQL");
+                    self->startupPassed = self->startupPassed && passed;
+                }
+            }
+        }
+        checkReopen(mysql, "mysql-workspace", &Workspace::openMySqlWorkspace);
+        auto arango = self->openArangoWorkspace();
+        self->startupPassed = self->startupPassed && arango && gtk_widget_get_visible(arango);
+        if (arango) {
+            auto view = static_cast<ArangoView*>(g_object_get_data(G_OBJECT(arango), "arango-workspace"));
+            const auto graph = view && view->verifyGraphNavigation();
+            const auto switchRetained = graph && view->verifyRejectedSwitch(awaitEngineOperation);
+            if (!graph) g_printerr("ArangoDB graph navigation regression.\n");
+            else if (!switchRetained) g_printerr("ArangoDB connection switch regression.\n");
+            self->startupPassed = self->startupPassed && graph && switchRetained;
+            if (const auto fixture = g_getenv("DBCOWBOY_STARTUP_ARANGO_URI")) {
+                const auto followed = switchRetained && view->verifyLiveEdge(awaitEngineOperation, fixture);
+                if (!followed) g_printerr("ArangoDB live edge navigation regression.\n");
+                self->startupPassed = self->startupPassed && followed;
+            }
+        }
+        checkReopen(arango, "arango-workspace", &Workspace::openArangoWorkspace);
+        auto cql = self->openCqlWorkspace();
+        self->startupPassed = self->startupPassed && cql && gtk_widget_get_visible(cql);
+        if (cql) {
+            auto view = static_cast<CqlView*>(g_object_get_data(G_OBJECT(cql), "cql-workspace"));
+            const auto verified = view && view->verifyWorkspaceControls(awaitEngineOperation);
+            if (!verified) g_printerr("CQL workspace control regression.\n");
+            self->startupPassed = self->startupPassed && verified;
+            if (const auto fixture = g_getenv("DBCOWBOY_STARTUP_CQL_URI")) {
+                const auto paged = verified && view->verifyPaging(awaitEngineOperation, fixture);
+                if (!paged) g_printerr("CQL workspace paging regression.\n");
+                self->startupPassed = self->startupPassed && paged;
+            }
+        }
+        checkReopen(cql, "cql-workspace", &Workspace::openCqlWorkspace);
+        self->switchHome(false);
+        const auto relationalGrid = self->verifyStartupRelationalGrid();
+        if (!relationalGrid) g_printerr("Relational grid projection regression.\n");
+        const std::pair<const char*, bool (Workspace::*)()> fixtures[] = {
+            {"Multiple delete", &Workspace::verifyStartupMultiDelete}, {"Write grants", &Workspace::verifyStartupWriteGrants},
+            {"Session log", &Workspace::verifyStartupSessionLog}, {"Window placement", &Workspace::verifyStartupWindowPlacement},
+            {"Appearance", &Workspace::verifyStartupAppearance}, {"Document commands", &Workspace::verifyStartupDocumentCommands},
+            {"Object explorer", &Workspace::verifyStartupObjectExplorer},
+        };
+        bool fixturesPassed = relationalGrid && verifyStartupSQLHighlight();
+        for (const auto& [name, fixture] : fixtures) {
+            if (!self->startupPassed || !fixturesPassed) break;
+            if (!(self->*fixture)()) {
+                g_printerr("%s regression.\n", name);
+                fixturesPassed = false;
+            }
+        }
+        self->startupPassed = self->startupPassed && fixturesPassed;
+        self->verifyStartupRelationRestore();
     }

@@ -63,6 +63,14 @@ void checkWorkspace() {
         if (WorkspaceStore(path.get()).appearance() != choice)
             throw std::runtime_error("The appearance preference did not persist.");
     }
+    // The retired palettes (Blueprint, Canyon Clay, Midnight Transit) read back as System.
+    for (const auto* retired : {"blueprint", "canyon-clay", "midnight-transit"}) {
+        const auto file = std::string(path.get()) + "/appearance.ini";
+        const auto contents = std::string("[Appearance]\nmode=") + retired + "\n";
+        if (!g_file_set_contents(file.c_str(), contents.c_str(), -1, nullptr) ||
+            WorkspaceStore(path.get()).appearance() != WorkspaceAppearance::system)
+            throw std::runtime_error("A retired appearance choice did not fall back to System.");
+    }
     auto safe = Database::savedAddress("postgresql://cowboy:fixture-secret@localhost:5432/outfitters?sslmode=verify-full");
     SavedConnection first{"5e879c4e-0ae6-4fe3-8d1f-d3eb155f1f61", "Lab", safe, true, true};
     first.ssh = SshSettings{"bastion.example", "cowboy", "/tmp/fixture-key", "dbcowboy ssh-ed25519 fixture-key", 2222, true};

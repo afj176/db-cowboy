@@ -3,7 +3,7 @@ import Foundation
 import Security
 import SwiftUI
 
-/// Saved connections for the non-PostgreSQL engines (docs/engine-connections.md).
+/// Saved connections for the non-PostgreSQL engines (README, Saved connections).
 enum EngineKind: String, Codable, CaseIterable, Identifiable, Sendable {
     case mongodb, redis, sqlite, mysql, arango, cql
 
@@ -137,15 +137,17 @@ struct EngineSecrets {
     }
 }
 
-/// The saved-connection list shared by every engine workspace and Survey Office. Used from the main thread only.
+/// The saved-connection list shared by every engine workspace, Home and the rail. Used from the main thread only.
 final class EngineConnectionLibrary: ObservableObject {
     static let shared = EngineConnectionLibrary()
 
     @Published private(set) var connections: [EngineConnection] = []
     @Published private(set) var active: [EngineKind: String] = [:]
     @Published var selected: [EngineKind: UUID] = [:]
-    /// A saved connection chosen in Survey Office, opened when its workspace appears.
+    /// A saved connection chosen on Home, the rail or New connection, opened when its workspace appears.
     var pending: [EngineKind: UUID] = [:]
+    /// The password typed in New connection for the pending connection, used once instead of asking again.
+    var pendingSecret: [EngineKind: String] = [:]
     private(set) var problem = ""
     private var activeSecrets: [EngineKind: String] = [:]
     private var sessionSecrets: [UUID: String] = [:]
@@ -198,6 +200,12 @@ final class EngineConnectionLibrary: ObservableObject {
 
     func existing(_ engine: EngineKind, address: String) -> EngineConnection? {
         connections.first { $0.engine == engine && $0.address == address }
+    }
+
+    /// The saved name of the connection open in `engine`'s workspace, if its address is saved.
+    func activeName(_ engine: EngineKind) -> String? {
+        guard let address = active[engine] else { return nil }
+        return connections.first { $0.engine == engine && $0.address == address }?.name
     }
 
     func isProduction(_ engine: EngineKind) -> Bool {
@@ -262,7 +270,7 @@ struct EngineSaveRequest: Identifiable {
     let existing: EngineConnection?
 }
 
-/// Production badge plus the "Saved connections" menu shown in each engine workspace header.
+/// The "Saved" connections menu in each engine workspace's sidebar footer; it also opens pending connections.
 @MainActor
 struct EngineConnectionMenu: View {
     private let engine: EngineKind
@@ -294,11 +302,7 @@ struct EngineConnectionMenu: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            if connected && library.isProduction(engine) {
-                Label("Production", systemImage: "exclamationmark.triangle.fill")
-                    .font(.callout.weight(.semibold)).foregroundStyle(.orange)
-            }
-            Menu("Saved connections") {
+            Menu("Saved") {
                 if !library.problem.isEmpty { Text(library.problem) }
                 if saved.isEmpty { Text("No saved \(engine.title) connections") }
                 ForEach(saved) { connection in
@@ -308,7 +312,7 @@ struct EngineConnectionMenu: View {
                 Button("Save connection…", action: beginSave)
                 Button("Remove \(selectedConnection?.name ?? "saved connection")…") { removing = selectedConnection }
                     .disabled(selectedConnection == nil)
-            }.fixedSize().disabled(busy)
+            }.trailMenu().disabled(busy).help("Saved \(engine.title) connections")
         }
         .sheet(item: $saving) { request in
             EngineConnectionSaveSheet(request: request) { message in
@@ -348,7 +352,16 @@ struct EngineConnectionMenu: View {
     private func openPending() {
         guard let id = library.pending[engine] else { return }
         library.pending[engine] = nil
-        if let connection = library.connection(id) { choose(connection) }
+        let typed = library.pendingSecret[engine]
+        library.pendingSecret[engine] = nil
+        guard let connection = library.connection(id) else { return }
+        if let typed, !typed.isEmpty, !busy {
+            library.selected[engine] = connection.id
+            launch(connection, secret: typed)
+        } else {
+            choose(connection)
+        }
+
     }
 
     private func choose(_ connection: EngineConnection) {

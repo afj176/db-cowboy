@@ -3,7 +3,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct SqliteView: View {
-    @Environment(\.dismiss) private var dismiss
+    @State private var objectSearch = ""
     @Binding private var session: SqliteWorkspace?
     @Binding private var overview: SqliteWorkspace.Overview?
     @Binding private var selected: String?
@@ -16,7 +16,6 @@ struct SqliteView: View {
     @Binding private var paging: Bool
     @Binding private var operation: Task<Void, Never>?
     private let startup: EngineStartupProbe?
-    private let close: (() -> Void)?
 
     struct WorkspaceState {
         var session: SqliteWorkspace?
@@ -32,9 +31,9 @@ struct SqliteView: View {
         var operation: Task<Void, Never>?
     }
 
-    init(state: Binding<WorkspaceState>, startup: EngineStartupProbe? = nil, close: (() -> Void)? = nil) {
+    init(state: Binding<WorkspaceState>, startup: EngineStartupProbe? = nil) {
         self.startup = startup
-        self.close = close
+
         _session = state.session
         _overview = state.overview
         _selected = state.selected
@@ -49,44 +48,55 @@ struct SqliteView: View {
     }
 
     var body: some View {
-        Group {
-            if let session {
-                HSplitView {
-                    explorer(session).frame(minWidth: 184, idealWidth: 222, maxWidth: 340).disabled(operation != nil)
-                    VStack(alignment: .leading, spacing: 0) {
-                        pageHeader
-                        fileActions
-                        workbench(session).disabled(operation != nil)
-                        statusLine
-                    }.frame(minWidth: 600)
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 0) {
-                    pageHeader
-                    fileActions
-                    VStack(spacing: 12) {
-                        RowdyArt(pose: "03-connect", size: 96)
-                        Text("No file open").font(.headline).foregroundStyle(.secondary)
-                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
-                    statusLine
+        HStack(spacing: 0) {
+            sidebar
+            EngineMain(tabs: tabs) {
+                if let session {
+                    workbench(session).disabled(operation != nil)
+                } else {
+                    EngineConnectPane(engine: .sqlite) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("Open a SQLite file").font(.trail(17, .bold))
+                            Text("DB Cowboy opens the file read-only and checks it before showing tables.")
+                                .font(.trail(13)).foregroundStyle(.secondary)
+                            Button("Open SQLite file…", action: openFile).disabled(operation != nil)
+                        }
+                    }
                 }
             }
-        }.frame(minWidth: 840, minHeight: 630)
+            if session != nil, let relation { inspector(relation) }
+        }
+        .frame(minWidth: 840, minHeight: 600)
             .onDisappear { operation?.cancel() }
             .task { @MainActor in
                 if let startup { await startup.run { try await verifyStartup(startup) } }
             }
     }
 
-    private var pageHeader: some View {
-        EnginePageHeader(engine: "SQLite", path: selected == nil ? [] : [session?.file.lastPathComponent ?? ""],
-                         title: selected ?? session?.file.lastPathComponent ?? "SQLite",
-                         badge: headerBadge,
-                         closeShortcut: operation == nil, close: leave) {
-            EngineConnectionMenu(engine: .sqlite, draft: "", connected: session != nil, busy: operation != nil,
-                                 report: { status = $0 }, open: { open(URL(fileURLWithPath: $0)) })
-            Label("Read-only", systemImage: "lock").font(.callout.weight(.semibold))
+    private var sidebar: some View {
+        EngineSidebar(engine: .sqlite, connected: session != nil, fallback: session?.file.lastPathComponent ?? "SQLite",
+                      detail: fileDetail, busy: operation != nil, draft: "", switching: .constant(false), switchForm: nil,
+                      report: { status = $0 }, open: { open(URL(fileURLWithPath: $0)) }, disconnect: disconnect) {
+            if let session { explorer(session).disabled(operation != nil) }
         }
+    }
+
+    private var fileDetail: String {
+        guard let session else { return "" }
+        let path = (session.file.path as NSString).abbreviatingWithTildeInPath
+        guard let overview else { return "SQLite · \(path)" }
+        return "SQLite \(overview.version) · \(overview.journal.uppercased()) · \(path)"
+    }
+
+    private var tabs: [TrailTab] {
+        if let relation {
+            return [TrailTab(id: "object", title: relation.name, systemImage: relation.kind == "view" ? "eye" : "tablecells",
+                             active: true, select: {}, close: { selected = nil; resetOutput() })]
+        }
+        if let session {
+            return [TrailTab(id: "file", title: session.file.lastPathComponent, systemImage: "doc", active: true, select: {})]
+        }
+        return [TrailTab(id: "open", title: "Open a file", systemImage: "folder", active: true, select: {})]
     }
 
     private var headerBadge: String? {
@@ -94,58 +104,83 @@ struct SqliteView: View {
         return session == nil ? nil : "Database file"
     }
 
-    private var fileActions: some View {
-        HStack(spacing: 8) {
-            Button("Open SQLite file…", action: openFile).buttonStyle(.borderedProminent)
-            if let session {
-                Group {
-                    Button("Close file", action: disconnect)
-                    Button("Check file integrity") { checkIntegrity(session) }
-                }.buttonStyle(.surveyTool)
-            }
-            Spacer()
-            if let session, let overview {
-                Text("\(session.file.lastPathComponent) · SQLite \(overview.version) · \(overview.journal.uppercased())")
-                    .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
-            }
-        }.disabled(operation != nil).padding(.horizontal, 26).padding(.vertical, 8)
-    }
-
-    private var statusLine: some View {
-        HStack {
-            if operation != nil { ProgressView().controlSize(.small) }
-            Text(status).textSelection(.enabled)
-            Spacer()
-            if operation != nil {
-                Button("Cancel") { operation?.cancel() }.keyboardShortcut(.cancelAction)
-            }
-        }.engineNote()
-    }
-
-    private func leave() {
-        operation?.cancel()
-        if let close { close() } else { dismiss() }
-    }
-
     private var relation: SqliteWorkspace.Object? { overview?.objects.first { $0.id == selected } }
     private var canGoPrevious: Bool { paging && page > 0 }
     private var canGoNext: Bool { paging && output.truncated }
 
+    private enum ObjectView: Hashable { case rows, columns, indexes, foreignKeys }
+
+    /// The object view shown by the current result, from its heading; nil for query results.
+    private var currentView: ObjectView? {
+        guard let relation, heading.hasPrefix(relation.name + " · ") else { return nil }
+        let suffix = heading.dropFirst(relation.name.count + 3)
+        if suffix.hasPrefix("Page") { return .rows }
+        if suffix == "Columns" { return .columns }
+        if suffix == "Indexes" { return .indexes }
+        if suffix == "Foreign keys" { return .foreignKeys }
+        return nil
+    }
+
+    private var objectSegments: [TrailSegment<ObjectView?>] {
+        var segments = [TrailSegment("Rows", Optional(ObjectView.rows)), TrailSegment("Structure", Optional(ObjectView.columns))]
+        if relation?.kind == "table" {
+            segments.append(TrailSegment("Indexes", Optional(ObjectView.indexes)))
+            segments.append(TrailSegment("Foreign keys", Optional(ObjectView.foreignKeys)))
+        }
+        return segments
+    }
+
+    private func show(_ view: ObjectView, in session: SqliteWorkspace) {
+
+        switch view {
+        case .rows: browse(session, target: 0)
+        case .columns: columns(session)
+        case .indexes:
+            metadata("Indexes", empty: "No indexes defined for this table.", units: "index terms") { try session.indexes($0) }
+        case .foreignKeys:
+            metadata("Foreign keys", empty: "No foreign keys defined for this table.", units: "column mappings") { try session.foreignKeys($0) }
+        }
+    }
+
     private func explorer(_ session: SqliteWorkspace) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                EngineSectionCaption("Tables and views")
-                Spacer()
+        let objects = (overview?.objects ?? []).filter {
+            objectSearch.isEmpty || $0.name.localizedCaseInsensitiveContains(objectSearch)
+        }
+        let tables = objects.filter { $0.kind != "view" }
+        let views = objects.filter { $0.kind == "view" }
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .bottom, spacing: 4) {
+                TrailFindField(label: "Find", prompt: "Tables and views…", text: $objectSearch)
                 Button { refresh(session) } label: { Image(systemName: "arrow.clockwise") }
                     .buttonStyle(.borderless).help("Refresh schema").accessibilityLabel("Refresh schema")
-            }.padding(.top, 10)
-            List(overview?.objects ?? [], selection: Binding(get: { selected }, set: { select($0, in: session) })) { object in
-                VStack(alignment: .leading) {
-                    Text(object.name).fontWeight(object.id == selected ? .semibold : .regular).lineLimit(1)
-                    Text(object.kind.capitalized).font(.caption).foregroundStyle(.secondary)
-                }.tag(object.id)
-            }.scrollContentBackground(.hidden)
-        }.padding(14).engineSidebar()
+                    .padding(.bottom, 14).padding(.trailing, 10)
+            }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 1) {
+                    if !tables.isEmpty {
+                        TrailGroupHeader(title: "Tables", count: tables.count, first: true)
+                        ForEach(tables) { object in
+                            TrailSidebarRow(title: object.name, selected: object.id == selected) { select(object.id, in: session) }
+                        }
+                    }
+                    if !views.isEmpty {
+                        TrailGroupHeader(title: "Views", count: views.count, first: tables.isEmpty)
+                        ForEach(views) { object in
+                            TrailSidebarRow(title: object.name, selected: object.id == selected) { select(object.id, in: session) }
+                        }
+                    }
+                }
+                .padding(8)
+            }
+            HStack(spacing: 8) {
+                Button("Check integrity") { checkIntegrity(session) }
+                Button("Open another…", action: openFile)
+            }
+            .buttonStyle(.trail)
+            .controlSize(.small)
+            .padding(.horizontal, 10)
+            .padding(.bottom, 8)
+        }
     }
 
     private func select(_ id: String?, in session: SqliteWorkspace) {
@@ -157,52 +192,61 @@ struct SqliteView: View {
         }
     }
 
-    private func workbench(_ session: SqliteWorkspace) -> some View {
-        HStack(spacing: 0) {
-            workbenchContent(session).padding(.horizontal, 26).padding(.vertical, 8)
-            if let relation {
-                EngineInspector(relation.kind == "view" ? "View inspector" : "Table inspector", title: relation.name, facts: [
-                    EngineFact("Kind", relation.kind.capitalized),
-                    EngineFact("Columns in this read", output.columns.count.formatted()),
-                    EngineFact("Rows in this read", output.rows.count.formatted() + (output.truncated ? "+" : "")),
-                    EngineFact("Journal mode", overview?.journal.uppercased() ?? "Unknown")
-                ], writeActions: ["Insert row", "Update row", "Delete row"])
-            }
+    private func inspector(_ relation: SqliteWorkspace.Object) -> some View {
+        EngineInspector(engine: .sqlite, relation.kind == "view" ? "View" : "Table", title: relation.name, facts: [
+            EngineFact("Kind", relation.kind.capitalized),
+            EngineFact("Columns in this read", output.columns.count.formatted()),
+            EngineFact("Rows in this read", output.rows.count.formatted() + (output.truncated ? "+" : "")),
+            EngineFact("Journal mode", overview?.journal.uppercased() ?? "Unknown")
+        ]) {
+            Button("Copy definition", action: copyDefinition)
         }
     }
 
-    private func workbenchContent(_ session: SqliteWorkspace) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Button("Rows") { browse(session, target: 0) }
-                Button("Columns") { columns(session) }
-                Button("Indexes") {
-                    metadata("Indexes", empty: "No indexes defined for this table.", units: "index terms") { try session.indexes($0) }
-                }.disabled(relation?.kind != "table")
-                Button("Foreign keys") {
-                    metadata("Foreign keys", empty: "No foreign keys defined for this table.", units: "column mappings") { try session.foreignKeys($0) }
-                }.disabled(relation?.kind != "table")
-                Button("Copy definition", action: copyDefinition)
-            }.buttonStyle(.surveyTool).disabled(relation == nil)
-            EngineSectionCaption("SQLite query").padding(.top, 6)
-            TextEditor(text: $sql).font(.system(.body, design: .monospaced)).frame(height: 80)
-                .border(Color.secondary.opacity(0.25)).accessibilityLabel("SQLite query")
-            HStack {
-                Button("Run") { query(session, explain: false) }.keyboardShortcut(.return, modifiers: .command)
-                Button("Explain plan") { query(session, explain: true) }
-            }.buttonStyle(.surveyTool).disabled(sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            Divider()
-            HStack {
-                Text(heading).font(.headline)
-                Spacer()
-                Button("Previous page") { browse(session, target: page - 1) }.disabled(!canGoPrevious)
-                Button("Next page") { browse(session, target: page + 1) }.disabled(!canGoNext)
+    private func workbench(_ session: SqliteWorkspace) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            TrailObjectHeader(path: relation == nil ? "SQLite" : session.file.lastPathComponent,
+                              title: relation?.name ?? session.file.lastPathComponent, type: headerBadge,
+                              meta: relation == nil ? nil : "\(output.rows.count)\(output.truncated ? "+" : "") rows in this read") {
+                EngineReadOnlyPill(engine: .sqlite)
+            }
+            TrailViewBar {
+                if relation != nil {
+                    TrailSegmented("Table view", selection: Binding(get: { currentView }, set: { view in
+                        if let view { show(view, in: session) }
+                    }), segments: objectSegments)
+                }
+            } tools: {
+                Button { browse(session, target: page - 1) } label: { Image(systemName: "chevron.left") }
+                    .accessibilityLabel("Previous page").help("Previous page").disabled(!canGoPrevious)
+                Button { browse(session, target: page + 1) } label: { Image(systemName: "chevron.right") }
+                    .accessibilityLabel("Next page").help("Next page").disabled(!canGoNext)
                 Menu("Export") {
                     Button("CSV") { export(as: .commaSeparatedText) }
                     Button("JSON") { export(as: .json) }
-                }.disabled(output.rows.isEmpty)
+                }.trailMenu().disabled(output.rows.isEmpty)
             }
-            SqlResultTable(output: output, options: $gridOptions)
+            VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        TrailCaps("SQLite query")
+                        Spacer()
+                        Button("Run") { query(session, explain: false) }.keyboardShortcut(.return, modifiers: .command)
+                            .buttonStyle(.trailPrimary)
+                        Button("Explain plan") { query(session, explain: true) }.buttonStyle(.trail)
+                    }
+                    .disabled(sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    TextEditor(text: $sql).font(.trailMono(12.5)).frame(height: 76)
+                        .scrollContentBackground(.hidden).padding(6).trailPanel()
+                        .accessibilityLabel("SQLite query")
+                }
+                TrailCaps(heading)
+                SqlResultTable(output: output, options: $gridOptions)
+                    .padding(8)
+                    .trailPanel()
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 12)
         }
     }
 

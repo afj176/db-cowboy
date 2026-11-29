@@ -18,7 +18,8 @@ public sealed class ViewSwitcher : UserControl
     readonly Grid host = new();
     readonly StackPanel segments = new() { Orientation=Orientation.Horizontal, Spacing=2 };
     readonly ScrollViewer segmentScroll;
-    bool useSegments;
+    readonly Border track;
+    bool useSegments=true;
     bool selectorVisible=true;
     public bool SelectorVisible {get=>selectorVisible;set{selectorVisible=value;Render();}}
     public bool UseSegments { get => useSegments; set { useSegments=value; Render(); } }
@@ -37,13 +38,17 @@ public sealed class ViewSwitcher : UserControl
     }
     public ViewSwitcher()
     {
-        var layout=new Grid {RowSpacing=8}; Content=layout;
+        var layout=new Grid {RowSpacing=12}; Content=layout;
         layout.RowDefinitions.Add(new() { Height=GridLength.Auto });
         layout.RowDefinitions.Add(new() { Height=new GridLength(1,GridUnitType.Star) });
         selector.Flyout=menu; layout.Children.Add(selector); Grid.SetRow(host,1); layout.Children.Add(host);
-        segmentScroll=new ScrollViewer {Content=segments,HorizontalScrollBarVisibility=ScrollBarVisibility.Auto,VerticalScrollBarVisibility=ScrollBarVisibility.Disabled,Visibility=Visibility.Collapsed};
+        // The segmented control: a sunken track with the selected segment raised on it (Trail Map tokens).
+        track=BrandUi.Themed(new Border{Child=segments,Padding=new Thickness(3),CornerRadius=new CornerRadius(10),HorizontalAlignment=HorizontalAlignment.Left},
+            (t,dark)=>{if(BrandUi.HighContrast){t.ClearValue(Border.BackgroundProperty);t.BorderThickness=new Thickness(1);t.BorderBrush=new Microsoft.UI.Xaml.Media.SolidColorBrush(new Windows.UI.ViewManagement.UISettings().UIElementColor(Windows.UI.ViewManagement.UIElementType.WindowText));}else{t.BorderThickness=new Thickness(0);t.Background=new Microsoft.UI.Xaml.Media.SolidColorBrush(Trail.Of(dark).Track);}});
+        segmentScroll=new ScrollViewer {Content=track,HorizontalScrollBarVisibility=ScrollBarVisibility.Auto,VerticalScrollBarVisibility=ScrollBarVisibility.Disabled,Visibility=Visibility.Collapsed};
         layout.Children.Add(segmentScroll);
         ToolTipService.SetToolTip(selector,"Change view");
+        ActualThemeChanged+=(_,_)=>Render();
         Items.CollectionChanged+=(_,_)=>
         {
             host.Children.Clear();
@@ -74,21 +79,24 @@ public sealed class ViewSwitcher : UserControl
             string label=Convert.ToString(item.Header)??"View";
             var option=new RadioMenuFlyoutItem { Text=label,IsChecked=i==selected };
             option.Click+=(_,_)=>SelectedIndex=index;menu.Items.Add(option);
-            var segment=new Microsoft.UI.Xaml.Controls.Primitives.ToggleButton {Content=label,IsChecked=i==selected,Padding=new Thickness(12,5,12,5),CornerRadius=new CornerRadius(3),FontSize=12};
+            var segment=new Button {Content=label,Padding=new Thickness(12,0,12,0),Height=32,MinWidth=0,CornerRadius=new CornerRadius(8),FontSize=13,FontWeight=Microsoft.UI.Text.FontWeights.SemiBold,BorderThickness=new Thickness(0)};
             void Colors(){
-                string[] backgrounds=["ToggleButtonBackground","ToggleButtonBackgroundPointerOver","ToggleButtonBackgroundPressed","ToggleButtonBackgroundChecked","ToggleButtonBackgroundCheckedPointerOver","ToggleButtonBackgroundCheckedPressed"];
-                if(new Windows.UI.ViewManagement.AccessibilitySettings().HighContrast){foreach(var key in backgrounds)segment.Resources.Remove(key);segment.ClearValue(Control.BackgroundProperty);segment.ClearValue(Control.ForegroundProperty);segment.ClearValue(Control.BorderBrushProperty);return;}
-                bool dark=segment.ActualTheme==ElementTheme.Dark;
-                var accent=new Microsoft.UI.Xaml.Media.SolidColorBrush(dark?Windows.UI.Color.FromArgb(255,241,188,119):Windows.UI.Color.FromArgb(255,181,93,50));
-                var clear=new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent);
-                foreach(var key in backgrounds)segment.Resources[key]=clear;
-                segment.Background=clear;segment.BorderBrush=index==selected?accent:clear;segment.BorderThickness=new Thickness(0,0,0,2);segment.CornerRadius=new CornerRadius(0);
-                segment.Foreground=index==selected?accent:new Microsoft.UI.Xaml.Media.SolidColorBrush(dark?Microsoft.UI.Colors.White:Windows.UI.Color.FromArgb(255,24,34,54));
-                segment.Resources["ToggleButtonForegroundChecked"]=segment.Foreground;
-                segment.Resources["ToggleButtonForegroundCheckedPointerOver"]=segment.Foreground;
+                string[] keys=["ButtonBackground","ButtonBackgroundPointerOver","ButtonBackgroundPressed","ButtonForeground","ButtonForegroundPointerOver","ButtonForegroundPressed","ButtonBorderBrush","ButtonBorderBrushPointerOver","ButtonBorderBrushPressed"];
+                if(BrandUi.HighContrast){foreach(var key in keys)segment.Resources.Remove(key);segment.ClearValue(Control.BackgroundProperty);segment.ClearValue(Control.ForegroundProperty);segment.ClearValue(Control.BorderBrushProperty);return;}
+                var tokens=Trail.Of(segment.ActualTheme==ElementTheme.Dark);
+                Microsoft.UI.Xaml.Media.SolidColorBrush B(Windows.UI.Color c)=>new(c);
+                var clear=B(Microsoft.UI.Colors.Transparent);
+                bool on=index==selected;
+                foreach(var key in keys)
+                {
+                    if(key.Contains("Foreground"))BrandUi.SetBrush(segment.Resources,key,on||key.Contains("PointerOver")?tokens.Ink:tokens.Ink2);
+                    else if(key.Contains("BorderBrush"))BrandUi.SetBrush(segment.Resources,key,Microsoft.UI.Colors.Transparent);
+                    else BrandUi.SetBrush(segment.Resources,key,on?tokens.TrackSelected:key.Contains("PointerOver")?BrandUi.Fade(tokens.TrackSelected,120):Microsoft.UI.Colors.Transparent);
+                }
+                segment.Background=on?B(tokens.TrackSelected):clear;segment.Foreground=B(on?tokens.Ink:tokens.Ink2);
             }
             segment.Loaded+=(_,_)=>Colors();segment.ActualThemeChanged+=(_,_)=>Colors();Colors();
-            AutomationProperties.SetName(segment,label+" view");
+            AutomationProperties.SetName(segment,label+" view"+(i==selected?", selected":""));
             segment.Click+=(_,_)=>{SelectedIndex=index;FocusSelector();};segments.Children.Add(segment);
             if(item.Content is FrameworkElement content)content.Visibility=i==selected?Visibility.Visible:Visibility.Collapsed;
         }

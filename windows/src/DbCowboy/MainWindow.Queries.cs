@@ -318,7 +318,7 @@ public sealed partial class MainWindow
         Add("Save snippet", () => SaveSnippetClick(this, new()), idle && hasDraft);
         Add("Complete SQL", () => QueryPage(editor.Complete), idle);
         Add("Format SQL", () => QueryPage(editor.Format), idle && hasDraft);
-        Add("Chart results", () => QueryPage(active.ShowChart), idle && results.Table is { Rows.Count: > 0 });
+        Add("Chart results", () => QueryPage(() => active.ShowChart()), idle && results.Table is { Rows.Count: > 0 });
         Add("Saved charts", async () => { Navigate("Query"); await ShowSavedCharts(); }, idle && active.SavedCharts.Count > 0);
         Add("Export visible results (CSV or JSON)", () => Export(grid?.VisibleTable), idle && grid?.Table is not null);
         Add("Copy selected row as JSON", () => CopyRow(grid?.Selected), idle && grid?.Selected is not null);
@@ -353,10 +353,12 @@ public sealed partial class MainWindow
             else if (currentRoute == ArangoRoute) Add("Browse ArangoDB documents", () => runArangoBrowse?.Invoke(), arangoSession is not null);
             else Add("Run CQL query", () => runCqlQuery?.Invoke(), cqlSession is not null);
         }
-        foreach (var item in nav.MenuItems.Concat(nav.FooterMenuItems).OfType<NavigationViewItem>())
-        {
-            if (item.Tag is string route && !route.StartsWith('@')) Add("Open / " + item.Content, () => Navigate(route));
-        }
+        foreach (var (route, label) in new[] { ("Home", "Home"), ("Connections", "Connection library"), ("Overview", "Overview"), ("Query", "SQL"), ("Table", "Tables"), ("Extensions", "Extensions"), ("Activity", "Activity"),
+            (MongoRoute, "MongoDB"), (RedisRoute, "Redis"), (SqliteRoute, "SQLite"), (MySqlRoute, "MySQL and MariaDB"), (ArangoRoute, "ArangoDB"), (CqlRoute, "Cassandra and ScyllaDB") })
+            Add("Open / " + label, () => Navigate(route));
+        foreach (var (page, _) in AvailableExtensionPages()) Add("Open / " + page.Label, () => Navigate(ExtensionRoute(page.Key)));
+        foreach (var saved in engineConnections)
+            Add($"Connect / {saved.Name} · {EngineConnections.Label(saved.Engine)}", async () => await OpenSavedEngine(saved), idle);
         if (idle && pendingChanges.Count == 0)
         {
             foreach (var profile in ConnectionProfiles.Ordered(profiles))

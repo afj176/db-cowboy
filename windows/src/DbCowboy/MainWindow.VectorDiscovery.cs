@@ -34,7 +34,7 @@ public sealed partial class MainWindow
 
     void AddVectorDisconnectedState()
     {
-        vectorCards.Children.Add(Surface(EmptyState("10-offline", "No database connected", "Connect to Postgres to find its vector and halfvec columns. Nothing in this lab leaves the database.", Button("Connections", ConnectionsClick, true)), 0));
+        vectorCards.Children.Add(Surface(EmptyState("10-offline", "No database connected", "Connect to PostgreSQL to find its vector and halfvec columns. Nothing in this lab leaves the database.", Button("Connections", ConnectionsClick, true)), 0));
     }
 
     void ShowVectorSurface(string surface)

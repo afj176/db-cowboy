@@ -9,38 +9,19 @@
         return modal;
     }
 
-    // Engine workspaces are pages of the main window, under the same header and status bar. A page is built once
-    // and kept for the rest of the session, as the old hide-on-close windows were; leaving it asks the view first.
+    // Engine workspaces render inside the shell (the Trail Map design · Principles 1): the view's object list goes in the
+    // sidebar, its content in the page stack, its inspector in the inspector column, its connection controls in the
+    // sidebar's connection menu. A page is built once and kept for the session; leaving it asks the view first.
     template<class View>
-    GtkWidget* openEngineWorkspace(View*& view, const char* key, const char* engine, const char* title) {
+    GtkWidget* openEngineWorkspace(View*& view, const char* key, const char* engine, const char*) {
         if (busy || !mainPages) return nullptr;
         if (!view) {
             auto created = new View(GTK_WINDOW(window), G_APPLICATION(app), &engineConnections);
             created->show();
-            auto frame = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-            gtk_widget_add_css_class(frame, "engine-page");
-            auto crumbs = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-            gtk_widget_add_css_class(crumbs, "engine-crumbs");
-            auto back = gtk_button_new();
-            auto backContent = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-            gtk_box_append(GTK_BOX(backContent), gtk_image_new_from_icon_name("go-previous-symbolic"));
-            gtk_box_append(GTK_BOX(backContent), gtk_label_new("Survey Office"));
-            gtk_button_set_child(GTK_BUTTON(back), backContent);
-            gtk_widget_add_css_class(back, "flat");
-            gtk_widget_set_tooltip_text(back, "Back to Survey Office (Ctrl+1)");
-            g_signal_connect_swapped(back, "clicked", G_CALLBACK(+[](Workspace* self) { self->switchHome(true); }), this);
-            gtk_box_append(GTK_BOX(crumbs), back);
-            auto separator = label("/");
-            gtk_widget_add_css_class(separator, "dim-label");
-            gtk_box_append(GTK_BOX(crumbs), separator);
-            gtk_box_append(GTK_BOX(crumbs), label(title));
-            gtk_box_append(GTK_BOX(frame), crumbs);
-            // Scroll rather than grow the main window when a page needs more height than the window has.
-            auto body = gtk_scrolled_window_new();
-            gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(body), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-            gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(body), created->pageRoot);
-            gtk_widget_set_vexpand(body, true);
-            gtk_box_append(GTK_BOX(frame), body);
+            auto frame = gtk_scrolled_window_new();
+            gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(frame), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+            gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(frame), created->pageRoot);
+            gtk_widget_set_vexpand(created->pageRoot, true);
             struct Owner { Workspace* workspace; View* view; View** slot; std::string key; };
             // The view lives as long as its root widget, which a running engine task keeps alive.
             g_object_set_data(G_OBJECT(created->pageRoot), key, created);
@@ -50,8 +31,23 @@
                 if (*owner->slot == owner->view) *owner->slot = nullptr;
                 delete owner->view;
             });
-            created->identityChanged = [this] { showEngineStatus(); };
+            created->identityChanged = [this] { refreshShell(); };
+            created->objectChanged = [this] { refreshShell(); };
             gtk_stack_add_named(GTK_STACK(mainPages), frame, key);
+            if (created->sidebarRoot) {
+                gtk_widget_add_css_class(created->sidebarRoot, "sidebar-body");
+                gtk_stack_add_named(GTK_STACK(sidebarStack), created->sidebarRoot, key);
+            }
+            if (created->connectionRoot) {
+                gtk_widget_set_size_request(created->connectionRoot, 420, -1);
+                gtk_stack_add_named(GTK_STACK(connectionStack), created->connectionRoot, key);
+            }
+            if (created->inspectorRoot) {
+                auto scroll = scroller(created->inspectorRoot);
+                gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+                gtk_scrolled_window_set_min_content_width(GTK_SCROLLED_WINDOW(scroll), 240);
+                gtk_stack_add_named(GTK_STACK(inspectorStack), scroll, key);
+            }
             enginePages.push_back({key, engine, frame, created, [created] { return created->requestClose(); }});
             view = created;
         }
@@ -66,17 +62,19 @@
         return match == enginePages.end() ? nullptr : &*match;
     }
 
+    void unbindEngine() {
+        for (auto binding : engineBindings) g_binding_unbind(binding);
+        engineBindings.clear();
+    }
+
     // Asks the visible engine page to let go (it may be finishing a read). True when nothing blocks leaving.
     bool leaveEnginePage() {
         auto current = visibleEngine();
         if (!current) return true;
         if (!current->close()) return false;
         current->view->pageShown = false;
-        gtk_widget_set_visible(pgToolbar, true);
-        gtk_widget_set_visible(pgHeaderScope, true);
-        gtk_widget_set_visible(engineHeaderScope, false);
-        gtk_widget_set_visible(status, true);
-        gtk_widget_set_visible(engineStatus, false);
+        unbindEngine();
+        gtk_widget_set_visible(engineCancel, false);
         return true;
     }
 
@@ -86,34 +84,18 @@
         if (visibleEngine() != &*slot && !leaveEnginePage()) return false;
         gtk_stack_set_visible_child(GTK_STACK(mainPages), slot->frame);
         slot->view->pageShown = true;
-        gtk_widget_set_visible(pgToolbar, false);
-        gtk_widget_set_visible(pgHeaderScope, false);
-        gtk_widget_set_visible(engineHeaderScope, true);
-        gtk_widget_set_visible(status, false);
-        gtk_widget_set_visible(engineStatus, true);
-        gtk_button_set_label(GTK_BUTTON(homeToggle), "Home");
-        showEngineStatus();
+        // The view's latest message and its Cancel appear in the status bar while the page is visible.
+        unbindEngine();
+        if (auto notice = slot->view->noticeLabel)
+            engineBindings.push_back(g_object_bind_property(notice, "label", engineNotice, "label", G_BINDING_SYNC_CREATE));
+        if (auto cancel = slot->view->cancelButton) {
+            engineBindings.push_back(g_object_bind_property(cancel, "visible", engineCancel, "visible", G_BINDING_SYNC_CREATE));
+            engineBindings.push_back(g_object_bind_property(cancel, "sensitive", engineCancel, "sensitive", G_BINDING_SYNC_CREATE));
+        }
+        refreshShell();
+        updateControls();
         return true;
     }
-
-    // Status bar and title bar scope for the visible engine page: "MongoDB / outfitters · Read-only".
-    void showEngineStatus() {
-        auto current = visibleEngine();
-        if (!current) return;
-        const auto& identity = current->view->connectedIdentity;
-        std::string scope;
-        if (identity.empty()) scope = std::string(engineDisplayName(current->engine)) + " / Not connected";
-        else if (current->engine == "mysql" || current->engine == "cql") {
-            // These identities already lead with the engine ("MariaDB · host:3306/db").
-            scope = identity;
-            if (auto separator = scope.find(" · "); separator != std::string::npos) scope.replace(separator, 3, " / ");
-        } else scope = std::string(engineDisplayName(current->engine)) + " / " + identity;
-        const auto& saved = current->view->saved;
-        const auto active = saved && !saved->activeConnection().empty() ? engineConnections.find(saved->activeConnection()) : std::nullopt;
-        gtk_label_set_text(GTK_LABEL(engineHeaderScope), (scope + "  ·  Read-only").c_str());
-        gtk_label_set_text(GTK_LABEL(engineStatus), (scope + (active && active->production ? " · Production" : "") + " · Read-only").c_str());
-    }
-
     EnginePage* openEngine(const std::string& engine) {
         if (engine == "mongodb" && openMongoWorkspace()) return mongoView;
         if (engine == "redis" && openRedisWorkspace()) return redisView;
@@ -124,7 +106,7 @@
         return nullptr;
     }
 
-    // Survey Office and the command palette: open that engine's page and connect with the saved connection.
+    // The rail, Home and the command search: open that engine's page and connect with the saved connection.
     void openEngineConnection(const std::string& id) {
         const auto item = engineConnections.find(id);
         if (!item) return;
@@ -162,29 +144,35 @@
         auto add = [&](std::string name, std::string detail, std::function<void()> action, bool enabled = true) {
             if (enabled) commands.push_back({std::move(name), std::move(detail), std::move(action)});
         };
-        const auto addressed = *gtk_editable_get_text(GTK_EDITABLE(entry)) != '\0';
+        const auto addressed = !addressDraft.empty();
         const auto connected = !uri.empty();
         const auto switchable = pending.empty();
         const auto page = gtk_notebook_get_current_page(GTK_NOTEBOOK(notebook));
         const auto hasQuery = page >= 0 && !SQLLanguage::trim(editorContents(queryTabs[page].editor)).empty();
-        add("Home", "Survey Office", [this] { switchHome(true); });
+        add("Home", "Welcome and recent connections", [this] { switchHome(true); });
+        add("New connection", "Connections · any engine", [this] { showNewConnection(); });
+        add("Open a SQLite file", "Connections", [this] { openSqliteFile(); });
         add("MongoDB collections", "Read-only workspace", [this] { openMongoWorkspace(); });
         add("Redis keys", "Read-only workspace", [this] { openRedisWorkspace(); });
         add("SQLite file", "Read-only workspace", [this] { openSqliteWorkspace(); });
         add("MySQL and MariaDB", "Read-only SQL workspace", [this] { openMySqlWorkspace(); });
         add("ArangoDB collections", "Documents, edges and named graphs", [this] { openArangoWorkspace(); });
         add("Cassandra and ScyllaDB", "CQL tables, keys and TTL", [this] { openCqlWorkspace(); });
+        add("Toggle sidebar", "Workspace · Alt+0", [this] { toggleObjectExplorer(); });
+        add("Toggle inspector", "Workspace", [this] { toggleInspector(); });
         for (const auto& item : engineConnections.all())
             add("Connect to " + item.name, std::string(engineDisplayName(item.engine, item.address)) + " · Saved connection",
                 [this, id = item.id] { openEngineConnection(id); });
-        add("Open workbench", "Tables and queries", [this] { switchHome(false); });
+        add("PostgreSQL workspace", "Tables and queries", [this] { switchHome(false); });
         add("New SQL tab", "Query", [this] { switchHome(false); addTab(); gtk_widget_grab_focus(queryTabs.back().editor); });
-        add("New connection", "Connections", [this] { showConnectionEditor(); }, profileStoreReady);
+        add("New PostgreSQL connection", "Connections", [this] { showNewConnection("postgresql"); }, profileStoreReady);
         add("Connection library", "Connections", [this] { showConnections(); }, profileStoreReady);
         add("Connect to PostgreSQL", "Connections", [this] { open(); }, addressed && switchable);
         add("Test connection", "Connections", [this] { testConnection(); }, addressed);
-        add(connectedProfile() ? "Edit current profile" : "Save current profile", "Connections",
-            [this] { gtk_menu_button_popup(GTK_MENU_BUTTON(profileSave)); }, connected && profileStoreReady);
+        add(connectedProfile() ? "Edit current connection" : "Save current connection", "Connections", [this] {
+            switchHome(false);
+            gtk_menu_button_popup(GTK_MENU_BUTTON(connectionMenu));
+        }, connected && profileStoreReady);
         add("Disconnect", "Connections", [this] { disconnect(); }, connected && switchable);
         add("Configure SSH", "Connections", [this] { configureSsh(); });
         add("Refresh schema", "Object explorer", [this] { refreshSchema(); }, connected);
@@ -251,7 +239,14 @@
             });
         }
         auto modal = queryWindow("Commands", 590, 430);
-        CommandPalette::show(GTK_WINDOW(modal), std::move(commands));
+        // A pasted connection string opens New connection for its engine, with the fields filled in.
+        CommandPalette::show(GTK_WINDOW(modal), std::move(commands), [this](const std::string& typed) -> std::optional<WorkspaceCommand> {
+            const auto text = SQLLanguage::trim(typed);
+            const auto engine = engineForAddress(text);
+            if (engine.empty()) return std::nullopt;
+            return WorkspaceCommand{"Open this connection string", engineTitle(engine) + " · New connection",
+                [this, engine, text] { showNewConnection(engine, text); }};
+        });
         return modal;
     }
 

@@ -113,6 +113,9 @@ class SqliteView : public EnginePage {
         if (value.columns != output.columns) gridOptions = {};
         output = std::move(value);
         gtk_box_append(GTK_BOX(grid), relationalGrid(output, &gridOptions));
+        if (auto relation = selected(); relation && session)
+            announceObject({session->name(), relation->name, relation->kind == "view" ? "View" : "Table", caption});
+        else announceObject({});
     }
 
     void showSchema(SqliteWorkspace::Overview overview) {
@@ -264,6 +267,11 @@ class SqliteView : public EnginePage {
     }
 
 public:
+    // Home's "Open a SQLite file".
+    void chooseFile() {
+        if (!operation) selectFile();
+    }
+
     SqliteView(GtkWindow* window, GApplication* app, EngineConnectionLibrary* library = nullptr)
         : EnginePage(library), window(window), app(app) {}
 
@@ -390,18 +398,8 @@ public:
     }
 
     void show() {
-        auto root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
-        for (auto side : {gtk_widget_set_margin_start, gtk_widget_set_margin_end, gtk_widget_set_margin_top, gtk_widget_set_margin_bottom})
-            side(root, 16);
-        auto header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-        auto name = label("SQLite");
-        gtk_widget_add_css_class(name, "title-2");
-        gtk_box_append(GTK_BOX(header), name);
+        // Connection controls; the shell shows them from the sidebar's connection menu.
         identity = label("No file open");
-        gtk_widget_set_hexpand(identity, true);
-        gtk_box_append(GTK_BOX(header), identity);
-        gtk_box_append(GTK_BOX(header), label("Read-only"));
-        gtk_box_append(GTK_BOX(root), header);
         auto connection = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         choose = button(connection, "Open SQLite file…", G_CALLBACK(+[](SqliteView* view) { view->selectFile(); }));
         gtk_widget_add_css_class(choose, "suggested-action");
@@ -419,73 +417,86 @@ public:
             view->announceDisconnected();
             view->controls();
         }));
-        refresh = button(connection, "Refresh schema", G_CALLBACK(+[](SqliteView* view) {
+        cancel = button(connection, "Cancel", G_CALLBACK(+[](SqliteView* view) {
+            if (view->operation) g_cancellable_cancel(view->operation.get());
+        }));
+        cancelButton = cancel;
+        auto area = connectionArea(identity, connection);
+        attachSavedConnections("sqlite", {SqliteWorkspace::splitPassword, SqliteWorkspace::withPassword, SqliteWorkspace::signsIn},
+            [this](const std::string& path) { connectAddress(path); }, [] { return std::string(); }, connection);
+        status = label("Open a local SQLite database file.");
+        gtk_label_set_wrap(GTK_LABEL(status), true);
+        gtk_box_append(GTK_BOX(area), status);
+        adoptNotice(status);
+
+        // Sidebar: tables and views, then schema tools.
+        auto explorer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+        gtk_widget_add_css_class(explorer, "sidebar-objects");
+        gtk_box_append(GTK_BOX(explorer), capsLabel("Tables and views"));
+        relationList = gtk_list_box_new();
+        gtk_widget_add_css_class(relationList, "object-list");
+        gtk_box_append(GTK_BOX(explorer), scroll(relationList, true));
+        auto schemaTools = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+        gtk_widget_add_css_class(schemaTools, "sidebar-tools");
+        refresh = button(schemaTools, "Refresh schema", G_CALLBACK(+[](SqliteView* view) {
             if (!view->session) return;
             auto info = std::make_shared<SqliteWorkspace::Overview>();
             view->work("Refreshing SQLite schema…", [session = view->session, info](GCancellable* cancel) {
                 *info = session->discover(cancel);
             }, [view, info] { view->showSchema(std::move(*info)); });
         }));
-        integrity = button(connection, "Check file integrity", G_CALLBACK(+[](SqliteView* view) { view->checkIntegrity(); }));
-        cancel = button(connection, "Cancel", G_CALLBACK(+[](SqliteView* view) {
-            if (view->operation) g_cancellable_cancel(view->operation.get());
-        }));
-        gtk_box_append(GTK_BOX(root), connection);
-        attachSavedConnections("sqlite", {SqliteWorkspace::splitPassword, SqliteWorkspace::withPassword, SqliteWorkspace::signsIn},
-            [this](const std::string& path) { connectAddress(path); }, [] { return std::string(); }, connection, header);
-        status = label("Open a local SQLite database file.");
-        gtk_label_set_wrap(GTK_LABEL(status), true);
-        gtk_box_append(GTK_BOX(root), status);
-        auto panes = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
-        gtk_paned_set_position(GTK_PANED(panes), 245);
-        gtk_widget_set_vexpand(panes, true);
-        auto explorer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-        {
-            auto section = label("Tables and views");
-            gtk_widget_add_css_class(section, "survey-caps");
-            gtk_box_append(GTK_BOX(explorer), section);
-        }
-        relationList = gtk_list_box_new();
-        gtk_box_append(GTK_BOX(explorer), scroll(relationList, true));
-        gtk_paned_set_start_child(GTK_PANED(panes), explorer);
-        auto workbench = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-        gtk_widget_set_margin_start(workbench, 12);
-        auto tools = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        integrity = button(schemaTools, "Check integrity", G_CALLBACK(+[](SqliteView* view) { view->checkIntegrity(); }));
+        for (auto tool : {refresh, integrity}) gtk_widget_add_css_class(tool, "flat");
+        gtk_box_append(GTK_BOX(explorer), schemaTools);
+        sidebarRoot = explorer;
+
+        // Content: Rows / Columns / Indexes / Foreign keys, the SQL editor, then results.
+        auto root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+        gtk_widget_add_css_class(root, "engine-content");
+        auto tools = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
         browse = button(tools, "Rows", G_CALLBACK(+[](SqliteView* view) { view->read(0, false); }));
         columns = button(tools, "Columns", G_CALLBACK(+[](SqliteView* view) { view->read(0, true); }));
         indexes = button(tools, "Indexes", G_CALLBACK(+[](SqliteView* view) { view->metadata(true); }));
         foreignKeys = button(tools, "Foreign keys", G_CALLBACK(+[](SqliteView* view) { view->metadata(false); }));
-        definition = button(tools, "Copy definition", G_CALLBACK(+[](SqliteView* view) {
+        auto viewRow = toolbarRow(segmented(tools), {});
+        definition = button(viewRow, "Copy definition", G_CALLBACK(+[](SqliteView* view) {
             if (auto relation = view->selected()) {
                 gdk_clipboard_set_text(gtk_widget_get_clipboard(GTK_WIDGET(view->window)), relation->definition.c_str());
                 set(view->status, "Definition copied.");
             }
         }));
-        gtk_box_append(GTK_BOX(workbench), tools);
-        gtk_box_append(GTK_BOX(workbench), label("SQLite query"));
+        gtk_widget_add_css_class(definition, "tool");
+        gtk_box_append(GTK_BOX(root), viewRow);
+        auto queryCaption = label("SQLite query");
+        gtk_widget_add_css_class(queryCaption, "fact-caption");
+        gtk_box_append(GTK_BOX(root), queryCaption);
         editor = gtk_text_view_new();
         gtk_text_view_set_monospace(GTK_TEXT_VIEW(editor), true);
+        gtk_widget_add_css_class(editor, "sql-editor");
         auto editorScroll = scroll(editor, false);
+        gtk_widget_add_css_class(editorScroll, "editor-frame");
         gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(editorScroll), 74);
-        gtk_box_append(GTK_BOX(workbench), editorScroll);
+        gtk_box_append(GTK_BOX(root), editorScroll);
         auto execution = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         runQuery = button(execution, "Run", G_CALLBACK(+[](SqliteView* view) { view->query(false); }));
+        gtk_widget_add_css_class(runQuery, "suggested-action");
         plan = button(execution, "Explain plan", G_CALLBACK(+[](SqliteView* view) { view->query(true); }));
-        gtk_box_append(GTK_BOX(workbench), execution);
+        gtk_widget_add_css_class(plan, "tool");
         title = label("Results");
-        gtk_box_append(GTK_BOX(workbench), title);
-        auto resultTools = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-        previous = button(resultTools, "Previous page", G_CALLBACK(+[](SqliteView* view) { view->read(view->page - 1, false); }));
-        next = button(resultTools, "Next page", G_CALLBACK(+[](SqliteView* view) { view->read(view->page + 1, false); }));
-        exportCsv = button(resultTools, "Export CSV", G_CALLBACK(+[](SqliteView* view) { view->exportResults(false); }));
-        exportJson = button(resultTools, "Export JSON", G_CALLBACK(+[](SqliteView* view) { view->exportResults(true); }));
-        gtk_box_append(GTK_BOX(workbench), resultTools);
+        gtk_widget_add_css_class(title, "fact-caption");
+        gtk_widget_set_hexpand(title, true);
+        gtk_widget_set_margin_start(title, 8);
+        gtk_box_append(GTK_BOX(execution), title);
+        previous = button(execution, "Previous page", G_CALLBACK(+[](SqliteView* view) { view->read(view->page - 1, false); }));
+        next = button(execution, "Next page", G_CALLBACK(+[](SqliteView* view) { view->read(view->page + 1, false); }));
+        exportCsv = button(execution, "Export CSV", G_CALLBACK(+[](SqliteView* view) { view->exportResults(false); }));
+        exportJson = button(execution, "Export JSON", G_CALLBACK(+[](SqliteView* view) { view->exportResults(true); }));
+        for (auto tool : {previous, next, exportCsv, exportJson}) gtk_widget_add_css_class(tool, "tool");
+        gtk_box_append(GTK_BOX(root), execution);
         grid = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
         gtk_widget_set_vexpand(grid, true);
         gtk_box_append(GTK_BOX(grid), relationalGrid(output, &gridOptions));
-        gtk_box_append(GTK_BOX(workbench), grid);
-        gtk_paned_set_end_child(GTK_PANED(panes), workbench);
-        gtk_box_append(GTK_BOX(root), panes);
+        gtk_box_append(GTK_BOX(root), grid);
         g_signal_connect(relationList, "row-selected", G_CALLBACK(+[](GtkListBox*, GtkListBoxRow* row, gpointer data) {
             auto view = static_cast<SqliteView*>(data);
             if (!view->replacing && !view->operation) {

@@ -5,6 +5,7 @@
 #include <gtk/gtk.h>
 
 #include <functional>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -15,14 +16,21 @@ struct WorkspaceCommand {
 };
 
 class CommandPalette {
+public:
+    // A command made from what was typed (a pasted connection string), offered first when it applies.
+    using Suggestion = std::function<std::optional<WorkspaceCommand>(const std::string&)>;
+
+private:
     static constexpr size_t limit = 40;
     GtkWindow* window;
     GtkWidget *entry{}, *list{}, *scroll{}, *summary{}, *openButton{};
     std::vector<WorkspaceCommand> commands;
     std::vector<size_t> matches;
+    Suggestion suggest;
+    bool suggested = false;
 
-    CommandPalette(GtkWindow* modal, std::vector<WorkspaceCommand> entries)
-        : window(modal), commands(std::move(entries)) {}
+    CommandPalette(GtkWindow* modal, std::vector<WorkspaceCommand> entries, Suggestion suggestion)
+        : window(modal), commands(std::move(entries)), suggest(std::move(suggestion)) {}
 
     static GtkWidget* leftLabel(const std::string& text) {
         auto label = gtk_label_new(text.c_str());
@@ -34,7 +42,14 @@ class CommandPalette {
     void refresh() {
         while (auto row = gtk_list_box_get_row_at_index(GTK_LIST_BOX(list), 0))
             gtk_list_box_remove(GTK_LIST_BOX(list), GTK_WIDGET(row));
-        matches = search(gtk_editable_get_text(GTK_EDITABLE(entry)), commands);
+        if (suggested) commands.erase(commands.begin());
+        suggested = false;
+        const std::string typed = gtk_editable_get_text(GTK_EDITABLE(entry));
+        if (suggest) if (auto extra = suggest(typed)) {
+            commands.insert(commands.begin(), std::move(*extra));
+            suggested = true;
+        }
+        matches = suggested ? std::vector<size_t>{0} : search(typed, commands);
         for (auto index : matches) {
             const auto& command = commands[index];
             auto text = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
@@ -92,8 +107,8 @@ public:
         return result;
     }
 
-    static void show(GtkWindow* modal, std::vector<WorkspaceCommand> commands) {
-        auto self = new CommandPalette(modal, std::move(commands));
+    static void show(GtkWindow* modal, std::vector<WorkspaceCommand> commands, Suggestion suggest = {}) {
+        auto self = new CommandPalette(modal, std::move(commands), std::move(suggest));
         g_object_set_data_full(G_OBJECT(modal), "command-palette", self, +[](gpointer data) {
             delete static_cast<CommandPalette*>(data);
         });

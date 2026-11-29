@@ -7,43 +7,42 @@ using Microsoft.UI.Xaml.Media;
 namespace DbCowboy;
 
 /// <summary>
-/// Window chrome: content drawn into the title bar (WinUI TitleBar with the brand mark, the live connection and a
-/// command search), Mica showing through the sidebar and caption area, page transitions and window placement.
+/// Window chrome: a minimal title bar (the app name, a drag area and the system caption buttons), the command
+/// search that lives at the right of the tab strip, page transitions and window placement.
 /// </summary>
 public sealed partial class MainWindow
 {
-    TitleBar? titleBar;
-    readonly AutoSuggestBox titleSearch = new() { PlaceholderText = "Search commands, tables and queries", QueryIcon = new SymbolIcon(Symbol.Find), MinWidth = 260, MaxWidth = 520, HorizontalAlignment = HorizontalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Center, UpdateTextOnSelect = false };
+    Grid? titleBar;
+    readonly AutoSuggestBox titleSearch = new() { PlaceholderText = "Search or run a command", QueryIcon = new SymbolIcon(Symbol.Find), UpdateTextOnSelect = false };
     string[] titleSearchEntries = [];
-    string? previousRoute;
 
     /// <summary>
-    /// Extends the window into the caption area and puts a TitleBar there: pane toggle, brand mark, the connected
-    /// database as subtitle, and the command search in the middle. The caption buttons stay the system's own.
+    /// Extends the window into the caption area. The rail's pine continues into the title bar; the rest is the paper
+    /// with the app name. The caption buttons stay the system's own.
     /// </summary>
-    FrameworkElement BuildTitleBar(FrameworkElement brand)
+    FrameworkElement BuildTitleBar()
     {
         ExtendsContentIntoTitleBar = true;
-        AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
-        // The brand lockup is the title; the live connection sits on the right, by the caption buttons.
-        titleConnection.VerticalAlignment = VerticalAlignment.Center;
-        titleConnection.Margin = new Thickness(8, 0, 12, 0);
-        titleBar = new TitleBar
+        AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Standard;
+        var name = new TextBlock { Text = "DB Cowboy", FontSize = 12, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(14, 0, 0, 0) };
+        var railCap = new Border { Width = 64 };
+        titleBar = new Grid { Height = 32 };
+        titleBar.ColumnDefinitions.Add(new() { Width = new GridLength(64) });
+        titleBar.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        titleBar.Children.Add(railCap);
+        Grid.SetColumn(name, 1); titleBar.Children.Add(name);
+        Themed(titleBar, (bar, dark) =>
         {
-            IsBackButtonVisible = false,
-            IsPaneToggleButtonVisible = true,
-            LeftHeader = brand,
-            Content = titleSearch,
-            RightHeader = titleConnection,
-            Height = 48
-        };
-        // The pane toggle moves up into the title bar, as in Windows Settings; the NavigationView's own one goes.
-        nav.IsPaneToggleButtonVisible = false;
-        titleBar.PaneToggleRequested += (_, _) => nav.IsPaneOpen = !nav.IsPaneOpen;
+            if (HighContrast) { bar.ClearValue(Panel.BackgroundProperty); railCap.ClearValue(Border.BackgroundProperty); name.ClearValue(TextBlock.ForegroundProperty); return; }
+            var t = Trail.Of(dark);
+            bar.Background = new SolidColorBrush(t.Paper);
+            railCap.Background = new SolidColorBrush(t.Rail);
+            name.Foreground = new SolidColorBrush(t.Ink2);
+        });
         SetTitleBar(titleBar);
 
-        AutomationProperties.SetName(titleSearch, "Search commands, tables and queries");
-        ToolTipService.SetToolTip(titleSearch, "Search commands, tables and favorite queries (Ctrl+K)");
+        AutomationProperties.SetName(titleSearch, "Search or run a command");
+        ToolTipService.SetToolTip(titleSearch, "Search commands, connections, tables and favorite queries (Ctrl+K)");
         // Open the full list when the text field itself takes focus; focus moving onto a suggestion must not reopen it.
         titleSearch.GotFocus += (_, e) =>
         {
@@ -58,6 +57,14 @@ public sealed partial class MainWindow
         {
             var commands = PaletteCommands();
             var key = CommandSearch.Resolve(e.ChosenSuggestion as string, e.QueryText, commands);
+            if (key is null && EngineForConnectionString(e.QueryText) is { } engine && !dialogOpen)
+            {
+                // A pasted connection string opens New connection on its engine with the fields filled in.
+                var pasted = e.QueryText.Trim();
+                CloseTitleSearch();
+                var opening = ShowConnectionDialog(engine, pasted);
+                return;
+            }
             if (key is null || !commands.TryGetValue(key, out var run))
             {
                 titleSearchEntries = commands.Keys.ToArray();
@@ -73,14 +80,14 @@ public sealed partial class MainWindow
     bool titleSearchClosing;
 
     /// <summary>
-    /// Clears and closes the title bar search and hands focus back to the current page's navigation item, so the
-    /// list cannot linger and a command that opens a dialog does not fight the popup.
+    /// Clears and closes the command search and hands focus back to the page, so the list cannot linger and a
+    /// command that opens a dialog does not fight the popup.
     /// </summary>
     void CloseTitleSearch()
     {
         titleSearchClosing = true;
         titleSearch.Text = ""; titleSearch.ItemsSource = null; titleSearch.IsSuggestionListOpen = false;
-        (nav.SelectedItem as Control)?.Focus(FocusState.Programmatic);
+        if (pages.TryGetValue(currentRoute, out var page)) page.Focus(FocusState.Programmatic);
         DispatcherQueue.TryEnqueue(() => { titleSearch.IsSuggestionListOpen = false; titleSearchClosing = false; });
     }
 
@@ -89,114 +96,32 @@ public sealed partial class MainWindow
         titleSearch.ItemsSource = CommandSearch.Matches(titleSearch.Text, titleSearchEntries);
     }
 
-    /// <summary>Ctrl+K and the Commands item both land in the title bar search.</summary>
+    /// <summary>Ctrl+K lands in the command search.</summary>
     void FocusTitleSearch()
     {
         titleSearch.Focus(FocusState.Keyboard);
     }
 
-    readonly ContentControl titleConnection = new() { IsTabStop = false };
-
-    /// <summary>The connected database rides in the title bar, so it stays in view on every page.</summary>
-    void UpdateTitleConnection()
-    {
-        if (currentRoute == MongoRoute)
-        {
-            titleConnection.Content = mongoSession is { } mongo
-                ? EngineTitle("mongodb", Pill($"MongoDB · {mongo.DatabaseName}", Tone.Good), Pill("Read-only"))
-                : Pill("MongoDB · Disconnected");
-            return;
-        }
-        if (currentRoute == RedisRoute)
-        {
-            titleConnection.Content = redisSession is { } redis
-                ? EngineTitle("redis", Pill($"Redis · {redis.Target.Identity}", Tone.Good), Pill("Read-only"))
-                : Pill("Redis · Disconnected");
-            return;
-        }
-        if (currentRoute == SqliteRoute)
-        {
-            titleConnection.Content = sqliteSession is { } sqlite
-                ? EngineTitle("sqlite", Pill($"SQLite · {Path.GetFileName(sqlite.FilePath)}", Tone.Good), Pill("Read-only"))
-                : Pill("SQLite · No file open");
-            return;
-        }
-        if (currentRoute == MySqlRoute)
-        {
-            titleConnection.Content = mySqlSession is { } sql
-                ? EngineTitle("mysql", Pill($"{mySqlEngine} · {sql.Identity}", Tone.Good), Pill("Read-only"))
-                : Pill("MySQL / MariaDB · Disconnected");
-            return;
-        }
-        if (currentRoute == ArangoRoute)
-        {
-            titleConnection.Content = arangoSession is { } arango
-                ? EngineTitle("arango", Pill($"ArangoDB · {arango.Identity}", Tone.Good), Pill("Read-only"))
-                : Pill("ArangoDB · Disconnected");
-            return;
-        }
-        if (currentRoute == CqlRoute)
-        {
-            titleConnection.Content = cqlSession is { } cql
-                ? EngineTitle("cql", Pill($"{cql.Engine} · {cql.Identity}", Tone.Good), Pill("Read-only"))
-                : Pill("CQL · Disconnected");
-            return;
-        }
-        if (db == null) { titleConnection.Content = connectingProfile != null ? Pill("Connecting…", Tone.Accent) : null; return; }
-        var pills = Row(Pill(db.Profile.Name, Tone.Good));
-        if (db.Profile.Production) pills.Children.Add(Pill("Production", Tone.Warn));
-        pills.Spacing = 6;
-        ToolTipService.SetToolTip(pills, $"{db.Profile.Username}@{db.Profile.Host}:{db.Profile.Port}/{db.Profile.Database}");
-        AutomationProperties.SetName(pills, "Connected to " + db.Profile.Name);
-        titleConnection.Content = pills;
-        Fluent.Appear(pills, 4);
-    }
-
-    /// <summary>
-    /// Keeps Mica in the sidebar and applies the palette to the title bar. High contrast uses system colours.
-    /// </summary>
+    /// <summary>Paints the caption buttons to match the title bar. High contrast uses system colours.</summary>
     void ApplyWindowMaterial(bool dark)
     {
         var chrome = AppWindow.TitleBar;
         if (HighContrast)
         {
             root.Background = new SolidColorBrush(brandSystemColors.GetColorValue(Windows.UI.ViewManagement.UIColorType.Background));
-            if (titleBar is not null)
-            {
-                titleBar.RequestedTheme = ElementTheme.Default;
-                titleBar.ClearValue(Control.BackgroundProperty);
-                titleBar.Resources.Remove("TextFillColorPrimaryBrush");
-            }
             chrome.ButtonBackgroundColor = chrome.ButtonInactiveBackgroundColor = null;
             chrome.ButtonForegroundColor = chrome.ButtonInactiveForegroundColor = chrome.ButtonHoverBackgroundColor = chrome.ButtonHoverForegroundColor = null;
             return;
         }
-        root.Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
-        var ink = Microsoft.UI.Colors.White;
-        if (titleBar is not null)
-        {
-            titleBar.RequestedTheme = ElementTheme.Dark;
-            titleBar.Background = new SolidColorBrush(SurveyPalette.Color(BrandUi.Palette(dark).Header));
-            titleBar.Resources["TextFillColorPrimaryBrush"] = new SolidColorBrush(ink);
-        }
+        var t = Trail.Of(dark);
+        root.Background = new SolidColorBrush(t.Paper);
         chrome.ButtonBackgroundColor = chrome.ButtonInactiveBackgroundColor = Microsoft.UI.Colors.Transparent;
-        chrome.ButtonForegroundColor = ink;
-        chrome.ButtonInactiveForegroundColor = Brand.Fade(ink, 140);
-        chrome.ButtonHoverBackgroundColor = Windows.UI.Color.FromArgb(28, 255, 255, 255);
-        chrome.ButtonHoverForegroundColor = ink;
-        chrome.ButtonPressedBackgroundColor = Windows.UI.Color.FromArgb(18, 255, 255, 255);
-    }
-
-    /// <summary>
-    /// Which way a page enters: from a Home card it drills in; moving down the navigation it rises from below, moving
-    /// up it settles from above, like the stacked pages of Windows Settings.
-    /// </summary>
-    Fluent.PageMotion MotionFor(string from, string to)
-    {
-        if (from == "Home") return Fluent.PageMotion.DrillIn;
-        var order = nav.MenuItems.Concat(nav.FooterMenuItems).OfType<NavigationViewItem>().Select(i => i.Tag as string).ToList();
-        int a = order.IndexOf(from), b = order.IndexOf(to == ExtensionViewPage && currentExtensionKey != null ? ExtensionRoute(currentExtensionKey) : to);
-        return a >= 0 && b >= 0 && b < a ? Fluent.PageMotion.EntranceFromAbove : Fluent.PageMotion.Entrance;
+        chrome.ButtonForegroundColor = t.Ink;
+        chrome.ButtonInactiveForegroundColor = t.Ink3;
+        chrome.ButtonHoverBackgroundColor = t.Track;
+        chrome.ButtonHoverForegroundColor = t.Ink;
+        chrome.ButtonPressedBackgroundColor = t.Line;
+        chrome.ButtonPressedForegroundColor = t.Ink;
     }
 
     // ── Window placement ────────────────────────────────────────────────────────────────────────────

@@ -9,6 +9,7 @@
         if (restoring || index >= queryTabs.size()) return;
         if (remember) rememberWorkspaceOutput(WorkspaceOutput::query);
         auto& tab = queryTabs[index];
+        if (pgMode != PgMode::query) setPgMode(PgMode::query);
         showSQLCaret(gtk_text_view_get_buffer(GTK_TEXT_VIEW(tab.editor)));
         if (tab.selectedPlan) {
             show({});
@@ -86,6 +87,17 @@
         if (busy) return;
         auto editor = gtk_text_view_new();
         gtk_text_view_set_monospace(GTK_TEXT_VIEW(editor), true);
+        gtk_widget_add_css_class(editor, "sql-editor");
+        gtk_text_view_set_top_margin(GTK_TEXT_VIEW(editor), 12);
+        gtk_text_view_set_bottom_margin(GTK_TEXT_VIEW(editor), 12);
+        gtk_text_view_set_left_margin(GTK_TEXT_VIEW(editor), 4);
+        // Line numbers in the left gutter (Query.dc.html).
+        auto numbers = gtk_label_new("1");
+        gtk_widget_add_css_class(numbers, "line-numbers");
+        gtk_label_set_xalign(GTK_LABEL(numbers), 1);
+        gtk_label_set_yalign(GTK_LABEL(numbers), 0);
+        gtk_widget_set_valign(numbers, GTK_ALIGN_START);
+        gtk_text_view_set_gutter(GTK_TEXT_VIEW(editor), GTK_TEXT_WINDOW_LEFT, numbers);
         auto keys = gtk_event_controller_key_new();
         gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
         g_signal_connect(keys, "key-pressed", G_CALLBACK(+[](GtkEventControllerKey*, guint key,
@@ -111,6 +123,15 @@
         gtk_text_buffer_set_enable_undo(buffer, true);
         auto styles = adw_style_manager_get_default();
         SQLHighlighter::attach(buffer, adw_style_manager_get_dark(styles), adw_style_manager_get_high_contrast(styles));
+        g_object_set_data(G_OBJECT(buffer), "line-numbers", numbers);
+        const auto number = +[](GtkTextBuffer* buffer) {
+            auto gutter = static_cast<GtkWidget*>(g_object_get_data(G_OBJECT(buffer), "line-numbers"));
+            std::string text;
+            for (int line = 1; line <= gtk_text_buffer_get_line_count(buffer); ++line) text += (line > 1 ? "\n" : "") + std::to_string(line);
+            gtk_label_set_text(GTK_LABEL(gutter), text.c_str());
+        };
+        number(buffer);
+        g_signal_connect(buffer, "changed", G_CALLBACK(number), nullptr);
         g_signal_connect(buffer, "changed", G_CALLBACK(+[](GtkTextBuffer* buffer, gpointer data) {
             auto self = static_cast<Workspace*>(data);
             self->refreshSQLCaret(buffer);
@@ -120,12 +141,13 @@
             if (mark == gtk_text_buffer_get_insert(buffer)) static_cast<Workspace*>(data)->refreshSQLCaret(buffer);
         }), this);
         auto queryScroll = scroller(editor);
-        gtk_widget_set_size_request(queryScroll, -1, 100);
+        gtk_widget_set_size_request(queryScroll, -1, 170);
         gtk_widget_set_vexpand(queryScroll, false);
         queryTabs.push_back({editor, draft ? draft->title : "Query " + std::to_string(nextTab++), {}});
         auto& document = queryTabs.back();
         document.favorite = draft && draft->favorite;
         if (draft) document.charts = std::move(draft->charts);
+        // The shell's tab strip shows the tabs; the notebook only holds the editors.
         auto tab = label(tabCaption(document));
         auto index = gtk_notebook_append_page(GTK_NOTEBOOK(notebook), queryScroll, tab);
         gtk_notebook_set_tab_reorderable(GTK_NOTEBOOK(notebook), queryScroll, true);

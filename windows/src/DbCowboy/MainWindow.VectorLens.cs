@@ -118,7 +118,7 @@ public sealed partial class MainWindow
         // ---- Stage: the map with its caption lines ----
         atlasZoomOut = Button("Zoom out", (_, _) => ZoomVectorAtlas(1 / 1.2f));
         atlasZoomIn = Button("Zoom in", (_, _) => ZoomVectorAtlas(1.2f));
-        atlasZoomReset = Button("Reset zoom", (_, _) => mapViewport.ChangeView(0, 0, 1));
+        atlasZoomReset = Button("Reset zoom", (_, _) => mapViewport.ChangeView(0, 0, 1, disableAnimation: true));
         ToolTipService.SetToolTip(atlasRegion, "Drag across the PCA atlas to select embeddings. Shift+drag also works.");
         atlasRegion.Unchecked += (_, _) => CancelVectorRegion();
         atlasTools = ScrollTools(Row(atlasRegion, atlasZoomOut, atlasZoomIn, atlasZoomReset));

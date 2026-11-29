@@ -8,7 +8,8 @@ using Windows.System;
 namespace DbCowboy;
 
 /// <summary>
-/// Tables: a schema explorer beside the open table's data, metadata and overview.
+/// Tables: the open table's rows, structure, indexes, relations and overview. The table list is the sidebar;
+/// the selected row is shown in the inspector.
 /// </summary>
 public sealed partial class MainWindow
 {
@@ -19,48 +20,24 @@ public sealed partial class MainWindow
 
     FrameworkElement BuildTableWorkspace()
     {
-        bool browsing = true;
         int selected = 0;
-        Action arrange = () => { };
+        string sizeNote = "";
 
-        // ---- Explorer: search, schema tree, refresh ----
-        AutomationProperties.SetName(filter, "Search tables by schema or name");
-        AutomationProperties.SetName(tree, "Database tables by schema");
-        BrandControl(filter); BrandControl(tree);
-        var back = Button("Back to table", (_, _) => { browsing = false; arrange(); });
-        var refreshSchema = IconButton(Symbol.Refresh, "Refresh schema", RefreshClick);
-        ToolTipService.SetToolTip(refreshSchema, "Read tables, columns and relationships from the database again");
-        var explorerTitle = new Grid();
-        explorerTitle.Children.Add(Eyebrow("Tables"));
-        refreshSchema.HorizontalAlignment = HorizontalAlignment.Right;
-        explorerTitle.Children.Add(refreshSchema);
-        ((FrameworkElement)explorerTitle.Children[0]).VerticalAlignment = VerticalAlignment.Center;
-        var explorerLayout = new Grid { RowSpacing = 8 };
-        foreach (var height in new[] { GridLength.Auto, GridLength.Auto, GridLength.Auto, new GridLength(1, GridUnitType.Star) }) explorerLayout.RowDefinitions.Add(new() { Height = height });
-        explorerLayout.Children.Add(explorerTitle);
-        Grid.SetRow(back, 1); explorerLayout.Children.Add(back);
-        Grid.SetRow(filter, 2); explorerLayout.Children.Add(filter);
-        Grid.SetRow(tree, 3); explorerLayout.Children.Add(tree);
-        var explorer = Surface(explorerLayout, 12);
-
-        // ---- Page header ----
-        var title = Display("Tables", 30);
-        var description = Muted("", 14);
-        var browse = ToolButton(Symbol.List, "Hide table list", (_, _) => { browsing = !browsing; arrange(); }, "Show or hide the table list");
-        var header = PageHeader(title, description, browse);
+        // ---- Object header ----
+        var header = ObjectHeader("postgres");
 
         // ---- View switch and the tools that act on the loaded view ----
         var modes = new (string Label, string Name, string Description)[]
         {
-            ("Data", "Browse data", "View and edit loaded table rows"),
-            ("Columns", "Inspect columns", "Names, types, defaults and nullability"),
-            ("Indexes", "Inspect indexes", "Index definitions for this table"),
-            ("Foreign keys", "Inspect foreign keys", "Declared links to other tables"),
-            ("Relationships", "Explore relationships", "Follow linked tables in the diagram"),
-            ("Overview", "Table overview", "Storage, estimated rows and maintenance")
+            ("Data", "Rows", "View and edit loaded table rows"),
+            ("Columns", "Structure", "Names, types, defaults and nullability"),
+            ("Indexes", "Indexes", "Index definitions for this table"),
+            ("Foreign keys", "Foreign keys", "Declared links to other tables"),
+            ("Relationships", "Relations", "Follow linked tables in the diagram"),
+            ("Overview", "Overview", "Storage, estimated rows and maintenance")
         };
         var views = new ViewSwitcher { UseSegments = true };
-        foreach (var mode in modes) views.Items.Add(new ViewOption { Header = mode.Label });
+        foreach (var mode in modes) views.Items.Add(new ViewOption { Header = mode.Name });
         AutomationProperties.SetName(views, "Table views");
         ToolTipService.SetToolTip(views, "Alt+1 to Alt+6 switch views");
         var grids = new ResultGrid?[] { tableGrid, columnsGrid, indexesGrid, foreignKeysGrid, null, null };
@@ -104,8 +81,12 @@ public sealed partial class MainWindow
         var delete = ToolButton(Symbol.Delete, "Delete rows", DeleteRowsClick, "Stage deletion of the selected rows");
         AutomationProperties.SetName(delete, "Stage delete");
         ToolTipService.SetToolTip(enableRowEdits, "Stage inserts, edits and deletes. Review and apply the batch to write to PostgreSQL.");
-        var editBar = CommandRow([previous, next, pageSummary], [insert, edit, delete, ToolSeparator(), enableRowEdits]);
-        editBar.Padding = new Thickness(10, 8, 12, 8);
+        var editBar = new Grid { ColumnSpacing = 12, Padding = new Thickness(10, 8, 12, 8) };
+        editBar.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        editBar.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        var paging = Row(previous, next, pageSummary);
+        var staging = Row(insert, edit, delete);
+        editBar.Children.Add(paging); Grid.SetColumn(staging, 1); editBar.Children.Add(staging);
 
         // Keep the batch controls outside the row view so a catalog refresh cannot hide them.
         var editNote = Muted("", 13);
@@ -138,14 +119,7 @@ public sealed partial class MainWindow
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto
         }, 0);
-        var factsHost = new ContentControl
-        {
-            HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            Visibility = Visibility.Collapsed
-        };
         CancellationTokenSource? factsLoad = null;
-        bool factsReady = false, roomForFacts = true;
-        int overviewIndex = modes.Length - 1;
         var surfaces = new FrameworkElement[] { Surface(dataLayout, 0), Surface(columnsGrid, 0), Surface(indexesGrid, 0),
             Surface(foreignKeysGrid, 0), Surface(relationships, 0), overview };
         var host = new Grid();
@@ -155,7 +129,7 @@ public sealed partial class MainWindow
         var emptyHost = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch };
         var emptyCard = Surface(emptyHost, 0);
 
-        var workLayout = new Grid { RowSpacing = 10 };
+        var workLayout = new Grid { RowSpacing = 12 };
         foreach (var height in new[] { GridLength.Auto, GridLength.Auto, new GridLength(1, GridUnitType.Star) }) workLayout.RowDefinitions.Add(new() { Height = height });
         workLayout.Children.Add(viewBar);
         Grid.SetRow(viewNote, 1); workLayout.Children.Add(viewNote);
@@ -180,7 +154,7 @@ public sealed partial class MainWindow
             editNote.Text = current == null ? ""
                 : tablePartialProjection ? "Showing columns readable by this role. Staging row changes requires table-wide SELECT."
                 : isView ? "Views are browsed here. Write to them with an explicit statement in SQL."
-                : locked ? "Enable row edits to stage inserts, edits and deletes."
+                : locked ? ""
                 : rowEditAccess == default ? "The current connection cannot stage row changes for this table."
                 : keys.Count == 0 ? "No primary key. You can stage inserts."
                 : "";
@@ -190,6 +164,8 @@ public sealed partial class MainWindow
             applyChangesButton.Content = unavailable || locked ? "Review changes" : "Review & apply";
             ToolTipService.SetToolTip(applyChangesButton, unavailable ? "At least one staged table changed or is no longer visible." : null);
             editNote.Visibility = editNote.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+            // While row edits are off the Read-only pill says so; the staging buttons appear once editing is on.
+            staging.Visibility = locked ? Visibility.Collapsed : Visibility.Visible;
             stagingBand.Visibility = pending ? Visibility.Visible : Visibility.Collapsed;
         }
 
@@ -234,36 +210,73 @@ public sealed partial class MainWindow
             emptyCard.Visibility = open ? Visibility.Collapsed : Visibility.Visible;
             if (current is { } relation)
             {
-                title.Text = relation.Name;
-                string kind = relation.Kind switch { "v" => "view", "m" => "materialized view", "p" => "partitioned table", "f" => "foreign table", _ => "table" };
-                string size = relation.Estimate >= 0 ? $" · about {relation.Estimate:N0} rows" : "";
-                string key = tablePartialProjection || relation.Kind is "v" or "m" ? "" :
-                    keys.Count > 0 ? " · primary key " + string.Join(", ", keys) : " · no primary key";
-                description.Text = $"{relation.Schema} · {kind}{size}{key}";
+                string kind = relation.Kind switch { "v" => "View", "m" => "Materialized view", "p" => "Partitioned table", "f" => "Foreign table", _ => "Table" };
+                var facts = new List<string>();
+                if (tableGrid.Table is { } loaded && page == 0 && !tableHasNextPage) facts.Add($"{loaded.Rows.Count:N0} {(loaded.Rows.Count == 1 ? "row" : "rows")}");
+                else if (relation.Estimate >= 0) facts.Add($"about {relation.Estimate:N0} rows");
+                if (sizeNote.Length > 0) facts.Add(sizeNote);
+                if (!tablePartialProjection && relation.Kind is not ("v" or "m") && keys.Count == 0) facts.Add("no primary key");
+                header.Set($"{db?.Profile.Database} / {relation.Schema}", relation.Name, kind, string.Join(" · ", facts), tone: relation.Kind is "v" or "m" ? Tone.Accent : Tone.Neutral);
                 return;
             }
-            title.Text = "Tables";
             if (db == null)
             {
-                description.Text = "Browse rows, structure and relationships. Stage edits, then review and apply.";
-                emptyHost.Content = EmptyState("10-offline", "No database connected", "Connect to Postgres and its tables will be listed here.", Button("Connections", ConnectionsClick, true));
+                header.Set("", "Tables", null, "Not connected");
+                emptyHost.Content = EmptyState("10-offline", "No database connected", "Connect to PostgreSQL and its tables will be listed in the sidebar.", PrimaryButton("New connection", NewConnectionClick));
             }
             else if (relations.Count == 0)
             {
-                description.Text = db.Profile.Database + " · no tables or views visible to this role";
+                header.Set(db.Profile.Database, "Tables", null, "No tables or views visible to this role");
                 emptyHost.Content = EmptyState("07-empty-search", "Nothing to browse yet", "This role cannot see any tables or views in this database. Create one in SQL, then refresh the schema.", Button("Open SQL", (_, _) => Navigate("Query"), true), Button("Refresh schema", RefreshClick));
             }
             else
             {
-                description.Text = $"{db.Profile.Database} · {relations.Count:N0} tables and views";
-                emptyHost.Content = EmptyState("04-find-object", "Pick a table", "Choose one from the list to browse its rows, columns, indexes and relationships.");
+                header.Set(db.Profile.Database, "Tables", null, $"{relations.Count:N0} tables and views");
+                emptyHost.Content = EmptyState("07-empty-search", "Nothing selected", "Choose a table in the sidebar to browse its rows, structure, indexes and relations.");
             }
         }
 
-        // ---- Page layout: explorer | open table ----
+        // ---- Inspector: the selected row, one fact per column ----
+        var rowInspector = new StackPanel();
+        void RenderRowInspector()
+        {
+            rowInspector.Children.Clear();
+            if (current is not { } relation)
+            {
+                rowInspector.Children.Add(InspectorHeading("Row", "Nothing selected", "Open a table, then select a row to see each value here."));
+                return;
+            }
+            if (selected != 0 || tableGrid.Selected is not { } row)
+            {
+                rowInspector.Children.Add(InspectorHeading(relation.Kind is "v" or "m" ? "View" : "Table", relation.Name, $"{relation.Schema} · {currentColumns.Count(c => c.Readable)} columns"));
+                var columnsShown = currentColumns.Where(c => c.Readable).Take(24).ToList();
+                for (int i = 0; i < columnsShown.Count; i++)
+                    rowInspector.Children.Add(Fact(columnsShown[i].Name, columnsShown[i].Type + (keys.Contains(columnsShown[i].Name) ? " · primary key" : "") + (columnsShown[i].Nullable ? "" : " · not null"), mono: true, last: i == columnsShown.Count - 1));
+                return;
+            }
+            string id = keys.Count > 0 && row.Table.Columns.Contains(keys[0]) ? Convert.ToString(row[keys[0]]) ?? "" : "";
+            rowInspector.Children.Add(InspectorHeading("Row", id.Length > 0 ? $"{relation.Name} {id}" : relation.Name, $"Selected from {tableGrid.Table?.Rows.Count ?? 0:N0} rows"));
+            var columns = row.Table.Columns.Cast<System.Data.DataColumn>().Take(40).ToList();
+            for (int i = 0; i < columns.Count; i++)
+            {
+                var info = currentColumns.FirstOrDefault(c => c.Name == columns[i].ColumnName);
+                string type = info?.Type ?? "";
+                var link = foreignKeys.FirstOrDefault(k => k.SourceSchema == relation.Schema && k.SourceTable == relation.Name && k.SourceColumns.Contains(columns[i].ColumnName));
+                if (link is not null) type = "→ " + link.TargetTable + "." + string.Join(", ", link.TargetColumns);
+                var value = row[columns[i]] == DBNull.Value ? "NULL" : Convert.ToString(row[columns[i]]) ?? "";
+                bool mono = info?.Type is { } t && (t.Contains("int") || t.Contains("numeric") || t.Contains("date") || t.Contains("time") || t.Contains("uuid") || t is "real" or "double precision");
+                rowInspector.Children.Add(Fact(columns[i].ColumnName + (type.Length > 0 ? " · " + type : ""), value, mono, i == columns.Count - 1));
+            }
+            var actions = new WrapRow([
+                Button("Copy as JSON", (_, _) => CopyRow(row)),
+                Button("Follow foreign key", async (_, _) => await OpenReferenceDrafts(row))
+            ]) { Margin = new Thickness(0, 10, 0, 0) };
+            rowInspector.Children.Add(actions);
+        }
+        inspectors["Table"] = rowInspector;
+
         // ---- Size and maintenance facts for the open table, straight from the catalog ----
-        // The strip gives way in a short window so the rows keep usable room; arrange() decides whether it fits.
-        void ShowFacts() => factsHost.Visibility = factsReady && roomForFacts && selected != overviewIndex ? Visibility.Visible : Visibility.Collapsed;
+        void ShowFacts() { }
         void SetOverviewMessage(string message) => overviewContent.Content = new Border
         {
             Padding = new Thickness(16),
@@ -274,9 +287,7 @@ public sealed partial class MainWindow
             factsLoad?.Cancel(); factsLoad?.Dispose(); factsLoad = new();
             var ct = factsLoad.Token;
             var relation = current; var active = db;
-            factsReady = false;
-            factsHost.Content = null;
-            ShowFacts();
+            sizeNote = "";
             if (relation is null || active is null) { SetOverviewMessage("Open a relation to see its overview."); return; }
             if (relation.Kind is "v" or "f")
             {
@@ -314,8 +325,8 @@ public sealed partial class MainWindow
                     Eyebrow("Rows and maintenance"), StatStrip(maintenance));
                 details.Padding = new Thickness(16);
                 overviewContent.Content = details;
-                factsHost.Content = StatStrip([.. storage, maintenance[0]]);
-                factsReady = true; ShowFacts();
+                sizeNote = facts.TotalSize;
+                RenderHeader();
             }
             // The strip is supplementary: a role that may not read the statistics still browses the table.
             catch
@@ -325,44 +336,19 @@ public sealed partial class MainWindow
             }
         }
 
-        var body = new Grid { RowSpacing = 10 };
-        body.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        body.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        body.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
-        body.Children.Add(header);
-        Grid.SetRow(factsHost, 1); body.Children.Add(factsHost);
-        Grid.SetRow(work, 2); body.Children.Add(work);
-        var layout = new Grid { ColumnSpacing = 16 };
+        var layout = new Grid { RowSpacing = 16 };
+        layout.RowDefinitions.Add(new() { Height = GridLength.Auto });
         layout.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
         layout.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        layout.ColumnDefinitions.Add(new() { Width = new GridLength(240) });
-        layout.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-        layout.Children.Add(explorer);
-        Grid.SetColumn(body, 1); layout.Children.Add(body);
-        Grid.SetRow(stagingBand, 1); Grid.SetColumnSpan(stagingBand, 2); layout.Children.Add(stagingBand);
-
-        arrange = () =>
-        {
-            // Under 760 px the explorer and the table take turns instead of sharing the width.
-            bool compact = layout.ActualWidth < 760;
-            roomForFacts = layout.ActualHeight <= 0 || layout.ActualHeight >= 620; ShowFacts();
-            layout.ColumnDefinitions[0].Width = browsing && !compact ? new GridLength(240) : new GridLength(0);
-            layout.ColumnSpacing = browsing && !compact ? 16 : 0;
-            Grid.SetColumn(explorer, compact ? 1 : 0);
-            explorer.Visibility = browsing ? Visibility.Visible : Visibility.Collapsed;
-            body.Visibility = compact && browsing ? Visibility.Collapsed : Visibility.Visible;
-            back.Visibility = compact && current != null ? Visibility.Visible : Visibility.Collapsed;
-            ((TextBlock)((StackPanel)browse.Content).Children[1]).Text = browsing ? "Hide table list" : "Show table list";
-            // The accessible name matches the visible label, so speech users can say what they see.
-            AutomationProperties.SetName(browse, browsing ? "Hide table list" : "Show table list");
-        };
-        layout.SizeChanged += (_, _) => arrange();
+        layout.Children.Add(header.Root);
+        Grid.SetRow(work, 1); layout.Children.Add(work);
+        Grid.SetRow(stagingBand, 2); layout.Children.Add(stagingBand);
 
         for (int i = 0; i < modes.Length; i++)
         {
             int index = i;
             var shortcut = new KeyboardAccelerator { Key = (VirtualKey)((int)VirtualKey.Number1 + i), Modifiers = VirtualKeyModifiers.Menu, ScopeOwner = layout };
-            shortcut.Invoked += (_, e) => { if (current == null) return; browsing = false; Select(index); arrange(); views.FocusSelector(); e.Handled = true; };
+            shortcut.Invoked += (_, e) => { if (current == null) return; Select(index); views.FocusSelector(); e.Handled = true; };
             layout.KeyboardAccelerators.Add(shortcut);
         }
 
@@ -373,20 +359,21 @@ public sealed partial class MainWindow
             string? key = current?.Qualified;
             if (key != opened) selected = 0;
             opened = key;
-            // With nothing open the list is the only way forward, so it comes back.
-            if (current == null) browsing = true;
-            // A narrow window shows either the list or the table, so opening a table switches to it.
-            else if (layout.ActualWidth < 760) browsing = false;
-            RenderHeader(); Select(selected); arrange(); _ = LoadFacts();
+            tableGrid.ColumnTypes = name => currentColumns.FirstOrDefault(c => c.Name == name) is { } column
+                ? column.Type + (keys.Contains(name) ? " · PK" : foreignKeys.Any(k => k.SourceSchema == current?.Schema && k.SourceTable == current?.Name && k.SourceColumns.Contains(name)) ? " · FK" : "")
+                : null;
+            RenderHeader(); Select(selected); _ = LoadFacts(); RenderRowInspector(); RenderPostgresSidebar(); RenderTabs();
         };
-        selectTableView = index => { browsing = false; Select(index); arrange(); };
+        selectTableView = index => { Select(index); };
         restoreTableSection = saved =>
         {
             int index = Array.FindIndex(modes, mode => mode.Label == saved);
             selectTableView?.Invoke(Math.Max(0, index));
         };
-        refreshTableChrome = () => { RenderHeader(); RenderStaging(); };
+        refreshTableChrome = () => { RenderHeader(); RenderStaging(); RenderRowInspector(); };
         tableGrid.SelectionChanged += RenderStaging;
+        tableGrid.SelectionChanged += RenderRowInspector;
+        views.SelectionChanged += (_, _) => RenderRowInspector();
         void OnEditModeChanged(object sender, RoutedEventArgs args)
         {
             tableGrid.ClearSelection();
@@ -395,7 +382,7 @@ public sealed partial class MainWindow
         enableRowEdits.Checked += OnEditModeChanged;
         enableRowEdits.Unchecked += OnEditModeChanged;
         tableGrid.ViewChanged += RenderStaging;
-        RenderHeader(); Select(0);
+        RenderHeader(); Select(0); RenderRowInspector();
         return layout;
     }
 }

@@ -19,7 +19,7 @@ public sealed class ChartView : Grid
     readonly TextBox title = new() { Header = "Title", Width = 180, MaxLength = 100 }, unit = new() { Header = "Unit", Width = 90, MaxLength = 24 };
     readonly CheckBox legend = new() { Content = "Legend", IsChecked = true };
     readonly StackPanel measures = new() { Orientation = Orientation.Horizontal, Spacing = 12 }, toggles = new() { Orientation = Orientation.Horizontal, Spacing = 10 };
-    readonly Canvas plot = new() { Width = 1000, Height = 500, Background = Brush("#17212d") };
+    readonly Canvas plot = new() { Width = 1000, Height = 500, Background = Brush("#16241F") };
     readonly TextBlock caption = BrandUi.MutedText("", 12);
     readonly ScrollViewer scroll;
     readonly ScrollViewer toolbarSurface;
@@ -59,7 +59,9 @@ public sealed class ChartView : Grid
         ToolTipService.SetToolTip(svg, "Save the chart as an SVG file");
         ToolTipService.SetToolTip(rows, "Go to the result rows this chart is drawn from");
         var toolbar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(12, 8, 12, 8) };
-        foreach (var c in new Control[] { kind, configure, png, svg, rows, zoom }) toolbar.Children.Add(c);
+        // Chart type and the two exports first, as one row; the settings, rows and zoom follow.
+        foreach (var c in new Control[] { kind, png, svg, configure, rows, zoom }) toolbar.Children.Add(c);
+        toolbar.Margin = new Thickness(0, 4, 0, 10);
         toolbarSurface=new ScrollViewer { Content = toolbar, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled };Children.Add(toolbarSurface);
         settings.Children.Add(new TextBlock { Text = "Visible series", Margin = new Thickness(0, 6, 0, 0) });
         settings.Children.Add(new ScrollViewer { Content = toggles, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled });
@@ -142,10 +144,11 @@ public sealed class ChartView : Grid
             var toggle = new CheckBox { Content = series.Name, IsChecked = !hidden.Contains(series.Name) };
             toggle.Checked += (_, _) => { hidden.Remove(series.Name); Draw(); }; toggle.Unchecked += (_, _) => { hidden.Add(series.Name); Draw(); }; toggles.Children.Add(toggle);
         }
-        caption.Text = $"Result {Definition.ResultSet + 1} · {Dataset.Rows:N0} visible / {loadedRows:N0} loaded rows · loaded rows only" +
+        caption.Text = $"Result {Definition.ResultSet + 1} · {Dataset.Rows:N0} visible of {loadedRows:N0} loaded rows" +
             (truncated ? " · Query display cap reached: totals may be incomplete" : "") +
-            (Dataset.Skipped > 0 ? $" · {Dataset.Skipped} nonnumeric values skipped" : "") + " · NULL measures are gaps; NULL X omitted · Count counts rows" +
+            (Dataset.Skipped > 0 ? $" · {Dataset.Skipped} nonnumeric values skipped" : "") +
             (Dataset.Valid ? "" : " · " + Dataset.Message);
+        ToolTipService.SetToolTip(caption, "Charts use the loaded rows only. NULL measures are gaps; NULL X is omitted; Count counts rows.");
     }
     async Task Export(bool svg)
     {

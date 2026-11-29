@@ -2,12 +2,13 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Shapes;
 
 namespace DbCowboy;
 
 /// <summary>
-/// The navigation list, the status strip under every page, and the session log the strip opens.
-/// The log is kept in memory for this run of the app only.
+/// The status bar under every page (live state, the latest operation, engine and TLS, read-only state, Cancel)
+/// and the session log it opens. The log is kept in memory for this run of the app only.
 /// </summary>
 public sealed partial class MainWindow
 {
@@ -16,18 +17,21 @@ public sealed partial class MainWindow
     string currentRoute = "Home";
     readonly List<SessionEvent> sessionEvents = [];
     readonly ListView sessionEventList = new() { SelectionMode = ListViewSelectionMode.Single };
-    readonly TextBlock stripStatus = Text("Ready · no active operation", 12);
+    readonly TextBlock stripStatus = Text("Ready", 12);
+    readonly TextBlock stripState = Text("Not connected", 12), stripEngine = Text("", 12), stripMode = Text("", 12), stripElapsed = Text("", 12);
+    readonly Ellipse trayDot = new() { Width = 7, Height = 7, VerticalAlignment = VerticalAlignment.Center };
     readonly DispatcherTimer stripClock = new() { Interval = TimeSpan.FromSeconds(1) };
     DateTimeOffset? operationStarted;
     Action? refreshSessionEvents;
     Action? openSessionLog;
+    Button? stripCancel;
 
-    /// <summary>The system highlight colour in high contrast, the brand copper otherwise.</summary>
+    /// <summary>The system highlight colour in high contrast, the copper accent otherwise.</summary>
     static SolidColorBrush SystemAccent() => new(new Windows.UI.ViewManagement.AccessibilitySettings().HighContrast
         ? new Windows.UI.ViewManagement.UISettings().UIElementColor(Windows.UI.ViewManagement.UIElementType.Highlight)
-        : Windows.UI.Color.FromArgb(255, 181, 93, 50));
+        : Trail.Light.Accent);
 
-    /// <summary>Adds a line to the session log and shows it in the strip. Repeats of the latest line are skipped.</summary>
+    /// <summary>Adds a line to the session log and shows it in the status bar. Repeats of the latest line are skipped.</summary>
     void LogEvent(string message)
     {
         if (string.IsNullOrWhiteSpace(message) || sessionEvents.LastOrDefault()?.Message == message) return;
@@ -93,93 +97,134 @@ public sealed partial class MainWindow
         Grid.SetRow(sessionEventList, 1); drawerLayout.Children.Add(sessionEventList);
         Grid.SetRow(drawerEmpty, 1); drawerLayout.Children.Add(drawerEmpty);
         var drawer = Surface(drawerLayout, 14);
-        drawer.Visibility = Visibility.Collapsed; drawer.Margin = new Thickness(20, 0, 20, 10); drawer.Height = 250;
+        drawer.Visibility = Visibility.Collapsed; drawer.Margin = new Thickness(16, 0, 16, 10); drawer.Height = 250;
         openSessionLog = () => { drawer.Visibility = Visibility.Visible; search.Focus(FocusState.Programmatic); };
         root.SizeChanged += (_, _) => drawer.Height = Math.Clamp(root.ActualHeight * .27, 170, 290);
 
-        // ---- The strip: log toggle, live-state dot and status line, elapsed time, cancel ----
-        var toggle = Button("Activity", (_, _) => drawer.Visibility = drawer.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible);
-        SetTrayToggle(toggle, false);
-        var cancelActive = Button("Cancel active", (_, _) => operation?.Cancel());
-        cancelActive.Visibility = Visibility.Collapsed;
-        ToolTipService.SetToolTip(cancelActive, "Cancel the running operation (Esc)");
-        var elapsed = Muted("", 12);
-        elapsed.VerticalAlignment = VerticalAlignment.Center;
-        stripStatus.MaxLines = 1; stripStatus.TextTrimming = TextTrimming.CharacterEllipsis; stripStatus.VerticalAlignment = VerticalAlignment.Center;
+        // ---- The bar: dot and state, latest operation · elapsed, Cancel · engine and TLS, read-only, log ----
+        TextButton(out var log, "Session log", () => drawer.Visibility = drawer.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible);
+        ToolTipService.SetToolTip(log, "Show or hide what the app has done this session");
+        TextButton(out stripCancel, "Cancel", () => RouteOperation(currentRoute)?.Cancel());
+        stripCancel.Visibility = Visibility.Collapsed;
+        ToolTipService.SetToolTip(stripCancel, "Cancel the running operation (Esc)");
+        foreach (var label in new[] { stripStatus, stripState, stripEngine, stripMode, stripElapsed })
+        {
+            label.FontSize = 12; label.MaxLines = 1; label.TextWrapping = TextWrapping.NoWrap; label.TextTrimming = TextTrimming.CharacterEllipsis; label.VerticalAlignment = VerticalAlignment.Center;
+            Themed(label, (l, dark) => { if (HighContrast) l.ClearValue(TextBlock.ForegroundProperty); else l.Foreground = new SolidColorBrush(Trail.Of(dark).Ink2); });
+        }
         AutomationProperties.SetLiveSetting(stripStatus, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
-        var statusLine = TrayStatus(stripStatus);
-        var controls = Row(elapsed, cancelActive);
-        var strip = new Grid { ColumnSpacing = 12, Padding = new Thickness(20, 4, 20, 4), MinHeight = 40 };
-        strip.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        strip.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-        strip.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        strip.Children.Add(toggle);
-        Grid.SetColumn(statusLine, 1); strip.Children.Add(statusLine);
-        Grid.SetColumn(controls, 2); strip.Children.Add(controls);
+        AutomationProperties.SetAccessibilityView(trayDot, Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw);
+        var state = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+        state.Children.Add(trayDot); state.Children.Add(stripState);
+        var bar = new Grid { ColumnSpacing = 16, Padding = new Thickness(16, 0, 8, 0), Height = 30 };
+        foreach (var width in new[] { GridLength.Auto, new GridLength(1, GridUnitType.Star), GridLength.Auto, GridLength.Auto, GridLength.Auto, GridLength.Auto, GridLength.Auto })
+            bar.ColumnDefinitions.Add(new() { Width = width });
+        bar.Children.Add(state);
+        UIElement[] cells = [stripStatus, stripElapsed, stripCancel, stripEngine, stripMode, log];
+        for (int i = 0; i < cells.Length; i++) { Grid.SetColumn((FrameworkElement)cells[i], i + 1); bar.Children.Add(cells[i]); }
+        var chrome = Themed(new Border { Child = bar, BorderThickness = new Thickness(0, 1, 0, 0) }, (b, dark) =>
+        {
+            if (HighContrast) { b.ClearValue(Border.BackgroundProperty); b.BorderBrush = SystemText(); return; }
+            b.Background = new SolidColorBrush(Trail.Of(dark).Sunk); b.BorderBrush = BrandUi.LineBrush(dark);
+        });
 
         stripClock.Tick += (_, _) =>
         {
-            bool active = operation != null;
-            cancelActive.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
+            bool active = RouteOperation(currentRoute) is not null;
+            stripCancel.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
             UpdateTrayDot(active);
             if (active)
             {
                 operationStarted ??= DateTimeOffset.Now;
-                elapsed.Text = "Running · " + (DateTimeOffset.Now - operationStarted.Value).ToString(@"mm\:ss");
+                stripElapsed.Text = "Running · " + (DateTimeOffset.Now - operationStarted.Value).ToString(@"mm\:ss");
             }
             else
             {
-                if (operationStarted != null) elapsed.Text = "Last operation · " + (DateTimeOffset.Now - operationStarted.Value).ToString(@"mm\:ss");
+                if (operationStarted != null) stripElapsed.Text = "";
                 operationStarted = null;
             }
-            SetTrayToggle(toggle, drawer.Visibility == Visibility.Visible);
         };
         root.Loaded += (_, _) => stripClock.Start();
         Closed += (_, _) => stripClock.Stop();
         // Every status message the pages write becomes a log line.
         status.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => LogEvent(status.Text));
         refreshSessionEvents();
-        return Stack(TrayChrome(strip), drawer);
+        var stack = new StackPanel();
+        stack.Children.Add(drawer); stack.Children.Add(chrome);
+        return stack;
     }
 
-    /// <summary>The pages every database has: Home and Connections, SQL, Tables and Extensions, then Activity and the two shell commands in the footer.</summary>
-    void BuildNavigation()
+    /// <summary>A small text button for the status bar.</summary>
+    static void TextButton(out Button button, string text, Action click)
     {
-        void Add(string key, string label, Symbol icon, bool footer = false)
+        button = new Button { Content = text, FontSize = 12, Padding = new Thickness(8, 2, 8, 3), MinHeight = 22, BorderThickness = new Thickness(0), VerticalAlignment = VerticalAlignment.Center };
+        var target = button;
+        target.Click += (_, _) => click();
+        Themed(target, (b, dark) =>
         {
-            var item = new NavigationViewItem { Content = label, Tag = key, Icon = new SymbolIcon(icon), Height = 36, MinHeight = 36, FontSize = 15 };
-            if (footer) nav.FooterMenuItems.Add(item); else nav.MenuItems.Add(item);
+            if (HighContrast) { b.Resources.Remove("ButtonBackground"); b.ClearValue(Control.BackgroundProperty); return; }
+            var t = Trail.Of(dark);
+            BrandUi.SetBrush(b.Resources, "ButtonBackground", Microsoft.UI.Colors.Transparent);
+            BrandUi.SetBrush(b.Resources, "ButtonBackgroundPointerOver", t.Hover);
+            b.Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+            b.Foreground = new SolidColorBrush(t.Ink2);
+        });
+    }
+
+    /// <summary>Copper while something runs, teal while connected and idle, grey when there is no session.</summary>
+    void UpdateTrayDot(bool active)
+    {
+        bool dark = root.ActualTheme == ElementTheme.Dark;
+        bool connected = EngineOf(currentRoute) is { } engine ? EngineConnected(engine) : db != null;
+        if (HighContrast) { trayDot.Fill = SystemAccent(); return; }
+        var t = Trail.Of(dark);
+        trayDot.Fill = new SolidColorBrush(active ? t.Accent : connected ? t.Ok : t.Strong);
+    }
+
+    /// <summary>The status bar's fixed facts for the current route.</summary>
+    void RenderStatusBar()
+    {
+        bool active = RouteOperation(currentRoute) is not null;
+        if (EngineOf(currentRoute) is { } engine)
+        {
+            bool live = EngineConnected(engine);
+            stripState.Text = live ? "Connected" : "Not connected";
+            stripEngine.Text = live ? EngineProduct(engine) + " · " + (EngineIdentity(engine) ?? "") : EngineName(engine);
+            stripMode.Text = "Read-only";
         }
-        // Route keys are internal and stable ("Query" and "Table" predate the labels shown here).
-        Add("Home", "Home", Symbol.Home); Add("Connections", "Connections", Symbol.Contact);
-        nav.MenuItems.Add(new NavigationViewItemHeader { Content = "DATABASE" });
-        Add("Query", "SQL", Symbol.Edit); Add("Table", "Tables", Symbol.List); Add("Extensions", "Extensions", Symbol.AllApps);
-        Add(MongoRoute, "MongoDB", Symbol.Library);
-        Add(RedisRoute, "Redis", Symbol.Tag);
-        Add(SqliteRoute, "SQLite", Symbol.OpenFile);
-        Add(MySqlRoute, "MySQL and MariaDB", Symbol.List);
-        Add(ArangoRoute, "ArangoDB", Symbol.Map);
-        Add(CqlRoute, "Cassandra and ScyllaDB", Symbol.ThreeBars);
-        // Pages that depend on an installed extension are added by RebuildDatabaseNavigation.
-        Add("Activity", "Activity", Symbol.Clock, true);
-        AddShellFooterCommands();
+        else if (currentRoute is "Home" or "Connections")
+        {
+            int live = (db is null ? 0 : 1) + EngineConnections.Engines.Count(EngineConnected);
+            stripState.Text = live == 0 ? "Not connected" : live == 1 ? "1 connection open" : $"{live} connections open";
+            stripEngine.Text = "";
+            stripMode.Text = "";
+        }
+        else
+        {
+            stripState.Text = connectingProfile != null ? "Connecting…" : db != null ? "Connected" : "Not connected";
+            stripEngine.Text = db is { } live
+                ? $"PostgreSQL{(pgVersion.Length > 0 ? " " + pgVersion : "")} · TLS {(live.Profile.Ssl == "Disable" ? "off" : live.Profile.Ssl)}" + (live.Profile.Ssh ? " · over SSH" : "")
+                : "PostgreSQL";
+            stripMode.Text = db is null ? "" : PostgresEditing ? "Editing on" : "Read-only";
+        }
+        stripEngine.Visibility = stripEngine.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        stripMode.Visibility = stripMode.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        UpdateTrayDot(active);
     }
 
     /// <summary>Keeps the window-level accent and text brushes on the brand colours; high contrast clears them.</summary>
     void ApplyAccentTheme()
     {
-        string[] keys = ["AccentFillColorDefaultBrush", "AccentFillColorSecondaryBrush", "AccentFillColorTertiaryBrush", "NavigationViewSelectionIndicatorForeground", "ToggleButtonBackgroundChecked", "ToggleButtonBackgroundCheckedPointerOver", "ToggleButtonBackgroundCheckedPressed", "TextFillColorPrimaryBrush"];
+        string[] keys = ["AccentFillColorDefaultBrush", "AccentFillColorSecondaryBrush", "AccentFillColorTertiaryBrush", "ToggleButtonBackgroundChecked", "ToggleButtonBackgroundCheckedPointerOver", "ToggleButtonBackgroundCheckedPressed", "TextFillColorPrimaryBrush"];
         if (HighContrast) { foreach (var key in keys) root.Resources.Remove(key); return; }
         bool dark = root.ActualTheme == ElementTheme.Dark;
-        var palette = BrandUi.Palette(dark);
-        var accent = SurveyPalette.Color(palette.Accent);
-        var ink = SurveyPalette.Color(palette.Ink);
+        var t = Trail.Of(dark);
         foreach (var key in keys)
         {
-            var color = key == "TextFillColorPrimaryBrush" ? ink : accent;
+            var color = key == "TextFillColorPrimaryBrush" ? t.Ink : t.Accent;
             // Mounted controls hold the brush, so its colour is changed in place.
             if (root.Resources.TryGetValue(key, out var prior) && prior is SolidColorBrush brush) brush.Color = color;
-            else root.Resources[key] = new SolidColorBrush(color);
+            else BrandUi.SetBrush(root.Resources, key, color);
         }
     }
 }

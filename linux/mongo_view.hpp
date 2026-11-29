@@ -32,6 +32,7 @@ class MongoView : public EnginePage {
     GtkWidget *connect{}, *disconnect{}, *refresh{}, *execute{}, *copy{}, *cancel{}, *mode{}, *query{}, *queryLabel{};
     GtkWidget *queryEditor{}, *resultHeading{};
     GtkWidget *objectSearch{}, *catalogEmpty{}, *catalogEmptyCard{};
+    GtkWidget *documentTitle{}, *documentFacts{};
     std::string objectFilter;
     std::string filterDraft = "{}", pipelineDraft = "[]";
     guint queryMode = 0;
@@ -321,39 +322,168 @@ class MongoView : public EnginePage {
     void showDocuments(MongoWorkspace::Preview rows) {
         preview = std::move(rows);
         while (auto child = gtk_widget_get_first_child(documents)) gtk_list_box_remove(GTK_LIST_BOX(documents), child);
-        for (const auto& document : preview.documents) gtk_list_box_append(GTK_LIST_BOX(documents), label(document.title));
+        for (const auto& document : preview.documents) gtk_list_box_append(GTK_LIST_BOX(documents), documentCard(document));
         if (!preview.documents.empty())
             gtk_list_box_select_row(GTK_LIST_BOX(documents), gtk_list_box_get_row_at_index(GTK_LIST_BOX(documents), 0));
         showDetails();
     }
 
-    static void fields(GtkWidget* parent, const std::vector<MongoWorkspace::ViewField>& values) {
-        for (const auto& value : values) {
-            auto heading = value.name + (value.type.empty() ? "" : " · " + value.type);
-            if (value.children.empty()) {
-                auto item = label(heading + (value.value.empty() ? "" : " · " + value.value));
-                gtk_label_set_wrap(GTK_LABEL(item), true);
-                gtk_label_set_selectable(GTK_LABEL(item), true);
-                gtk_box_append(GTK_BOX(parent), item);
-            } else {
-                auto branch = gtk_expander_new(heading.c_str());
-                auto children = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
-                gtk_widget_set_margin_start(children, 14);
-                fields(children, value.children);
-                gtk_expander_set_child(GTK_EXPANDER(branch), children);
-                gtk_box_append(GTK_BOX(parent), branch);
-            }
+    // Canonical Extended JSON scalars, shortened for reading: {"$numberInt": "4"} -> 4, {"$oid": "…"} -> ObjectId("…").
+    static std::string displayValue(const std::string& type, const std::string& value) {
+        if (!value.starts_with("{") || value.find("\"$") == std::string::npos) return value;
+        const auto close = value.rfind('"');
+        const auto open = close == std::string::npos || close == 0 ? std::string::npos : value.rfind('"', close - 1);
+        if (open == std::string::npos) return value;
+        const auto inner = value.substr(open + 1, close - open - 1);
+        if (type == "ObjectId") return "ObjectId(\"" + inner + "\")";
+        if (type == "Int32" || type == "Int64" || type == "Double" || type == "Decimal128") return inner;
+        return value;
+    }
+
+    static const char* valueTone(const std::string& type) {
+        if (type == "String") return "value-string";
+        if (type == "Int32" || type == "Int64" || type == "Double" || type == "Decimal128" || type == "Boolean") return "value-number";
+        if (type == "ObjectId" || type == "Date" || type == "Timestamp") return "value-object";
+        return "value-plain";
+    }
+
+    // One row of the typed field tree: key, value coloured by type, and the type as a tag on the right.
+    static GtkWidget* fieldRow(const MongoWorkspace::ViewField& value, const std::string& shown, int depth) {
+        auto row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+        gtk_widget_add_css_class(row, "field-row");
+        gtk_widget_set_margin_start(row, depth * 24);
+        auto key = label(value.name);
+        gtk_widget_add_css_class(key, "field-key");
+        gtk_box_append(GTK_BOX(row), key);
+        auto text = label(shown);
+        gtk_widget_add_css_class(text, valueTone(value.type));
+        gtk_label_set_ellipsize(GTK_LABEL(text), PANGO_ELLIPSIZE_END);
+        gtk_label_set_selectable(GTK_LABEL(text), true);
+        gtk_widget_set_hexpand(text, true);
+        gtk_box_append(GTK_BOX(row), text);
+        if (!value.type.empty()) {
+            auto tag = gtk_label_new(value.type.c_str());
+            gtk_widget_add_css_class(tag, "type-tag");
+            gtk_widget_set_valign(tag, GTK_ALIGN_CENTER);
+            gtk_box_append(GTK_BOX(row), tag);
         }
+        return row;
+    }
+
+    static void fields(GtkWidget* parent, const std::vector<MongoWorkspace::ViewField>& values, int depth) {
+        for (const auto& value : values) {
+            if (value.children.empty()) {
+                gtk_box_append(GTK_BOX(parent), fieldRow(value, displayValue(value.type, value.value), depth));
+                continue;
+            }
+            const auto count = std::to_string(value.children.size());
+            const auto summary = value.type == "Array" ? "[" + count + " items]" : "{" + count + " fields}";
+            auto branch = gtk_expander_new(nullptr);
+            gtk_widget_add_css_class(branch, "field-branch");
+            gtk_expander_set_label_widget(GTK_EXPANDER(branch), fieldRow(value, summary, 0));
+            gtk_widget_set_margin_start(branch, depth * 24);
+            auto children = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+            fields(children, value.children, 1);
+            gtk_expander_set_child(GTK_EXPANDER(branch), children);
+            gtk_expander_set_expanded(GTK_EXPANDER(branch), value.type != "Array");
+            gtk_box_append(GTK_BOX(parent), branch);
+        }
+    }
+
+    // How a document reads in the list and the inspector: its _id, a title from its first values, and a summary.
+    struct Summary { std::string id, title, summary; };
+    static Summary summarize(const MongoWorkspace::Document& document) {
+        Summary result;
+        std::vector<std::string> values;
+        try {
+            for (const auto& value : MongoWorkspace::inspect(document.json)) {
+                if (value.name == "_id") { result.id = value.children.empty() ? displayValue(value.type, value.value) : value.type; continue; }
+                if (!value.children.empty()) {
+                    // A nested object's first scalar ("destination.city") reads well in a title.
+                    for (const auto& child : value.children)
+                        if (child.children.empty() && child.type == "String") { values.push_back(displayValue(child.type, child.value)); break; }
+                    continue;
+                }
+                values.push_back(displayValue(value.type, value.value));
+            }
+        } catch (const std::exception&) {}
+        for (auto& text : values)
+            if (text.size() >= 2 && text.front() == '"' && text.back() == '"') text = text.substr(1, text.size() - 2);
+        if (result.id.starts_with("ObjectId(\"")) result.id = result.id.substr(10, result.id.size() - 12);
+        const auto cleanTitle = displayValue("ObjectId", document.title);
+        result.title = document.title;
+        if (cleanTitle.starts_with("ObjectId(") || document.title.find("\"$") != std::string::npos) {
+            result.title.clear();
+            for (size_t index = 0; index < values.size() && index < 2; ++index) result.title += (index ? " · " : "") + values[index];
+            if (result.title.empty()) result.title = result.id;
+        }
+        for (size_t index = 2; index < values.size() && index < 4; ++index) result.summary += (index > 2 ? " · " : "") + values[index];
+        return result;
+    }
+
+    // A document card for the list: its _id (mono), its title and a short summary of the next values.
+    static GtkWidget* documentCard(const MongoWorkspace::Document& document) {
+        auto card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
+        gtk_widget_add_css_class(card, "document-card");
+        const auto [id, heading, summary] = summarize(document);
+        auto identifier = label(id.empty() ? "No _id" : id);
+        gtk_widget_add_css_class(identifier, "document-id");
+        gtk_label_set_ellipsize(GTK_LABEL(identifier), PANGO_ELLIPSIZE_END);
+        auto title = label(heading);
+        gtk_widget_add_css_class(title, "document-title");
+        gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_END);
+        auto line = label(summary);
+        gtk_widget_add_css_class(line, "document-summary");
+        gtk_label_set_ellipsize(GTK_LABEL(line), PANGO_ELLIPSIZE_END);
+        gtk_box_append(GTK_BOX(card), identifier);
+        gtk_box_append(GTK_BOX(card), title);
+        if (!summary.empty()) gtk_box_append(GTK_BOX(card), line);
+        return card;
     }
 
     void showDetails() {
         clear(details);
+        clear(documentFacts);
         const auto selected = index(documents);
+        gtk_label_set_text(GTK_LABEL(documentTitle), "No document selected");
         if (selected >= 0 && static_cast<size_t>(selected) < preview.documents.size()) {
-            try { fields(details, MongoWorkspace::inspect(preview.documents[selected].json)); }
-            catch (const std::exception& error) { gtk_box_append(GTK_BOX(details), label(error.what())); }
+            const auto& document = preview.documents[selected];
+            gtk_label_set_text(GTK_LABEL(documentTitle), summarize(document).title.c_str());
+            try {
+                const auto values = MongoWorkspace::inspect(document.json);
+                fields(details, values, 0);
+                std::string nested, arrays;
+                for (const auto& value : values) {
+                    if (value.children.empty()) continue;
+                    auto& list = value.type == "Array" ? arrays : nested;
+                    if (!list.empty()) list += ", ";
+                    list += value.name + (value.type == "Array" ? " · " + std::to_string(value.children.size()) + " items" : "");
+                }
+                gtk_box_append(GTK_BOX(documentFacts), fact("Top-level fields", std::to_string(values.size())));
+                if (!nested.empty()) gtk_box_append(GTK_BOX(documentFacts), fact("Nested objects", nested));
+                if (!arrays.empty()) gtk_box_append(GTK_BOX(documentFacts), fact("Arrays", arrays));
+                gtk_box_append(GTK_BOX(documentFacts), fact("Size", std::to_string(document.json.size()) + " bytes as Extended JSON"));
+            } catch (const std::exception& error) { gtk_box_append(GTK_BOX(details), label(error.what())); }
         }
+        announceSource();
         controls();
+    }
+
+    // The object header: database, collection or view, and what the last read returned.
+    void announceSource() {
+        const auto selected = index(collections);
+        if (!session || selected < 0 || static_cast<size_t>(selected) >= sources.size()) {
+            announceObject({});
+            return;
+        }
+        const auto& source = sources[selected];
+        std::string meta;
+        if (!preview.documents.empty() || appliedOrder || appliedAggregation) {
+            const auto count = preview.documents.size();
+            meta = std::to_string(count) + (preview.limited ? "+" : "") +
+                (queryMode == 2 ? (count == 1 ? " index" : " indexes") : count == 1 ? " document" : " documents") + " shown";
+        }
+        announceObject({session->name(), source.name, source.view ? "View" : "Collection", meta});
     }
 
 public:
@@ -551,16 +681,8 @@ public:
     }
 
     void show() {
-        auto root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
-        for (auto setter : {gtk_widget_set_margin_start, gtk_widget_set_margin_end, gtk_widget_set_margin_top, gtk_widget_set_margin_bottom})
-            setter(root, 14);
-        auto header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
-        auto title = label("MongoDB collections");
-        gtk_widget_add_css_class(title, "title-2");
-        gtk_box_append(GTK_BOX(header), title);
+        // Connection controls; the shell shows them from the sidebar's connection menu.
         state = label("Disconnected · Read-only");
-        gtk_box_append(GTK_BOX(header), state);
-        gtk_box_append(GTK_BOX(root), header);
         auto connection = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         endpoint = gtk_password_entry_new();
         g_object_set(endpoint, "placeholder-text", "mongodb://host:27017/database", nullptr);
@@ -585,34 +707,35 @@ public:
             view->controls();
         }), this);
         gtk_widget_add_css_class(connect, "suggested-action");
-        gtk_box_append(GTK_BOX(root), connection);
+        auto area = connectionArea(state, connection);
         attachSavedConnections("mongodb", {MongoWorkspace::splitPassword, MongoWorkspace::withPassword, MongoWorkspace::signsIn},
             [this](const std::string& address) { connectAddress(address); },
-            [this] { return std::string(gtk_editable_get_text(GTK_EDITABLE(endpoint))); }, connection, header);
+            [this] { return std::string(gtk_editable_get_text(GTK_EDITABLE(endpoint))); }, connection);
         notice = label("Enter a MongoDB connection URI.");
         gtk_label_set_wrap(GTK_LABEL(notice), true);
-        gtk_box_append(GTK_BOX(root), notice);
+        gtk_box_append(GTK_BOX(area), notice);
+        adoptNotice(notice);
 
-        auto content = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
-        gtk_paned_set_position(GTK_PANED(content), 245);
-        auto explorer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-        {
-            auto section = label("Collection explorer");
-            gtk_widget_add_css_class(section, "survey-caps");
-            gtk_box_append(GTK_BOX(explorer), section);
-        }
+        // Sidebar: find, then collections and views.
+        auto explorer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+        gtk_widget_add_css_class(explorer, "sidebar-objects");
+        gtk_box_append(GTK_BOX(explorer), capsLabel("Find"));
         objectSearch = gtk_search_entry_new();
-        g_object_set(objectSearch, "placeholder-text", "Find object…", nullptr);
+        g_object_set(objectSearch, "placeholder-text", "Collections and views…", nullptr);
+        gtk_editable_set_width_chars(GTK_EDITABLE(objectSearch), 8);
+        gtk_widget_add_css_class(objectSearch, "find-field");
         gtk_box_append(GTK_BOX(explorer), objectSearch);
-        refresh = button(explorer, "Refresh", G_CALLBACK(+[](MongoView* view) { view->refreshCollections(); }), this);
         catalogEmpty = label("No matching objects.");
         gtk_label_set_wrap(GTK_LABEL(catalogEmpty), true);
-        catalogEmptyCard = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-        gtk_box_append(GTK_BOX(catalogEmptyCard), rowdyArt("07-empty-search", 44));
+        gtk_label_set_xalign(GTK_LABEL(catalogEmpty), 0.5);
+        catalogEmptyCard = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+        gtk_widget_add_css_class(catalogEmptyCard, "empty-state");
+        gtk_box_append(GTK_BOX(catalogEmptyCard), rowdyArt("07-empty-search", 96));
         gtk_box_append(GTK_BOX(catalogEmptyCard), catalogEmpty);
         gtk_widget_set_visible(catalogEmptyCard, false);
         gtk_box_append(GTK_BOX(explorer), catalogEmptyCard);
         collections = gtk_list_box_new();
+        gtk_widget_add_css_class(collections, "object-list");
         gtk_list_box_set_filter_func(GTK_LIST_BOX(collections), +[](GtkListBoxRow* row, gpointer data) -> gboolean {
             auto view = static_cast<MongoView*>(data);
             return view->matchesObject(gtk_label_get_text(GTK_LABEL(gtk_list_box_row_get_child(row))));
@@ -620,37 +743,24 @@ public:
         gtk_list_box_set_header_func(GTK_LIST_BOX(collections), +[](GtkListBoxRow* row, GtkListBoxRow* before, gpointer) {
             if (!before || isView(row) != isView(before)) {
                 if (!gtk_list_box_row_get_header(row)) {
-                    auto header = label(isView(row) ? "Views" : "Collections");
-                    gtk_widget_add_css_class(header, "heading");
+                    auto header = uppercaseLabel(label(isView(row) ? "Views" : "Collections"));
+                    gtk_widget_add_css_class(header, "caps");
+                    gtk_widget_add_css_class(header, "group-caption");
                     gtk_list_box_row_set_header(row, header);
                 }
             } else gtk_list_box_row_set_header(row, nullptr);
         }, nullptr, nullptr);
         gtk_box_append(GTK_BOX(explorer), scroll(collections, 115));
-        gtk_paned_set_start_child(GTK_PANED(content), explorer);
+        refresh = button(explorer, "Refresh collections", G_CALLBACK(+[](MongoView* view) { view->refreshCollections(); }), this);
+        gtk_widget_add_css_class(refresh, "flat");
+        sidebarRoot = explorer;
 
-        auto desk = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-        auto actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        // Content: Documents / Aggregation / Indexes / Validation, the filter row, then documents beside their fields.
+        auto desk = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+        gtk_widget_add_css_class(desk, "engine-content");
         mode = gtk_drop_down_new_from_strings(operationChoices);
         gtk_accessible_update_property(GTK_ACCESSIBLE(mode), GTK_ACCESSIBLE_PROPERTY_LABEL, "Collection view", -1);
-        // Documents / Aggregation / Indexes / Validation as a tab strip (designs/mongo.html); the drop-down holds the choice.
-        gtk_box_append(GTK_BOX(desk), dropDownTabs(mode));
-        gtk_box_append(GTK_BOX(actions), mode);
-        execute = button(actions, "Run", G_CALLBACK(+[](MongoView* view) { view->readDocuments(); }), this);
-        cancel = button(actions, "Cancel", G_CALLBACK(+[](MongoView* view) {
-            if (!view->operation) return;
-            g_cancellable_cancel(view->operation.get());
-            gtk_label_set_text(GTK_LABEL(view->notice), "Stopping MongoDB preview…");
-            view->controls();
-        }), this);
-        gtk_box_append(GTK_BOX(desk), actions);
-        orderControls = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-        gtk_box_append(GTK_BOX(orderControls), label("Document order"));
-        const char* orders[] = {"Server order", "_id ascending", "_id descending", nullptr};
-        documentOrder = gtk_drop_down_new_from_strings(orders);
-        gtk_accessible_update_property(GTK_ACCESSIBLE(documentOrder), GTK_ACCESSIBLE_PROPERTY_LABEL, "Document order", -1);
-        gtk_box_append(GTK_BOX(orderControls), documentOrder);
-        gtk_box_append(GTK_BOX(desk), orderControls);
+        gtk_box_append(GTK_BOX(desk), toolbarRow(dropDownTabs(mode), {mode}));
         stageControls = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         const char* scopes[] = {"Full pipeline", "Stage input", "Stage output", nullptr};
         scope = gtk_drop_down_new_from_strings(scopes);
@@ -666,17 +776,45 @@ public:
         gtk_box_append(GTK_BOX(desk), stageControls);
         gtk_widget_set_visible(stageControls, false);
         queryLabel = label("Extended JSON filter");
+        gtk_widget_add_css_class(queryLabel, "fact-caption");
         gtk_box_append(GTK_BOX(desk), queryLabel);
+        auto filterRow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         query = gtk_text_view_new();
         gtk_text_view_set_monospace(GTK_TEXT_VIEW(query), true);
+        gtk_widget_add_css_class(query, "query-field");
         gtk_accessible_update_property(GTK_ACCESSIBLE(query), GTK_ACCESSIBLE_PROPERTY_LABEL, "Extended JSON query", -1);
         gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(query)), "{}", -1);
-        queryEditor = scroll(query, 70);
+        queryEditor = scroll(query, 36);
+        gtk_widget_add_css_class(queryEditor, "query-frame");
+        gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(queryEditor), 120);
+        gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(queryEditor), true);
         gtk_widget_set_vexpand(queryEditor, false);
-        gtk_box_append(GTK_BOX(desk), queryEditor);
+        gtk_widget_set_hexpand(queryEditor, true);
+        gtk_box_append(GTK_BOX(filterRow), queryEditor);
+        orderControls = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        const char* orders[] = {"Server order", "_id ↑", "_id ↓", nullptr};
+        documentOrder = gtk_drop_down_new_from_strings(orders);
+        gtk_accessible_update_property(GTK_ACCESSIBLE(documentOrder), GTK_ACCESSIBLE_PROPERTY_LABEL, "Document order", -1);
+        gtk_widget_set_valign(documentOrder, GTK_ALIGN_START);
+        gtk_box_append(GTK_BOX(orderControls), documentOrder);
+        gtk_box_append(GTK_BOX(filterRow), orderControls);
+        execute = button(filterRow, "Find", G_CALLBACK(+[](MongoView* view) { view->readDocuments(); }), this);
+        gtk_widget_add_css_class(execute, "suggested-action");
+        gtk_widget_set_valign(execute, GTK_ALIGN_START);
+        cancel = button(filterRow, "Cancel", G_CALLBACK(+[](MongoView* view) {
+            if (!view->operation) return;
+            g_cancellable_cancel(view->operation.get());
+            gtk_label_set_text(GTK_LABEL(view->notice), "Stopping MongoDB preview…");
+            view->controls();
+        }), this);
+        gtk_widget_set_valign(cancel, GTK_ALIGN_START);
+        cancelButton = cancel;
+        gtk_box_append(GTK_BOX(desk), filterRow);
+        auto resultBar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         resultHeading = label("Documents");
-        gtk_box_append(GTK_BOX(desk), resultHeading);
-        documents = gtk_list_box_new();
+        gtk_widget_add_css_class(resultHeading, "fact-caption");
+        gtk_widget_set_hexpand(resultHeading, true);
+        gtk_box_append(GTK_BOX(resultBar), resultHeading);
         pager = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         previousPage = button(pager, "Previous page", G_CALLBACK(+[](MongoView* view) {
             if (!gtk_widget_get_sensitive(view->previousPage)) return;
@@ -692,28 +830,47 @@ public:
             pages.push_back(pages.back() + static_cast<int32_t>(view->preview.documents.size()));
             view->readDocuments(std::move(pages));
         }), this);
-        gtk_box_append(GTK_BOX(desk), pager);
-        gtk_box_append(GTK_BOX(desk), scroll(documents, 110));
-        auto inspector = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-        {
-            auto heading = label("Document inspector");
-            gtk_widget_add_css_class(heading, "survey-caps");
-            gtk_widget_set_hexpand(heading, true);
-            gtk_box_append(GTK_BOX(inspector), heading);
-        }
-        copy = button(inspector, "Copy Extended JSON", G_CALLBACK(+[](MongoView* view) {
+        for (auto tool : {previousPage, nextPage}) gtk_widget_add_css_class(tool, "tool");
+        gtk_box_append(GTK_BOX(resultBar), pager);
+        gtk_box_append(GTK_BOX(desk), resultBar);
+        auto split = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+        gtk_widget_add_css_class(split, "card-table");
+        gtk_widget_set_vexpand(split, true);
+        documents = gtk_list_box_new();
+        gtk_widget_add_css_class(documents, "document-list");
+        auto documentScroll = scroll(documents, 110);
+        gtk_widget_set_size_request(documentScroll, 300, -1);
+        gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(documentScroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+        gtk_widget_add_css_class(documentScroll, "document-column");
+        gtk_box_append(GTK_BOX(split), documentScroll);
+        details = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+        gtk_widget_add_css_class(details, "field-tree");
+        auto detailScroll = scroll(details, 155);
+        gtk_widget_set_hexpand(detailScroll, true);
+        gtk_box_append(GTK_BOX(split), detailScroll);
+        gtk_box_append(GTK_BOX(desk), split);
+        auto root = desk;
+
+        // Inspector: the selected document's shape, and Copy Extended JSON.
+        auto inspector = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+        gtk_box_append(GTK_BOX(inspector), capsLabel("Document"));
+        documentTitle = label("No document selected");
+        gtk_widget_add_css_class(documentTitle, "inspector-title");
+        gtk_label_set_wrap(GTK_LABEL(documentTitle), true);
+        gtk_box_append(GTK_BOX(inspector), documentTitle);
+        documentFacts = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+        gtk_box_append(GTK_BOX(inspector), documentFacts);
+        auto inspectorActions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        gtk_widget_add_css_class(inspectorActions, "inspector-actions");
+        copy = button(inspectorActions, "Copy Extended JSON", G_CALLBACK(+[](MongoView* view) {
             const auto selected = index(view->documents);
             if (selected < 0 || static_cast<size_t>(selected) >= view->preview.documents.size()) return;
             gdk_clipboard_set_text(gtk_widget_get_clipboard(GTK_WIDGET(view->window)), view->preview.documents[selected].json.c_str());
             gtk_label_set_text(GTK_LABEL(view->notice), "Copied as Extended JSON.");
         }), this);
-        gtk_box_append(GTK_BOX(desk), inspector);
-        details = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
-        gtk_box_append(GTK_BOX(desk), scroll(details, 155));
-        gtk_box_append(GTK_BOX(desk), lockedWriteActions({"Insert document", "Edit document", "Delete document"}));
-        gtk_paned_set_end_child(GTK_PANED(content), desk);
-        gtk_widget_set_vexpand(content, true);
-        gtk_box_append(GTK_BOX(root), content);
+        gtk_widget_add_css_class(copy, "tool");
+        gtk_box_append(GTK_BOX(inspector), inspectorActions);
+        inspectorRoot = inspector;
 
         g_signal_connect(mode, "notify::selected", G_CALLBACK(+[](GObject*, GParamSpec*, gpointer data) {
             auto view = static_cast<MongoView*>(data);
@@ -728,7 +885,7 @@ public:
             gtk_widget_set_visible(view->orderControls, view->queryMode == 0);
             gtk_widget_set_visible(view->queryLabel, showsQuery);
             gtk_widget_set_visible(view->queryEditor, showsQuery);
-            gtk_button_set_label(GTK_BUTTON(view->execute), validation ? "Load validation" : indexes ? "Load indexes" : "Run");
+            gtk_button_set_label(GTK_BUTTON(view->execute), validation ? "Load validation" : indexes ? "Load indexes" : aggregate ? "Run" : "Find");
             gtk_label_set_text(GTK_LABEL(view->resultHeading), validation ? "Validation" : indexes ? "Indexes" : "Documents");
             gtk_label_set_text(GTK_LABEL(view->queryLabel), aggregate ? "Extended JSON pipeline" : "Extended JSON filter");
             if (showsQuery) gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(view->query)),

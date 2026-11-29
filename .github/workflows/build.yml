@@ -472,9 +472,11 @@ jobs:
             xvfb-run -a dbus-run-session -- "$packaged/usr/bin/dbcowboy" --startup-check
           [[ "$(psql "$DBCOWBOY_TEST_URL" -X -At -v ON_ERROR_STOP=1 -f .github/fixtures/postgres-staged-cleanup.sql)" == t ]]
           dpkg-deb --contents linux/artifacts/DbCowboy-linux-amd64.deb
-          for pose in mascots/0[1-7]-*.png mascots/10-offline.png; do
-            gresource extract "$packaged/usr/bin/dbcowboy" "/com/dbcowboy/App/Rowdy/${pose##*/}" | cmp "$pose" -
+          # Every Rowdy pose the Linux edition bundles must match the source art byte for byte.
+          for pose in $(grep -o '[0-9][0-9]-[a-z-]*\.png' linux/rowdy.gresource.xml); do
+            gresource extract "$packaged/usr/bin/dbcowboy" "/com/dbcowboy/App/Rowdy/$pose" | cmp "mascots/$pose" -
           done
+          gresource extract "$packaged/usr/bin/dbcowboy" /com/dbcowboy/App/Rowdy/rowdy-review.png | cmp designs/rowdy-review.png -
       - name: Verify installed Linux package
         run: |
           set -euo pipefail

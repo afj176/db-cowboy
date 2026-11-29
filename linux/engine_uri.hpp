@@ -1,6 +1,6 @@
 #pragma once
 
-// Password splitting for saved engine connections (docs/engine-connections.md). The engine workspaces parse their
+// Password splitting for saved engine connections (README, Saved connections). The engine workspaces parse their
 // URIs with GUri (Redis, MySQL/MariaDB, ArangoDB, CQL); these helpers use the same parser in encoded mode, so the
 // stored address is exactly what the workspace would connect to, minus the secret.
 

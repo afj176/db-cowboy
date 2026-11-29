@@ -204,7 +204,7 @@ public:
 
     const std::string& name() const { return databaseName; }
 
-    // Saved connections (docs/engine-connections.md). mongodb+srv:// and multi-host seed lists are outside GUri's
+    // Saved connections (README, Saved connections). mongodb+srv:// and multi-host seed lists are outside GUri's
     // grammar, so the user information is cut textually and checked against the MongoDB driver's own parser.
     static std::pair<size_t, size_t> authority(const std::string& address) {
         if (!address.starts_with("mongodb://") && !address.starts_with("mongodb+srv://"))

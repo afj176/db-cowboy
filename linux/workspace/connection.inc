@@ -1,5 +1,5 @@
 // Members of struct Workspace (main.cpp). Included inside the struct body; not compiled on its own.
-    // docs/engine-connections.md, SSH host-key confirmation. Before any credential is sent to a bastion whose key
+    // README, Saved connections, SSH host-key confirmation. Before any credential is sent to a bastion whose key
     // is not recorded yet: trust a key the user's ~/.ssh/known_hosts already lists, otherwise fetch the key without
     // authenticating and ask. Returns true when the connection continues later (or was cancelled).
     bool settleSshHostKey(void (Workspace::*resume)()) {
@@ -20,7 +20,7 @@
                 (this->*resume)();
                 return;
             }
-            confirmSshHostKey(GTK_WINDOW(window), settings, *probe, [this, sameRoute, key = probe->key, resume](bool trusted) {
+            confirmSshHostKey(window, settings, *probe, [this, sameRoute, key = probe->key, resume](bool trusted) {
                 if (!trusted) {
                     gtk_label_set_text(GTK_LABEL(status), "SSH connection cancelled. No host key was recorded.");
                     return;
@@ -35,7 +35,7 @@
 
     // An AdwAlertDialog: inside the main window, or over the connection editor that asked. Escape, Cancel or the
     // parent going away all answer "not trusted", so a waiting worker thread always gets an answer.
-    static void confirmSshHostKey(GtkWindow* parent, const SshSettings& settings, const SshHostKeyProbe& probe,
+    static void confirmSshHostKey(GtkWidget* parent, const SshSettings& settings, const SshHostKeyProbe& probe,
                                   std::function<void(bool)> decided) {
         auto dialog = adw_alert_dialog_new("Verify the SSH server", nullptr);
         const auto endpoint = settings.user + "@" + (settings.host.find(':') != std::string::npos ? "[" + settings.host + "]" : settings.host) +
@@ -61,17 +61,17 @@
             std::unique_ptr<Decision> decision(static_cast<Decision*>(data));
             decision->answer(false);
         }, GConnectFlags{});
-        const bool shown = parent && gtk_widget_get_visible(GTK_WIDGET(parent));
-        adw_dialog_present(ADW_DIALOG(dialog), shown ? GTK_WIDGET(parent) : nullptr);
+        const bool shown = parent && gtk_widget_get_visible(parent) && gtk_widget_get_root(parent);
+        adw_dialog_present(ADW_DIALOG(dialog), shown ? parent : nullptr);
     }
 
     // The same question from a worker thread (the connection editor tests and opens on one): ask on the GTK main
     // thread and wait for the answer. The parent window is kept alive until the answer arrives.
     using HostKeyApproval = std::function<bool(const SshSettings&, const SshHostKeyProbe&)>;
-    static HostKeyApproval askOnMainThread(GtkWindow* parent) {
+    static HostKeyApproval askOnMainThread(GtkWidget* parent) {
         return [parent](const SshSettings& settings, const SshHostKeyProbe& probe) {
-            struct Question { GtkWindow* parent; SshSettings settings; SshHostKeyProbe probe; std::promise<bool> answer; };
-            auto question = new Question{GTK_WINDOW(g_object_ref(parent)), settings, probe, {}};
+            struct Question { GtkWidget* parent; SshSettings settings; SshHostKeyProbe probe; std::promise<bool> answer; };
+            auto question = new Question{GTK_WIDGET(g_object_ref(parent)), settings, probe, {}};
             auto answer = question->answer.get_future();
             g_idle_add(+[](gpointer data) -> gboolean {
                 auto question = static_cast<Question*>(data);
@@ -88,16 +88,15 @@
 
     void open() {
         if (busy || !pending.empty()) return;
-        std::string address = gtk_editable_get_text(GTK_EDITABLE(entry));
+        std::string address = addressDraft;
         if (address.empty()) return;
         if (settleSshHostKey(&Workspace::open)) return;
-        std::string entered = gtk_editable_get_text(GTK_EDITABLE(passwordEntry));
+        std::string entered = passwordDraft;
         auto selected = selectedConnection();
         const auto profile = selected && selected->address == address ? std::optional(*selected) : std::nullopt;
         const bool savedRoute = profile && profile->acceptsRoute(configuredSsh);
         if (entered.empty() && savedRoute && retryPassword.contains(profile->id)) {
             gtk_label_set_text(GTK_LABEL(status), "Enter a password to retry this connection.");
-            gtk_widget_grab_focus(passwordEntry);
             return;
         }
         if (entered.empty()) entered = sessionProfilePasswords.password(profile ? &*profile : nullptr, address, configuredSsh);
@@ -171,9 +170,15 @@
         password = std::move(prepared.credential);
         if (profile && profile->acceptsRoute(connectedSsh))
             sessionProfilePasswords.remember(password, *profile, address, connectedSsh);
-        gtk_label_set_text(GTK_LABEL(endpoint), (prepared.catalogue.connectionLabel + (tunnel ? " · SSH" : "")).c_str());
-        gtk_editable_set_text(GTK_EDITABLE(passwordEntry), "");
-        if (!profile) gtk_editable_set_text(GTK_EDITABLE(entry), "");
+        serverVersion = prepared.catalogue.serverVersion;
+        const auto version = serverVersion.substr(0, serverVersion.find_first_of(" ("));
+        gtk_label_set_text(GTK_LABEL(endpoint), ((version.empty() ? std::string("PostgreSQL") : "PostgreSQL " + version) + " · " +
+            prepared.catalogue.connectionLabel + (tunnel ? " · SSH" : "") + (connectedSsh ? "" : tlsNote(address))).c_str());
+        passwordDraft.clear();
+        if (!profile) setAddressDraft("");
+        if (passwordPrompt) adw_dialog_force_close(ADW_DIALOG(passwordPrompt));
+        tableTab.reset();
+        pgMode = PgMode::query;
         clearResults();
         gtk_check_button_set_active(GTK_CHECK_BUTTON(readOnlySQL), !reviewedWrites);
         gtk_check_button_set_active(GTK_CHECK_BUTTON(writeToggle), reviewedWrites);
@@ -188,6 +193,17 @@
         if (switched) restoreDrafts(id);
         if (!profile) lastRelation.reset();
         else resumeWorkspaceOutput();
+    }
+
+    // The status bar's TLS state for a PostgreSQL address.
+    static std::string tlsNote(const std::string& address) {
+        try {
+            const auto mode = Database::connectionFields(address).sslMode;
+            if (mode == "disable") return " · TLS off";
+            if (mode == "verify-full" || mode == "verify-ca") return " · TLS verified";
+            if (mode == "require") return " · TLS on";
+        } catch (const std::exception&) {}
+        return {};
     }
 
     static std::string rememberedSshProfile(const SavedConnection* profile, const std::string& id,
@@ -225,7 +241,7 @@
         if (!credential.empty() || rememberedId.empty()) return credential;
         auto saved = ProfilePasswords::read(rememberedId);
         if (!saved || saved->empty())
-            throw std::runtime_error("Enter a password. This profile's desktop keyring item is missing.");
+            throw std::runtime_error("Enter a password. This connection's desktop keyring item is missing.");
         return std::move(*saved);
     }
 
@@ -244,9 +260,9 @@
 
     void testConnection() {
         if (busy) return;
-        std::string address = gtk_editable_get_text(GTK_EDITABLE(entry));
+        std::string address = addressDraft;
         if (address.empty()) {
-            gtk_label_set_text(GTK_LABEL(profileNotice), "Enter a PostgreSQL connection URL.");
+            gtk_label_set_text(GTK_LABEL(profileNotice), "Choose a saved connection first.");
             return;
         }
         if (settleSshHostKey(&Workspace::testConnection)) return;
@@ -255,10 +271,10 @@
             selected->address == address ? selected->passwordKey() : "";
         std::string sshId = selected && selected->address == address ? selected->id : "";
         auto storedSshId = rememberedSshProfile(selected, sshId, configuredSsh);
-        std::string entered = gtk_editable_get_text(GTK_EDITABLE(passwordEntry));
+        std::string entered = passwordDraft;
         if (entered.empty()) entered = sessionProfilePasswords.password(selected, address, configuredSsh);
         auto transport = std::make_shared<ConnectionTransport>();
-        gtk_menu_button_popdown(GTK_MENU_BUTTON(profileSave));
+        gtk_menu_button_popdown(GTK_MENU_BUTTON(connectionMenu));
         perform(address, [storedId, storedSshId, transport, config = configuredSsh, secret = enteredSshSecret](const auto& address, const auto& entered) {
             *transport = connectTransport(address, config, secret, storedSshId);
             return Database(transport->address, profileCredential(address, entered, storedId)).query("SELECT current_user", 1);
@@ -281,12 +297,29 @@
         }
     }
 
+    // "Table", "View"… for the object header's type pill and the sidebar's group headers.
+    static const char* relationKind(const Relation& relation, bool plural = false) {
+        if (relation.kind == "v") return plural ? "Views" : "View";
+        if (relation.kind == "m") return plural ? "Materialized views" : "Materialized view";
+        if (relation.kind == "f") return plural ? "Foreign tables" : "Foreign table";
+        if (relation.kind == "p") return plural ? "Partitioned tables" : "Partitioned table";
+        return plural ? "Tables" : "Table";
+    }
+
     void insertExplorerRow(const Relation& relation, int position = -1) {
         auto row = gtk_list_box_row_new();
+        auto content = hbox(8);
+        auto icon = gtk_image_new_from_icon_name(relation.kind == "v" || relation.kind == "m" ? "view-reveal-symbolic" : "view-grid-symbolic");
+        gtk_widget_add_css_class(icon, "dim-label");
+        gtk_box_append(GTK_BOX(content), icon);
         auto name = label(relation.name);
-        pad(name, 7);
-        gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), name);
+        gtk_label_set_ellipsize(GTK_LABEL(name), PANGO_ELLIPSIZE_END);
+        gtk_label_set_max_width_chars(GTK_LABEL(name), 26);
+        gtk_box_append(GTK_BOX(content), name);
+        gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), content);
         g_object_set_data_full(G_OBJECT(row), "schema", g_strdup(relation.schema.c_str()), g_free);
+        const auto group = relation.schema + " · " + relationKind(relation, true);
+        g_object_set_data_full(G_OBJECT(row), "group", g_strdup(group.c_str()), g_free);
         const auto qualified = relation.schema + "." + relation.name;
         g_object_set_data_full(G_OBJECT(row), "qualified-name", g_strdup(qualified.c_str()), g_free);
         gtk_widget_set_tooltip_text(row, qualified.c_str());
@@ -385,8 +418,11 @@
         enteredSshSecret.clear();
         activeProduction = false;
         password.clear();
+        serverVersion.clear();
         gtk_check_button_set_active(GTK_CHECK_BUTTON(readOnlySQL), true);
-        gtk_editable_set_text(GTK_EDITABLE(passwordEntry), "");
+        passwordDraft.clear();
+        tableTab.reset();
+        pgMode = PgMode::query;
         clearResults();
         gtk_label_set_text(GTK_LABEL(endpoint), "");
         gtk_label_set_text(GTK_LABEL(title), "Connect to PostgreSQL");

@@ -16,6 +16,7 @@ public sealed partial class MainWindow
     CancellationTokenSource? sqliteOperation;
     Action? runSqliteQuery;
     Func<string, Task>? openSqlitePath;
+    Func<Task>? openSqliteFile;
 
     FrameworkElement BuildSqliteWorkspace()
     {
@@ -25,17 +26,18 @@ public sealed partial class MainWindow
         var openFile = Button("Open SQLite file…", accent: true);
         var closeFile = Button("Close file");
         var refresh = Button("Refresh schema");
-        var relations = new ListView { Height = 340, SelectionMode = ListViewSelectionMode.Single };
+        var relations = new ListView { SelectionMode = ListViewSelectionMode.Single };
         var sql = new TextBox
         {
             Header = "SQLite query", PlaceholderText = "SELECT * FROM orders LIMIT 100;",
-            FontFamily = new FontFamily("Consolas"), TextWrapping = TextWrapping.Wrap,
-            AcceptsReturn = true, MinHeight = 80, MaxHeight = 180
+            FontFamily = Trail.Mono, FontSize = 13, TextWrapping = TextWrapping.Wrap,
+            AcceptsReturn = true, MinHeight = 64, MaxHeight = 160
         };
         var output = new ResultGrid
         {
-            Height = 320, InitialTitle = "SQLite workspace", InitialMessage = "Choose a table or run a SELECT query."
+            InitialTitle = "SQLite workspace", InitialMessage = "Choose a table in the sidebar or run a SELECT query."
         };
+        var header = ObjectHeader("sqlite");
         output.Inspect += InspectCell;
         AutomationProperties.SetName(relations, "SQLite tables and views");
         var resultHeading = Text("Results", 15);
@@ -67,6 +69,11 @@ public sealed partial class MainWindow
             execute.IsEnabled = explain.IsEnabled = idle && connected && !string.IsNullOrWhiteSpace(sql.Text);
             export.IsEnabled = idle && output.Table is { Columns.Count: > 0 };
             cancel.Visibility = idle ? Visibility.Collapsed : Visibility.Visible;
+            var relation = relations.SelectedItem as SqliteWorkspace.Relation;
+            header.Set(sqliteSession is { } open ? Path.GetFileName(open.FilePath) : "", relation?.Name ?? "SQLite",
+                relation is null ? null : relation.Kind == "table" ? "Table" : char.ToUpperInvariant(relation.Kind[0]) + relation.Kind[1..],
+                relation is null ? (connected ? identity.Text : "No file open") : resultHeading.Text.Replace(relation.Name + " · ", ""));
+            RefreshShell();
         }
 
         void ResetResult()
@@ -196,7 +203,7 @@ public sealed partial class MainWindow
             sql.Text = "";
             UpdateSchema(session, schema);
             saved.Connected(session.FilePath);
-            UpdateTitleConnection();
+            RefreshShell();
         });
 
         openFile.Click += async (_, _) =>
@@ -225,7 +232,7 @@ public sealed partial class MainWindow
             identity.Text = "No file open";
             notice.Text = "Open a local SQLite database file.";
             saved.Disconnected();
-            UpdateTitleConnection();
+            RefreshShell();
             UpdateControls();
         };
         refresh.Click += async (_, _) => await Work("Refreshing SQLite schema…", async token =>
@@ -270,20 +277,27 @@ public sealed partial class MainWindow
         sql.TextChanged += (_, _) => UpdateControls();
         runSqliteQuery = async () => { if (execute.IsEnabled) await Query(false); };
         openSqlitePath = OpenPath;
-        UpdateControls();
+        openSqliteFile = () => { InvokeButton(openFile); return Task.CompletedTask; };
 
-        var workspace = new Grid { ColumnSpacing = 16 };
-        workspace.ColumnDefinitions.Add(new() { Width = new GridLength(220) });
-        workspace.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-        workspace.Children.Add(Surface(Stack(Eyebrow("Tables and views"), refresh, relations), 12));
-        var workbench = Surface(Stack(new WrapRow([rows, structure, indexes, foreignKeys, definition]), sql, Row(execute, explain, cancel), resultHeading,
-            Row(previous, next, export), output), 12);
-        Grid.SetColumn(workbench, 1);
-        workspace.Children.Add(workbench);
-        return new ScrollViewer
+        // ---- Sidebar, tabs and inspector ----
+        engineExplorers[SqliteRoute] = EngineExplorer(null, Row(refresh), SidebarGroup("Tables and views", first: true), SidebarList(relations));
+        engineObjects[SqliteRoute] = (() => (relations.SelectedItem as SqliteWorkspace.Relation)?.Name, name =>
         {
-            Content = Stack(PageHeader(Display("SQLite", 30), identity, Pill("Read-only", Tone.Good)),
-                Surface(ScrollTools(Row(saved.Picker, openFile, closeFile, integrity, saved.Save, saved.Remove, saved.Badge)), 12), notice, workspace)
-        };
+            relations.SelectedItem = (relations.ItemsSource as IEnumerable<SqliteWorkspace.Relation>)?.FirstOrDefault(r => r.Name == name);
+            return Task.CompletedTask;
+        });
+        engineDisconnect[SqliteRoute] = () => InvokeButton(closeFile);
+        inspectors[SqliteRoute] = RowInspector(output, () => (relations.SelectedItem as SqliteWorkspace.Relation)?.Name ?? "Result", "Select a row to see each value here.");
+
+        // ---- Page: file strip, object header, view switch, query, result ----
+        var strip = Surface(ScrollTools(Row(saved.Picker, openFile, closeFile, integrity, saved.Save, saved.Remove, saved.Badge)), 12);
+        engineConnectionStrips[SqliteRoute] = strip;
+        var views = SegmentedButtons(0, rows, structure, indexes, foreignKeys);
+        var modeRow = CommandRow([views], [definition, previous, next, export]);
+        var sqlCard = Surface(Stack(sql, Row(execute, explain, cancel)), 14);
+        resultHeading.Visibility = Visibility.Collapsed;
+        var layout = EnginePage(strip, header.Root, modeRow, sqlCard, notice, output);
+        UpdateControls();
+        return layout;
     }
 }

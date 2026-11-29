@@ -9,21 +9,18 @@ namespace DbCowboy;
 public sealed partial class MainWindow : Window
 {
     readonly Grid root = new() { RequestedTheme = ElementTheme.Default };
-    FrameworkElement? connectionExplorer;
-    readonly NavigationView nav = new() { IsBackButtonVisible = NavigationViewBackButtonVisible.Collapsed, IsSettingsVisible = false, PaneDisplayMode = NavigationViewPaneDisplayMode.Left, OpenPaneLength = 272 };
     readonly TextBlock status = Text("Ready · connect to Postgres", 12);
     readonly InfoBar feedback = new() { IsOpen = false, IsClosable = true };
     readonly InfoBar storageNotice = new() { IsOpen = false, IsClosable = true, Severity = InfoBarSeverity.Warning };
     readonly ComboBox connections = new() { PlaceholderText = "Choose a connection", HorizontalAlignment = HorizontalAlignment.Stretch, DisplayMemberPath = "Name" };
-    readonly TextBox filter = new() { PlaceholderText = "Find a table…" };
-    readonly TreeView tree = new() { SelectionMode = TreeViewSelectionMode.Single };
+    readonly TextBox filter = new() { PlaceholderText = "Tables, views, functions…" };
     readonly TabView queryTabs = InterfaceTabs.Apply(new TabView { IsAddTabButtonVisible = true, TabWidthMode = TabViewWidthMode.SizeToContent, CanDragTabs = true, CanReorderTabs = true, AllowDropTabs = true },TabPresentation.Document);
     readonly List<QueryTab> queries = [];
     QueryTab ActiveQuery => queryTabs.SelectedItem is TabViewItem item ? queries.First(q => q.Item == item) : queries[0];
     SqlEditor editor => ActiveQuery.Editor;
     ResultGrid results => ActiveQuery.Results;
     readonly CheckBox sqlReadOnly = new() { Content = "Read-only SQL", IsChecked = true, VerticalAlignment = VerticalAlignment.Center };
-    readonly CheckBox enableRowEdits = new() { Content = "Enable row edits", IsChecked = false, VerticalAlignment = VerticalAlignment.Center };
+    readonly CheckBox enableRowEdits = new() { Content = "Row edits", IsChecked = false, VerticalAlignment = VerticalAlignment.Center };
     Button? applyChangesButton, discardChangesButton;
     readonly ResultGrid tableGrid = new(), columnsGrid = new(), indexesGrid = new(), foreignKeysGrid = new(), activityGrid = new();
     readonly TextBlock pageSummary = Text("Open a table from the explorer", 12), changeSummary = Text("No pending changes", 12);
@@ -53,37 +50,34 @@ public sealed partial class MainWindow : Window
     static ScrollViewer ScrollTools(FrameworkElement content) => new() { Content = content, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled };
     public MainWindow()
     {
-        Title = "DB Cowboy"; SystemBackdrop = new MicaBackdrop(); Content = root;
+        Title = "DB Cowboy"; Content = root;
         // Each file loads on its own: one that cannot be read is kept as it is and never overwritten this session.
         var unreadable = new List<UnreadableFile>();
         profiles = Store.Load<List<Profile>>(Store.ConnectionsFile, unreadable) ?? [];
         history = Store.Load<List<QueryLog>>(Store.HistoryFile, unreadable) ?? [];
         workspace = Store.Load<WorkspaceState>(WorkspaceState.File, unreadable) ?? new();
         engineConnections = Store.Load<List<EngineConnection>>(EngineConnections.ConnectionsFile, unreadable) ?? [];
-        ApplyAppearance(SurveyPalette.ParsePreference(workspace.Preferences.Theme));
+        // Retired palettes (Blueprint, Canyon Clay, Midnight Transit) follow the system from now on.
+        var chosenAppearance = SurveyPalette.ParsePreference(workspace.Preferences.Theme);
+        if (workspace.Preferences.Theme is { } savedTheme && savedTheme != chosenAppearance.ToString())
+            workspace.Preferences = workspace.Preferences with { Theme = chosenAppearance.ToString() };
+        ApplyAppearance(chosenAppearance);
         Fluent.ReducedMotion = () => workspace.Preferences.ReducedMotion;
         RestorePlacement(); TrackPlacement(); Fluent.FollowContrast(root, ApplyAccentTheme);
         ApplyAccentTheme();root.ActualThemeChanged+=(_,_)=>ApplyAccentTheme();root.Loaded+=(_,_)=>ApplyAccentTheme();
-        root.RowDefinitions.Add(new() { Height = GridLength.Auto }); root.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) }); root.RowDefinitions.Add(new() { Height = GridLength.Auto }); root.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        BrandControl(nav);
-        var brand = BrandHeader();
-        brand.VerticalAlignment = VerticalAlignment.Center;
-        root.Children.Add(BuildTitleBar(brand));
-        Grid.SetRow(nav, 1); root.Children.Add(nav);
-        var footer = BuildStatusStrip();
+        root.RowDefinitions.Add(new() { Height = GridLength.Auto }); root.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
+        WatchSystemAppearance();
+        root.Children.Add(BuildTitleBar());
         connect = Button("Connect", ConnectClick, true);
-        // The sidebar connection block, footer commands and page surface are built in MainWindow.Shell.cs.
-        connectionExplorer = BuildConnectionBlock(); nav.PaneHeader = connectionExplorer; ApplyShellSurface();
-
-        BuildNavigation();
+        run = Button("Run", RunClick, true); cancel = Button("Cancel", (_, _) => operation?.Cancel()); cancel.IsEnabled = false;
+        var footer = BuildStatusStrip();
+        BuildPostgresSidebar();
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(queryTabs, "SQL tabs");
-        // Route after NavigationView finishes its own selection transaction.
-        nav.ItemInvoked += (_, e) => { if (e.InvokedItemContainer is NavigationViewItem { Tag: string route }) DispatcherQueue.TryEnqueue(() => { if (!ShellCommand(route)) Navigate(route); }); };
-        run = Button("Run statement", RunClick, true); cancel = Button("Cancel", (_, _) => operation?.Cancel()); cancel.IsEnabled = false;
         // The SQL command bar and editor view are built in MainWindow.QueryWorkspace.cs.
         pages["Query"] = BuildSqlEditorView();
-        queryTabs.TabItemsChanged += (_,_) => SaveWorkspaceSoon();
-        queryTabs.AddTabButtonClick += (_, _) => AddQuery(); queryTabs.TabCloseRequested += async (_, e) => await CloseQuery(e.Tab); queryTabs.SelectionChanged += (_, _) => SaveWorkspaceSoon();
+        queryTabs.TabItemsChanged += (_,_) => { SaveWorkspaceSoon(); RenderTabs(); };
+        queryTabs.AddTabButtonClick += (_, _) => AddQuery(); queryTabs.TabCloseRequested += async (_, e) => await CloseQuery(e.Tab);
+        queryTabs.SelectionChanged += (_, _) => { SaveWorkspaceSoon(); RenderTabs(); };
         applyChangesButton = Button("Review & apply", ApplyChangesClick, true); discardChangesButton = Button("Discard", DiscardChangesClick); applyChangesButton.IsEnabled = discardChangesButton.IsEnabled = false;
         // The Tables page, including its paging and staging bar, is built in MainWindow.TableWorkspace.cs.
         pages["Table"] = BuildTableWorkspace();
@@ -93,6 +87,7 @@ public sealed partial class MainWindow : Window
         // The Activity page is built in MainWindow.Activity.cs.
         pages["Activity"] = BuildActivityPage();
         pages["Home"] = BrandHome();
+        pages["Overview"] = BuildDatabaseOverview();
         pages["Connections"]=BuildConnectionLibrary();
         pages["Extensions"]=BuildExtensions();
         pages[MongoRoute] = BuildMongoWorkspace();
@@ -103,19 +98,12 @@ public sealed partial class MainWindow : Window
         pages[CqlRoute] = BuildCqlWorkspace();
         pages[ExtensionViewPage] = BuildExtensionViewPage();
         pages["Query"] = BuildQueryWorkspace(pages["Query"]);
-        var content = new Grid { Padding = new Thickness(24, 16, 24, 12), RowSpacing = 6 }; content.RowDefinitions.Add(new() { Height = GridLength.Auto }); content.RowDefinitions.Add(new() { Height = GridLength.Auto }); content.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) }); Grid.SetRow(progress, 1); content.Children.Add(progress);
-        // Cards cast their hover shadow onto this empty layer behind the pages (a ThemeShadow receiver may not contain its caster).
-        var shadowLayer = new Grid(); Grid.SetRow(shadowLayer, 2); content.Children.Add(shadowLayer); Fluent.AddShadowReceiver(shadowLayer);
-        foreach (var view in pages.Values) { view.Visibility = Visibility.Collapsed; Grid.SetRow(view, 2); content.Children.Add(view); } 
-        var workspaceShell = new Grid();
-        foreach (var height in new[] { new GridLength(1, GridUnitType.Star), GridLength.Auto, GridLength.Auto, GridLength.Auto }) workspaceShell.RowDefinitions.Add(new() { Height = height });
-        workspaceShell.Children.Add(content);
-        Grid.SetRow(storageNotice, 1); workspaceShell.Children.Add(storageNotice);
-        Grid.SetRow(feedback, 2); workspaceShell.Children.Add(feedback);
-        Grid.SetRow(footer, 3); workspaceShell.Children.Add(footer);
+        foreach (var view in pages.Values) { view.Visibility = Visibility.Collapsed; pageHost.Children.Add(view); }
+        var shell = BuildShell(footer);
+        Grid.SetRow(shell, 1); root.Children.Add(shell);
         ShowUnreadableFiles(unreadable);
-        nav.Content=workspaceShell; nav.SelectedItem = nav.MenuItems[0];ShowPage("Home");
-        filter.TextChanged += (_, _) => RenderObjects(); tree.ItemInvoked += ObjectOpen;
+        ShowPage("Home");
+        filter.TextChanged += (_, _) => RenderObjects();
         tableGrid.Inspect += InspectCell;
         root.KeyboardAccelerators.Add(Shortcut(VirtualKey.Enter, VirtualKeyModifiers.Control, () =>
         {
@@ -129,22 +117,14 @@ public sealed partial class MainWindow : Window
         }));
         root.KeyboardAccelerators.Add(Shortcut(VirtualKey.Enter, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, () =>
         {
-            if (currentRoute is not (MongoRoute or RedisRoute or SqliteRoute or MySqlRoute or ArangoRoute or CqlRoute)) RunAllClick(this, new());
+            if (!IsEngineRoute(currentRoute)) RunAllClick(this, new());
         }));
         root.KeyboardAccelerators.Add(Shortcut(VirtualKey.K, VirtualKeyModifiers.Control, FocusTitleSearch));
         root.KeyboardAccelerators.Add(Shortcut(VirtualKey.T, VirtualKeyModifiers.Control, () => { Navigate("Query"); AddQuery(); }));
-        root.KeyboardAccelerators.Add(Shortcut(VirtualKey.Escape, VirtualKeyModifiers.None, () =>
-        {
-            if (currentRoute == MongoRoute) mongoOperation?.Cancel();
-            else if (currentRoute == RedisRoute) redisOperation?.Cancel();
-            else if (currentRoute == SqliteRoute) sqliteOperation?.Cancel();
-            else if (currentRoute == MySqlRoute) mySqlOperation?.Cancel();
-            else if (currentRoute == ArangoRoute) arangoOperation?.Cancel();
-            else if (currentRoute == CqlRoute) cqlOperation?.Cancel();
-            else operation?.Cancel();
-        }));
+        root.KeyboardAccelerators.Add(Shortcut(VirtualKey.Escape, VirtualKeyModifiers.None, () => RouteOperation(currentRoute)?.Cancel()));
         autosave.Tick += (_, _) => { autosave.Stop(); SaveWorkspace(); }; LoadWorkspace(null); RefreshProfiles(); FilterHistory();
         if (Environment.GetCommandLineArgs().Contains("--integration-ui")) { var fixture = new Profile { Id = Guid.Parse("243816d0-aea0-4f06-bce8-e57a33873d53"), Name = "Cowboy lab / Docker", Host = "127.0.0.1", Port = 55439, Database = "cowboy_test", Username = "postgres", Ssl = "Disable", ReadOnly = true }; profiles = [fixture]; passwords[fixture.Id] = ""; RefreshProfiles(fixture); root.Loaded += (_, _) => ConnectClick(this, new()); }
+        ScreenTour.Attach(this);
         // Closing: let a running operation cancel first, and never drop staged row changes silently.
         AppWindow.Closing += async (_, e) =>
         {
@@ -168,17 +148,20 @@ public sealed partial class MainWindow : Window
         bool extensionModeChanged = (currentRoute == "Extensions") != (name == "Extensions");
         currentRoute=name;
         if (extensionModeChanged) RefreshExtensionChangeControls();
-        RenderConnectionState();
-        if (connectionExplorer != null) connectionExplorer.Visibility = name is MongoRoute or RedisRoute or SqliteRoute or MySqlRoute or ArangoRoute or CqlRoute ? Visibility.Collapsed : Visibility.Visible;
-        UpdateTitleConnection();
         if(name == "Extensions" && db?.SessionIdentity != extensionSession) _ = reloadExtensions?.Invoke();
         if(name == "Home") refreshHome?.Invoke();
+        if(name == "Overview") refreshOverview?.Invoke();
         if(name is "Query" or "Table" or "Vector lab" or "Activity")lastWorkspacePage=name;
+        // Pages other than SQL and tables become tabs of the PostgreSQL workspace while they are open.
+        string pageRoute = name == ExtensionViewPage && currentExtensionKey != null ? ExtensionRoute(currentExtensionKey) : name;
+        if (pageRoute is "Overview" or "Activity" or "Extensions" or VectorLabRoute || pageRoute.StartsWith(ExtensionRoutePrefix))
+            if (!openPages.Contains(pageRoute)) openPages.Add(pageRoute);
         bool changed=pages[name].Visibility!=Visibility.Visible;
-        string from=previousRoute??name; previousRoute=name;
         foreach(var view in pages)view.Value.Visibility=view.Key==name?Visibility.Visible:Visibility.Collapsed;
-        // A Home card hands off to its page (connected animation); otherwise the page enters the way navigation moved.
-        if(changed&&!Fluent.Connect("workspace-card",pages[name]))Fluent.PageIn(pages[name],MotionFor(from,name));
+        // Home and the SQL editor run edge to edge; object pages sit inside the standard page margin.
+        pageHost.Padding = name is "Home" or "Query" ? new Thickness(0) : new Thickness(24, 20, 24, 16);
+        RefreshShell();
+        if(changed)Fluent.PageIn(pages[name],Fluent.PageMotion.Entrance);
     }
     /// <summary>
     /// Opens a page by its route key. Routes that depend on an installed extension ("Vector lab", "ext:…")
@@ -196,23 +179,7 @@ public sealed partial class MainWindow : Window
             if (!listPending) return;
             pendingRoute = name; name = "Query";
         }
-        var item = nav.MenuItems.Concat(nav.FooterMenuItems).OfType<NavigationViewItem>().FirstOrDefault(x => Equals(x.Tag, name));
-        if (item == null) return;
         if (name.StartsWith(ExtensionRoutePrefix)) { showExtensionPage?.Invoke(name[ExtensionRoutePrefix.Length..]); ShowPage(ExtensionViewPage); }
-        else ShowPage(name);
-        nav.SelectedItem = item;
+        else if (pages.ContainsKey(name)) ShowPage(name);
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-

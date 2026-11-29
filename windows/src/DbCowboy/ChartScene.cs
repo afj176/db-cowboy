@@ -6,11 +6,11 @@ namespace DbCowboy;
 
 public sealed record ChartMark(string Kind, double X, double Y, double W, double H, string Color,
     string Text = "", string Path = "", string Tip = "", double Size = 12);
-public sealed record ChartScene(double Width, double Height, List<ChartMark> Marks, string Background = "#17212d")
+public sealed record ChartScene(double Width, double Height, List<ChartMark> Marks, string Background = "#16241F")
 {
     public ChartScene LightSurface()
     {
-        var colors=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase){["#DCE5EF"]="#182236",["#384758"]="#DCE2E8",["#E1AC5F"]="#B55D32",["#65C8C1"]="#087F76",["#A99AF2"]="#6950B4",["#ED8293"]="#B7415C",["#91C46D"]="#4D792D",["#65AFE6"]="#176EA8",["#E9C971"]="#82631B",["#C49AB9"]="#87517B",["#F0E442"]="#807400",["#88CCEE"]="#28758F"};
+        var colors=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase){["#DCE5EF"]="#4B5A52",["#384758"]="#E2DED3",["#4FC3A1"]="#1F7A6A",["#8FB3D6"]="#6E8FB0",["#F0A27A"]="#E59A64",["#93A59C"]="#5B6A62",["#ED8293"]="#B7415C",["#91C46D"]="#4D792D",["#65AFE6"]="#176EA8",["#E9C971"]="#82631B",["#C49AB9"]="#87517B",["#F0E442"]="#807400",["#88CCEE"]="#28758F"};
         return this with{Background="#FFFFFF",Marks=Marks.Select(m=>colors.TryGetValue(m.Color,out var color)?m with{Color=color}:m).ToList()};
     }
     public string Svg()
@@ -37,7 +37,7 @@ public sealed record ChartScene(double Width, double Height, List<ChartMark> Mar
 
 public static class ChartLayout
 {
-    public static readonly string[] Cowboy = ["#E1AC5F", "#65C8C1", "#A99AF2", "#ED8293", "#91C46D", "#65AFE6", "#E9C971", "#C49AB9"];
+    public static readonly string[] Cowboy = ["#4FC3A1", "#8FB3D6", "#F0A27A", "#ED8293", "#91C46D", "#65AFE6", "#E9C971", "#C49AB9"];
     public static readonly string[] Ocean = ["#56B4E9", "#E69F00", "#009E73", "#CC79A7", "#F0E442", "#D55E00", "#88CCEE", "#AA4499"];
     public static ChartScene Build(ChartDefinition definition, ChartDataset data, double width, double height, ISet<string>? hidden = null)
     {
@@ -51,16 +51,17 @@ public static class ChartLayout
         void Text(string text, double x, double y, double size = 12, string color = "#DCE5EF") => marks.Add(new("Text", x, y, 0, 0, color, text, Size: size));
         static string N(double n) => n.ToString("0.###", CultureInfo.InvariantCulture);
         static string P(double x, double y) => N(x) + "," + N(y);
-        Text(definition.Title + (compact && definition.Unit.Length > 0 ? " · " + definition.Unit : ""), 24, compact ? 2 : 12, compact ? 12 : 20);
-        if (!compact) Text($"{data.Rows:N0} visible loaded rows · {definition.Aggregate}" + (definition.Unit.Length > 0 ? " · " + definition.Unit : ""), 24, 40);
-        if (data.Scope.Length > 0) Text(data.Scope, 24, compact ? 20 : 60, 10);
+        // One quiet header line: the title only when one was given, then what is plotted.
+        bool titled = definition.Title.Length > 0 && definition.Title != "Chart";
+        if (titled) Text(definition.Title + (compact && definition.Unit.Length > 0 ? " · " + definition.Unit : ""), 24, compact ? 2 : 12, compact ? 12 : 18);
+        if (!compact) Text($"{definition.Aggregate} of {string.Join(", ", definition.Values ?? [])}" + (definition.Split.Length > 0 ? " by " + definition.Split : "") + $" · {data.Rows:N0} rows" + (definition.Unit.Length > 0 ? " · " + definition.Unit : ""), 24, titled ? 36 : 12, 11, "#93A59C");
         if (!data.Valid) { Text(data.Message, 24, 90); return scene; }
         var series = data.Series.Select((s, i) => (Series: s, Index: i)).Where(s => hidden?.Contains(s.Series.Name) != true).ToList();
         if (series.Count == 0) { Text("All series hidden. Enable a series above.", 24, 90); return scene; }
         double legendHeight = definition.Legend && !compact ? Math.Ceiling(data.Series.Count / 3d) * 24 : 0;
         if (definition.Legend && !compact)
             foreach (var (s, i) in data.Series.Select((s, i) => (s, i))) Text((hidden?.Contains(s.Name) == true ? "○ " : "● ") + s.Name, 24 + i % 3 * (width - 48) / 3, height - legendHeight + i / 3 * 24, 12, Color(i));
-        double left = compact ? 55 : 90, top = compact ? 44 : 84, w = width - left - 30, h = Math.Max(24, height - top - (compact ? 26 : 76) - legendHeight);
+        double left = compact ? 55 : 90, top = compact ? 44 : titled ? 72 : 48, w = width - left - 30, h = Math.Max(24, height - top - (compact ? 26 : 76) - legendHeight);
         string Format(double n) => n.ToString("0.###", CultureInfo.InvariantCulture) + (definition.Unit.Length == 0 ? "" : " " + definition.Unit);
         if (definition.Kind == "Big number")
         {

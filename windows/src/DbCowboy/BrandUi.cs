@@ -8,7 +8,7 @@ namespace DbCowboy;
 
 /// <summary>
 /// Brand surfaces for controls that live outside <see cref="MainWindow"/> (the result grid, query tabs, the SQL editor).
-/// Windows high contrast always wins over the Survey Office palettes.
+/// Windows high contrast always wins over the Trail Map tokens.
 /// </summary>
 static class BrandUi
 {
@@ -20,12 +20,8 @@ static class BrandUi
 
     static BrandUi() => UpdateSharedBrushes();
 
-    internal static SurveyPalette Palette(bool dark)
-    {
-        var fallback = dark ? SurveyAppearance.PineNight : SurveyAppearance.SurveyPaper;
-        var selected = SurveyPalette.For(appearance);
-        return appearance != SurveyAppearance.System && selected.Dark == dark ? selected : SurveyPalette.For(fallback);
-    }
+    internal static SurveyPalette Palette(bool dark) => SurveyPalette.For(dark ? SurveyAppearance.Dark : SurveyAppearance.Light);
+    internal static TrailTokens Tokens(bool dark) => Trail.Of(dark);
 
     internal static void ApplyAppearance(SurveyAppearance chosen)
     {
@@ -39,10 +35,53 @@ static class BrandUi
     {
         for (int index = 0; index < Paper.Length; index++)
         {
-            var palette = Palette(index == 1);
-            Paper[index].Color = SurveyPalette.Color(palette.Paper);
-            Accent[index].Color = SurveyPalette.Color(palette.Accent);
-            OnAccent[index].Color = SurveyPalette.Color(palette.OnAccent);
+            var tokens = Trail.Of(index == 1);
+            Paper[index].Color = tokens.Paper;
+            Accent[index].Color = tokens.Accent;
+            OnAccent[index].Color = tokens.OnAccent;
+        }
+    }
+
+    /// <summary>
+    /// Sets a resource brush by changing the colour of the brush already there. Visual states keep the brush object
+    /// they applied, so replacing it would leave a control painted in the previous theme's colour.
+    /// </summary>
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<SolidColorBrush, object?> OwnBrushes = new();
+    public static void SetBrush(ResourceDictionary resources, string key, Color color)
+    {
+        // Only brushes this app placed in the element's own dictionary are changed in place; a lookup can also
+        // return a shared theme brush, which is read-only.
+        if (resources.TryGetValue(key, out var existing) && existing is SolidColorBrush brush && OwnBrushes.TryGetValue(brush, out _))
+        {
+            if (brush.Color != color) brush.Color = color;
+            return;
+        }
+        var created = new SolidColorBrush(color);
+        OwnBrushes.Add(created, null);
+        resources[key] = created;
+    }
+
+    /// <summary>
+    /// Repaints the realized rows of a list. Item presenters keep the selection brushes they were created with, so
+    /// a theme change sets them on each presenter directly.
+    /// </summary>
+    public static void PaintListItems(Microsoft.UI.Xaml.Controls.ListViewBase list, Color selected, Color hover)
+    {
+        if (HighContrast) return;
+        for (int i = 0; i < list.Items.Count; i++)
+            if (list.ContainerFromIndex(i) is DependencyObject container && FindPresenter(container) is { } presenter)
+            {
+                presenter.SelectedBackground = new SolidColorBrush(selected);
+                presenter.SelectedPointerOverBackground = new SolidColorBrush(selected);
+                presenter.SelectedPressedBackground = new SolidColorBrush(selected);
+                presenter.PointerOverBackground = new SolidColorBrush(hover);
+            }
+        static Microsoft.UI.Xaml.Controls.Primitives.ListViewItemPresenter? FindPresenter(DependencyObject parent)
+        {
+            if (parent is Microsoft.UI.Xaml.Controls.Primitives.ListViewItemPresenter found) return found;
+            for (int i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
+                if (FindPresenter(VisualTreeHelper.GetChild(parent, i)) is { } match) return match;
+            return null;
         }
     }
 
@@ -65,15 +104,17 @@ static class BrandUi
         return element;
     }
 
-    public static SolidColorBrush LineBrush(bool dark) => new(Fade(SurveyPalette.Color(Palette(dark).Line), dark ? (byte)90 : (byte)115));
-    public static SolidColorBrush MutedBrush(bool dark) => new(SurveyPalette.Color(Palette(dark).Muted));
+    public static SolidColorBrush LineBrush(bool dark) => new(Trail.Of(dark).Line);
+    public static SolidColorBrush RowLineBrush(bool dark) => new(Trail.Of(dark).RowLine);
+    public static SolidColorBrush StrongBrush(bool dark) => new(Trail.Of(dark).Strong);
+    public static SolidColorBrush MutedBrush(bool dark) => new(Trail.Of(dark).Ink3);
     public static SolidColorBrush AccentBrush(bool dark) => Accent[dark ? 1 : 0];
     public static SolidColorBrush AccentTextBrush(bool dark) => OnAccent[dark ? 1 : 0];
     public static SolidColorBrush PaperBrush(bool dark) => Paper[dark ? 1 : 0];
-    public static SolidColorBrush FieldBrush(bool dark) => new(SurveyPalette.Color(Palette(dark).Field));
+    public static SolidColorBrush FieldBrush(bool dark) => new(Trail.Of(dark).Surface);
 
-    /// <summary>A brand surface: white on paper in light, raised on night in dark.</summary>
-    public static Border Card(FrameworkElement? child, double padding = 20, double radius = 12)
+    /// <summary>A card: white on paper in light, the raised surface in dark, a hairline border.</summary>
+    public static Border Card(FrameworkElement? child, double padding = 20, double radius = 14)
     {
         var card = new Border { Child = child, Padding = new Thickness(padding), CornerRadius = new CornerRadius(radius), BorderThickness = new Thickness(1) };
         return Themed(card, (c, dark) =>
@@ -89,7 +130,7 @@ static class BrandUi
         });
     }
 
-    /// <summary>Secondary text in the brand's muted ink.</summary>
+    /// <summary>Secondary text in the muted ink.</summary>
     public static TextBlock MutedText(string text, double size = 12)
     {
         var label = new TextBlock { Text = text, FontSize = size, TextWrapping = TextWrapping.Wrap };
@@ -100,6 +141,6 @@ static class BrandUi
         });
     }
 
-    /// <summary>A header band for tables: a faint tint of the brand line colour.</summary>
-    public static SolidColorBrush HeaderBrush(bool dark) => new(Fade(SurveyPalette.Color(Palette(dark).Line), dark ? (byte)50 : (byte)66));
+    /// <summary>The grid header band.</summary>
+    public static SolidColorBrush HeaderBrush(bool dark) => new(Trail.Of(dark).GridHeader);
 }

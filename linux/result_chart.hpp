@@ -177,7 +177,8 @@ inline Dataset plot(const Result& result, const Mapping& mapping) {
 }
 
 inline void ink(cairo_t* cr, size_t index, double alpha = 1, Palette choice = Palette::cowboy) {
-    constexpr std::array cowboy{0x0B887E, 0xCE6A24, 0x6159B1, 0x4A8A40, 0xBD477D, 0x3978AF};
+    // The Trail Map chart colours (Query.dc.html): teal, slate blue, apricot, then plum, copper and steel.
+    constexpr std::array cowboy{0x1F7A6A, 0x6E8FB0, 0xE59A64, 0x7A4B9C, 0xC2461B, 0x3B5B7A};
     constexpr std::array ocean{0x236D9C, 0x168477, 0x6F58AA, 0xAC526E, 0x9A7122, 0x3F7D9E};
     const auto& colors = choice == Palette::ocean ? ocean : cowboy;
     const auto color = colors[index % colors.size()];
@@ -191,7 +192,7 @@ inline std::string numeric(double value) {
 
 inline void text(cairo_t* cr, double x, double y, const std::string& value, double size = 13, int width = 0) {
     auto layout = pango_cairo_create_layout(cr);
-    auto font = pango_font_description_from_string("Sans");
+    auto font = pango_font_description_from_string("Manrope, Sans");
     pango_font_description_set_absolute_size(font, size * PANGO_SCALE);
     pango_layout_set_font_description(layout, font);
     pango_layout_set_text(layout, value.c_str(), -1);
@@ -204,11 +205,19 @@ inline void text(cairo_t* cr, double x, double y, const std::string& value, doub
     g_object_unref(layout);
 }
 
-inline void draw(cairo_t* cr, int width, int height, Kind kind, const Dataset& data, const Definition* appearance = nullptr) {
+// Paper and ink for the chart surface: the light card (#FFFFFF, ink #4B5A52) or Pine Night (#16241F, ink #A9B8B0).
+inline void inkText(cairo_t* cr, bool dark) {
+    if (dark) cairo_set_source_rgb(cr, 0.663, 0.722, 0.690);
+    else cairo_set_source_rgb(cr, 0.294, 0.353, 0.322);
+}
+
+inline void draw(cairo_t* cr, int width, int height, Kind kind, const Dataset& data, const Definition* appearance = nullptr,
+                 bool dark = false) {
     const auto& points = data.points;
-    cairo_set_source_rgb(cr, 0.98, 0.976, 0.949);
+    if (dark) cairo_set_source_rgb(cr, 0.086, 0.141, 0.122);
+    else cairo_set_source_rgb(cr, 1, 1, 1);
     cairo_paint(cr);
-    cairo_set_source_rgb(cr, 0.10, 0.23, 0.19);
+    inkText(cr, dark);
     const auto palette = appearance ? appearance->palette : Palette::cowboy;
     const auto showLegend = !appearance || appearance->legend;
     if (appearance) {
@@ -307,12 +316,13 @@ inline void draw(cairo_t* cr, int width, int height, Kind kind, const Dataset& d
     };
     for (int tick = 0; tick <= 4; ++tick) {
         auto value = low + (high - low) * tick / 4;
-        cairo_set_source_rgb(cr, 0.80, 0.84, 0.80);
+        if (dark) cairo_set_source_rgb(cr, 0.133, 0.204, 0.176);
+        else cairo_set_source_rgb(cr, 0.918, 0.906, 0.871);
         cairo_set_line_width(cr, 1);
         cairo_move_to(cr, left, y(value));
         cairo_line_to(cr, right, y(value));
         cairo_stroke(cr);
-        cairo_set_source_rgb(cr, 0.10, 0.23, 0.19);
+        inkText(cr, dark);
         const auto real = value * scale;
         text(cr, 12, y(value) - 7, std::isfinite(real) ? numeric(real) : numeric(value) + "×" + numeric(scale), 11);
     }
@@ -372,7 +382,7 @@ inline void draw(cairo_t* cr, int width, int height, Kind kind, const Dataset& d
             cairo_fill(cr);
         }
     }
-    cairo_set_source_rgb(cr, 0.10, 0.23, 0.19);
+    inkText(cr, dark);
     if (kind == Kind::scatter) {
         text(cr, left, bottom + 12, numeric(data.reverseX ? xmax : xmin), 11);
         text(cr, right - 36, bottom + 12, numeric(data.reverseX ? xmin : xmax), 11);

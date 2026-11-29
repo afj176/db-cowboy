@@ -170,7 +170,7 @@ public sealed partial class MainWindow
             if (activityGrid.Table != null && db?.SessionIdentity != activitySession) { activityGrid.Clear(); activitySession = null; }
             refresh.IsEnabled = db != null && operation == null;
             activityGrid.InitialTitle = db == null ? "No database connected" : "No snapshot yet";
-            activityGrid.InitialMessage = db == null ? "Connect to Postgres, then refresh to see its sessions." : "Refresh sessions to see who is connected to " + db.Profile.Database + ".";
+            activityGrid.InitialMessage = db == null ? "Connect to PostgreSQL, then refresh to see its sessions." : "Refresh sessions to see who is connected to " + db.Profile.Database + ".";
             RenderSnapshot();
             scope.IsEnabled = db is not null;
             scope.SelectedIndex = HistoryScope is null ? 1 : 0;

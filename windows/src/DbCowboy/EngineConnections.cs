@@ -5,7 +5,7 @@ namespace DbCowboy;
 
 /// <summary>
 /// A saved connection for one of the other engines (MongoDB, Redis, SQLite, MySQL/MariaDB, ArangoDB, CQL). The address
-/// never carries the password; see docs/engine-connections.md.
+/// never carries the password; see the README, Saved connections.
 /// </summary>
 public sealed record EngineConnection
 {

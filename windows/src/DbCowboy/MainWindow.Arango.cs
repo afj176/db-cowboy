@@ -17,9 +17,10 @@ public sealed partial class MainWindow
     {
         var address = new PasswordBox { Header = "Connection URI", PlaceholderText = "http://user@localhost:8529/warehouse", MinWidth = 345 };
         AutomationProperties.SetName(address, "ArangoDB connection URI");
-        var collections = new ListView { Height = 195, SelectionMode = ListViewSelectionMode.Single };
-        var graphs = new ListView { Height = 130, SelectionMode = ListViewSelectionMode.Single };
-        var documents = new ListView { Height = 155, SelectionMode = ListViewSelectionMode.Single };
+        var collections = new ListView { SelectionMode = ListViewSelectionMode.Single };
+        var graphs = new ListView { SelectionMode = ListViewSelectionMode.Single };
+        var documents = new ListView { SelectionMode = ListViewSelectionMode.Single };
+        documents.ItemContainerStyle = new Style(typeof(ListViewItem)) { Setters = { new Setter(Control.PaddingProperty, new Thickness(14, 10, 14, 10)), new Setter(FrameworkElement.MarginProperty, new Thickness(0)), new Setter(Control.CornerRadiusProperty, new CornerRadius(0)), new Setter(Control.FontFamilyProperty, Trail.Mono), new Setter(Control.FontSizeProperty, 12.5) } };
         AutomationProperties.SetName(collections, "ArangoDB document and edge collections");
         AutomationProperties.SetName(graphs, "ArangoDB named graphs");
         AutomationProperties.SetName(documents, "ArangoDB documents");
@@ -27,9 +28,10 @@ public sealed partial class MainWindow
         var filter = new TextBox { Header = "JSON value", PlaceholderText = "\"received\"", Width = 155 };
         var document = new TextBox
         {
-            Header = "JSON inspector", IsReadOnly = true, FontFamily = new FontFamily("Consolas"),
-            TextWrapping = TextWrapping.Wrap, AcceptsReturn = true, Height = 200
+            Header = "JSON inspector", IsReadOnly = true, FontFamily = Trail.Mono, FontSize = 12.5,
+            TextWrapping = TextWrapping.Wrap, AcceptsReturn = true, MinHeight = 220
         };
+        var header = ObjectHeader("arango");
         var identity = Text("Disconnected", 13);
         var statusLine = Text("Enter an ArangoDB connection URI.", 13);
         var heading = Text("Documents", 15);
@@ -47,7 +49,17 @@ public sealed partial class MainWindow
         var copy = Button("Copy JSON");
         var edgeEndpoints = Stack();
         var edgeSection = new ContentControl { Content = edgeEndpoints, HorizontalContentAlignment = HorizontalAlignment.Stretch };
-        var documentsPanel = Stack(Row(field, filter, run), Row(previous, next), previousRead, documents, edgeSection, document, copy);
+        // Documents on the left as a list, the selected one's JSON and edge endpoints on the right.
+        run.VerticalAlignment = previous.VerticalAlignment = next.VerticalAlignment = VerticalAlignment.Bottom;
+        var filterRow = Row(field, filter, run, previous, next);
+        var documentList = Themed(new Border { Child = documents, Width = 300, BorderThickness = new Thickness(0, 0, 1, 0) }, (b, dark) => b.BorderBrush = HighContrast ? SystemText() : BrandUi.LineBrush(dark));
+        var detailScroll = new ScrollViewer { Content = Stack(edgeSection, document, copy), Padding = new Thickness(16, 12, 16, 12), VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        var browser = new Grid();
+        browser.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        browser.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        browser.Children.Add(documentList);
+        Grid.SetColumn(detailScroll, 1); browser.Children.Add(detailScroll);
+        var documentsPanel = EnginePage(filterRow, previousRead, Surface(browser, 0, 12));
         var graphPanel = Stack();
         var graphSection = new ContentControl { Content = graphPanel, HorizontalContentAlignment = HorizontalAlignment.Stretch };
         IReadOnlyList<JsonElement> visible = [];
@@ -77,6 +89,12 @@ public sealed partial class MainWindow
             graphSection.Visibility = graph ? Visibility.Visible : Visibility.Collapsed;
             graphSection.IsEnabled = idle;
             documentsPanel.Visibility = graph ? Visibility.Collapsed : Visibility.Visible;
+            var chosen = collections.SelectedItem as ArangoWorkspace.Collection;
+            var chosenGraph = graphs.SelectedItem as ArangoWorkspace.Graph;
+            header.Set(arangoSession?.Identity ?? "", chosenGraph?.Name ?? chosen?.Name ?? "ArangoDB",
+                chosenGraph is not null ? "Graph" : chosen is null ? null : chosen.Edge ? "Edge collection" : "Collection",
+                chosenGraph is not null ? $"{chosenGraph.Edges.Count:N0} edge definitions" : chosen is null ? (connected ? statusLine.Text : "Not connected") : heading.Text.Replace("Documents · ", ""), tone: Tone.Good);
+            RefreshShell();
         }
 
         void ShowDocuments(IReadOnlyList<JsonElement> items)
@@ -270,7 +288,7 @@ public sealed partial class MainWindow
             graphs.ItemsSource = null;
             SetCollections(items);
             saved.Connected(full);
-            UpdateTitleConnection();
+            RefreshShell();
         });
         disconnect.Click += (_, _) =>
         {
@@ -281,7 +299,7 @@ public sealed partial class MainWindow
             identity.Text = "Disconnected";
             statusLine.Text = "Enter an ArangoDB connection URI.";
             saved.Disconnected();
-            UpdateTitleConnection();
+            RefreshShell();
             UpdateControls();
         };
         refresh.Click += async (_, _) => await Work("Refreshing ArangoDB collections…", async token =>
@@ -339,19 +357,26 @@ public sealed partial class MainWindow
             statusLine.Text = "Document copied.";
         };
         runArangoBrowse = async () => { if (run.IsEnabled) await Browse(0); };
-        UpdateControls();
 
-        var workbench = new Grid { ColumnSpacing = 16 };
-        workbench.ColumnDefinitions.Add(new() { Width = new GridLength(245) });
-        workbench.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-        workbench.Children.Add(Surface(Stack(Eyebrow("Collections"), refresh, collections, Eyebrow("Graphs"), loadGraphs, graphs), 12));
-        var inspector = Surface(Stack(heading, documentsPanel, graphSection), 12);
-        Grid.SetColumn(inspector, 1);
-        workbench.Children.Add(inspector);
-        return new ScrollViewer
+        // ---- Sidebar and tabs ----
+        engineExplorers[ArangoRoute] = EngineExplorer(null, Row(refresh, loadGraphs), SidebarGroup("Collections", first: true), SidebarList(collections), SidebarGroup("Graphs"), SidebarList(graphs));
+        engineObjects[ArangoRoute] = (() => (graphs.SelectedItem as ArangoWorkspace.Graph)?.Name ?? (collections.SelectedItem as ArangoWorkspace.Collection)?.Name, name =>
         {
-            Content = Stack(PageHeader(Display("ArangoDB", 30), identity, Pill("Read-only", Tone.Good)),
-                Surface(ScrollTools(Row(saved.Picker, address, connect, disconnect, cancel, saved.Save, saved.Remove, saved.Badge)), 12), statusLine, workbench)
-        };
+            if (collections.Items.OfType<ArangoWorkspace.Collection>().FirstOrDefault(c => c.Name == name) is { } found) collections.SelectedItem = found;
+            else if (graphs.Items.OfType<ArangoWorkspace.Graph>().FirstOrDefault(g => g.Name == name) is { } graph) graphs.SelectedItem = graph;
+            return Task.CompletedTask;
+        });
+        engineDisconnect[ArangoRoute] = () => InvokeButton(disconnect);
+
+        // ---- Page: connection strip, object header, documents or the selected graph ----
+        var strip = Surface(ScrollTools(Row(saved.Picker, address, connect, disconnect, cancel, saved.Save, saved.Remove, saved.Badge)), 12);
+        engineConnectionStrips[ArangoRoute] = strip;
+        heading.Visibility = Visibility.Collapsed;
+        var body = new Grid();
+        body.Children.Add(documentsPanel);
+        body.Children.Add(new ScrollViewer { Content = graphSection, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+        var layout = EnginePage(strip, header.Root, statusLine, body);
+        UpdateControls();
+        return layout;
     }
 }

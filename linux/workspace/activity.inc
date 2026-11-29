@@ -295,6 +295,9 @@
             switchHome(false);
             gtk_label_set_text(GTK_LABEL(title), heading.c_str());
             show(std::move(result));
+            const auto count = displayed.rows.size();
+            rememberTableTab(Database::connectionFields(sourceUri).database + " / Activity", heading, "Report",
+                std::to_string(count) + (count == 1 ? " row" : " rows"));
         });
     }
 

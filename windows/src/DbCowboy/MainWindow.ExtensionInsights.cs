@@ -374,14 +374,14 @@ public sealed partial class MainWindow
                     Flow(150, Tile("Similarity", similarity.ToString("0.###"), out _, $"{shared.Count} shared of {left.Union(right).Count()} distinct trigrams"), Tile("Word similarity", Number(row, 1).ToString("0.###"), out _, "best match of the first text inside the second")),
                     Muted(verdict, 13),
                     Stack(Eyebrow("Trigrams of the first text"), Chips(left)), Stack(Eyebrow("Trigrams of the second text"), Chips(right)),
-                    Muted("Shared trigrams are highlighted. A dot stands for the padding space Postgres adds around each word.", 12));
+                    Muted("Shared trigrams are highlighted. A dot stands for the padding space PostgreSQL adds around each word.", 12));
             }
             catch (Exception error) { result.Content = Muted("The comparison could not be run: " + Describe(error), 13); }
         }
         var compare = Button("Compare", async (_, _) => await Compare(), true);
         var panel = Stack(Flow(260, first, second), compare, result);
         panel.Loaded += async (_, _) => { if (result.Content == null) await Compare(); };
-        return Section("Similarity playground", panel, "See how Postgres breaks text into trigrams and scores two strings. Runs similarity() on the server; nothing is stored.");
+        return Section("Similarity playground", panel, "See how PostgreSQL breaks text into trigrams and scores two strings. Runs similarity() on the server; nothing is stored.");
     }
 
     // ── pg_buffercache ──────────────────────────────────────────────────────────────────────────

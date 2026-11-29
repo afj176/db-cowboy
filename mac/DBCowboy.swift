@@ -49,6 +49,7 @@ enum DBCowboy {
                 exit(EXIT_FAILURE)
             }
         }
+        TrailFonts.register()
         CowboyScene.main()
     }
 }
@@ -93,7 +94,7 @@ final class EngineStartupProbe {
 @MainActor
 private final class NativeStartupCheck {
     static var active: NativeStartupCheck?
-    static let title = "Survey Office startup fixture"
+    static let title = "Startup fixture"
     static let sql = "SELECT 42 AS startup_probe;"
 
     private let directory: URL
@@ -148,7 +149,7 @@ private final class NativeStartupCheck {
             FileHandle.standardError.write(Data(("macOS startup check: " + error + "\n").utf8))
             exit(EXIT_FAILURE)
         }
-        print("macOS startup check passed: workspace window, Survey Office themes, restored SQL draft, command completion, credential scope, and six engine sheets."
+        print("macOS startup check passed: workspace window, System, Light and Dark appearances with legacy migration, restored SQL draft, command completion, credential scope, and six engine workspaces."
             + (postgres == nil ? "" : " PostgreSQL workbench, read-only controls, and two-table staged batch passed.")
             + (vector == nil ? "" : " Vector Lab exact rankings retained all three visualizations.")
             + (mongo == nil ? "" : " MongoDB stage preview and BSON inspection passed.")
@@ -170,6 +171,7 @@ private struct CowboyScene: App {
     @AppStorage private var appearance: WorkspaceAppearance
 
     init() {
+        WorkspaceAppearance.migrate(NativeStartupCheck.active?.preferences ?? .standard)
         _appearance = AppStorage(wrappedValue: WorkspaceAppearance.system, WorkspaceAppearance.preferenceKey,
                                  store: NativeStartupCheck.active?.preferences)
     }
@@ -178,11 +180,13 @@ private struct CowboyScene: App {
         Window("DB Cowboy", id: "workspace") {
             Workspace(appearance: $appearance, startupCheck: NativeStartupCheck.active)
                 .preferredColorScheme(appearance.colorScheme)
-        }.defaultSize(width: 1150, height: 760)
+        }.defaultSize(width: 1360, height: 860)
+
         Settings {
             Form {
                 AppearanceOptions(selection: $appearance).pickerStyle(.menu)
             }.padding(20).frame(width: 340)
+                .font(.trail(13))
                 .preferredColorScheme(appearance.colorScheme)
         }
     }
@@ -259,7 +263,7 @@ private struct Workspace: View {
     @State private var lastOutput: WorkspaceOutput = .query
     @State private var resumeOutputAfterEditor = false
     @State private var section = RelationSection.rows
-    @State private var showObjectExplorer = true
+
     @State private var search = ""
     @State private var tabs = [QueryTab(title: "Query 1")]
     @State private var activeTab = 0
@@ -339,7 +343,9 @@ private struct Workspace: View {
     @State private var cqlWorkspace = CqlView.WorkspaceState()
     @State private var selectedCommand: WorkspaceCommand?
     @State private var editorFocusRequest = 0
-    @FocusState private var passwordFocused: Bool
+    @State private var askingPassword = false
+    /// Changes when the rail opens a saved engine connection, so the engine page reappears and opens it.
+    @State private var engineRoute = UUID()
 
     private struct FilterColumn: Identifiable {
         let id: Int
@@ -354,10 +360,13 @@ private struct Workspace: View {
     }
 
     private enum ConnectionLibraryAction { case connect(UUID, reconnect: Bool), disconnect, edit(UUID), remove(UUID), new }
+    /// New connection (engine picker) or Edit connection. `engine` nil is PostgreSQL.
     private struct ConnectionEditorRequest: Identifiable {
         let id = UUID()
         var original: SavedConnection?
         var startup: EngineStartupProbe?
+        var engine: EngineKind?
+        var engineOriginal: EngineConnection?
     }
 
     private struct ReferenceChoices: Identifiable {
@@ -405,17 +414,6 @@ private struct Workspace: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var appearanceContrast
 
-    private var highContrast: Bool { appearanceContrast == .increased }
-    private var palette: SurveyPalette { appearance.palette(for: colorScheme) }
-    private var headerBackground: Color {
-        highContrast ? Color(nsColor: .controlBackgroundColor) : palette.headerBackground
-    }
-    private var workspaceBackground: Color {
-        highContrast ? Color(nsColor: .windowBackgroundColor) : palette.background
-    }
-    private var rowHighlight: Color {
-        highContrast ? Color(nsColor: .selectedContentBackgroundColor) : palette.selectionColor
-    }
     private let store: WorkspaceStore
     private let startupCheck: NativeStartupCheck?
 
@@ -427,7 +425,7 @@ private struct Workspace: View {
         EngineConnectionLibrary.shared.use(store)
     }
 
-    /// Engine workspaces are main-window routes under the Survey Office header, not sheets.
+    /// Engine workspaces render in the main window inside the shared shell, beside the rail.
     private func openEngine(_ engine: EngineKind) {
         showingHome = true
         activeEngine = engine
@@ -435,22 +433,19 @@ private struct Workspace: View {
 
     @ViewBuilder
     private func engineWorkspace(_ engine: EngineKind) -> some View {
-        let close: () -> Void = {
-            activeEngine = nil
-            showingHome = true
-        }
         switch engine {
-        case .mongodb: MongoView(state: $mongoWorkspace, startup: startupCheck?.mongo, close: close)
-        case .redis: RedisView(state: $redisWorkspace, startup: startupCheck?.redis, close: close)
-        case .sqlite: SqliteView(state: $sqliteWorkspace, startup: startupCheck?.sqlite, close: close)
-        case .mysql: MySqlView(state: $mySqlWorkspace, startup: startupCheck?.mySql, close: close)
-        case .arango: ArangoView(state: $arangoWorkspace, startup: startupCheck?.arango, close: close)
-        case .cql: CqlView(state: $cqlWorkspace, startup: startupCheck?.cql, close: close)
+        case .mongodb: MongoView(state: $mongoWorkspace, startup: startupCheck?.mongo)
+        case .redis: RedisView(state: $redisWorkspace, startup: startupCheck?.redis)
+        case .sqlite: SqliteView(state: $sqliteWorkspace, startup: startupCheck?.sqlite)
+        case .mysql: MySqlView(state: $mySqlWorkspace, startup: startupCheck?.mySql)
+        case .arango: ArangoView(state: $arangoWorkspace, startup: startupCheck?.arango)
+        case .cql: CqlView(state: $cqlWorkspace, startup: startupCheck?.cql)
         }
     }
 
     var body: some View {
         attachDialogs(layout)
+            .modifier(TrailWorkspaceStyle())
             .onChange(of: showingHome) { home in
                 if !home { activeEngine = nil }
             }
@@ -474,14 +469,24 @@ private struct Workspace: View {
 
     @MainActor
     private func verifyStartupAppearance(using check: NativeStartupCheck) async {
-        let themes: [(WorkspaceAppearance, ColorScheme)] = [
-            (.surveyPaper, .light), (.blueprint, .light), (.canyonClay, .light),
-            (.pineNight, .dark), (.midnightTransit, .dark)
-        ]
-        guard WorkspaceAppearance(rawValue: "Light") == .surveyPaper,
-              WorkspaceAppearance(rawValue: "Dark") == .pineNight else {
-            check.finish("Older appearance preferences no longer map to the corresponding Survey Office themes.")
+        let themes: [(WorkspaceAppearance, ColorScheme)] = [(.light, .light), (.dark, .dark)]
+        guard WorkspaceAppearance(rawValue: "Light") == .light, WorkspaceAppearance(rawValue: "Dark") == .dark,
+              WorkspaceAppearance.allCases == [.system, .light, .dark] else {
+            check.finish("Saved Light and Dark preferences no longer map to the Light and Dark appearances.")
         }
+        let legacyDomain = "com.dbcowboy.App.startup.legacy.\(UUID())"
+        if let legacy = UserDefaults(suiteName: legacyDomain) {
+            for retired in ["Blueprint", "Canyon Clay", "Midnight Transit"] {
+                legacy.set(retired, forKey: WorkspaceAppearance.preferenceKey)
+                guard WorkspaceAppearance.migrate(legacy),
+                      legacy.string(forKey: WorkspaceAppearance.preferenceKey) == WorkspaceAppearance.system.rawValue else {
+                    legacy.removePersistentDomain(forName: legacyDomain)
+                    check.finish("The retired \(retired) appearance did not migrate to System.")
+                }
+            }
+            legacy.removePersistentDomain(forName: legacyDomain)
+        }
+
         for (choice, scheme) in themes {
             appearance = choice
             let sample = NativeAppearanceSample(choice: choice, scheme: scheme)
@@ -510,7 +515,7 @@ private struct Workspace: View {
         }
         guard showingHome, profileStoreReady, workspaceWritable, tabs.indices.contains(activeTab),
               tabs[activeTab].title == NativeStartupCheck.title, tabs[activeTab].sql == NativeStartupCheck.sql else {
-            check.finish("Survey Office did not restore the isolated fixture draft.")
+            check.finish("The workspace did not restore the isolated fixture draft.")
         }
         await verifyStartupAppearance(using: check)
         guard let complete = workspaceCommands().first(where: { $0.title == "Complete SQL" }) else {
@@ -518,7 +523,8 @@ private struct Workspace: View {
         }
         complete.run()
         guard !showingHome, await waitForStartup({ (window.attachedSheet?.contentView?.bounds.width ?? 0) > 0 }) else {
-            check.finish("SQL completion did not open from Survey Office.")
+            check.finish("SQL completion did not open from the workspace.")
+
         }
         showCompletions = false
         guard await waitForStartup({ window.attachedSheet == nil }) else {
@@ -805,215 +811,254 @@ private struct Workspace: View {
         }
     }
 
+    private var theme: TrailTheme { TrailTheme.resolve(colorScheme, contrast: appearanceContrast) }
+
+    /// Rail, then Home, the PostgreSQL workspace or an engine workspace, then the status bar.
     private var layout: some View {
-        VStack(spacing: 0) {
-            HStack {
-                if let icon = Bundle.main.url(forResource: "Rowdy", withExtension: "png"),
-                   let image = NSImage(contentsOf: icon) {
-                    Image(nsImage: image).resizable().frame(width: 30, height: 30)
-                        .accessibilityHidden(true)
+        HStack(spacing: 0) {
+            connectionRail
+            VStack(spacing: 0) {
+                ZStack {
+                    postgresWorkspace.opacity(showingHome || activeEngine != nil ? 0 : 1)
+                        .allowsHitTesting(!showingHome && activeEngine == nil)
+                        .accessibilityHidden(showingHome || activeEngine != nil).disabled(showingHome || activeEngine != nil)
+                    if showingHome && activeEngine == nil { home }
+                    if let engine = activeEngine { engineWorkspace(engine).id(engineRoute) }
                 }
-                Text("DB Cowboy").font(.headline)
-                Button(activeEngine != nil ? "Survey Office" : showingHome ? "Workbench" : "Home") {
-                    if activeEngine != nil {
-                        activeEngine = nil
-                        showingHome = true
-                    } else {
-                        showingHome.toggle()
-                    }
-                }
-                    .keyboardShortcut("1", modifiers: .command)
-                if !showingHome && activeEngine == nil {
-                    Button {
-                        showObjectExplorer.toggle()
-                    } label: {
-                        Image(systemName: "sidebar.left")
-                    }
-                    .accessibilityLabel(showObjectExplorer ? "Hide object explorer" : "Show object explorer")
-                    .help(showObjectExplorer ? "Hide object explorer" : "Show object explorer")
-                    .keyboardShortcut("0", modifiers: [.command, .option])
-                }
-                Spacer()
-                // Survey Office title bar: the command search reads as a field, as in designs/postgres.html.
-                Button { showCommands = true } label: {
-                    HStack(spacing: 24) {
-                        Label("Search commands and objects", systemImage: "magnifyingglass")
-                        Spacer(minLength: 0)
-                        Text("⌘K").font(.caption).opacity(0.75)
-                    }
-                    .font(.callout)
-                    .foregroundStyle(highContrast ? Color.primary : Color(red: 0.149, green: 0.294, blue: 0.251))
-                    .padding(.horizontal, 12).padding(.vertical, 6)
-                    .frame(width: 345)
-                    .background(highContrast ? Color.clear : Color(red: 0.914, green: 0.937, blue: 0.894),
-                                in: RoundedRectangle(cornerRadius: 5))
-                    .contentShape(Rectangle())
-                }
+                if !showingHome || activeEngine != nil { statusStrip }
+            }
+        }
+        .environment(\.openCommands, { if !busy { showCommands = true } })
+    }
+
+    // MARK: Connection rail
+
+    private struct RailItem: Identifiable {
+        let id: String
+        let name: String
+        let engine: EngineKind?
+        let favorite: Bool
+        let lastConnected: Date?
+        let active: Bool
+        let open: () -> Void
+        var edit: (() -> Void)?
+    }
+
+    private static func railOrder(_ first: RailItem, _ second: RailItem) -> Bool {
+        if first.favorite != second.favorite { return first.favorite }
+        let a = first.lastConnected ?? .distantPast, b = second.lastConnected ?? .distantPast
+        if a != b { return a > b }
+        return first.name.localizedCaseInsensitiveCompare(second.name) == .orderedAscending
+    }
+
+    /// Saved PostgreSQL connections and saved engine connections, favorites first then recent, at most ten;
+    /// then any open session that is not saved.
+    private var railItems: [RailItem] {
+        var items: [RailItem] = []
+        for profile in profiles {
+            let active = connection != nil && activeProfile == profile.id && activeEngine == nil && !showingHome
+            items.append(RailItem(id: profile.id.uuidString, name: profile.displayName, engine: nil,
+                                  favorite: profile.favorite == true, lastConnected: profile.lastConnected, active: active,
+                                  open: { openProfileFromRail(profile) },
+                                  edit: { connectionEditor = ConnectionEditorRequest(original: profile) }))
+        }
+        for saved in engineLibrary.connections {
+            let active = activeEngine == saved.engine && engineState(saved.engine).address != nil
+                && engineLibrary.active[saved.engine] == saved.address
+            items.append(RailItem(id: saved.id.uuidString, name: saved.name, engine: saved.engine, favorite: saved.favorite,
+                                  lastConnected: saved.lastConnected, active: active, open: { openSavedEngine(saved) },
+                                  edit: { connectionEditor = ConnectionEditorRequest(engine: saved.engine, engineOriginal: saved) }))
+        }
+        var shown = Array(items.sorted(by: Self.railOrder).prefix(10))
+        if connection != nil && connectedProfile == nil {
+            shown.append(RailItem(id: "live-postgresql", name: endpoint.isEmpty ? "PostgreSQL" : endpoint, engine: nil,
+                                  favorite: false, lastConnected: nil, active: activeEngine == nil && !showingHome,
+                                  open: { activeEngine = nil; showingHome = false }))
+        }
+        for engine in EngineKind.allCases where engineState(engine).address != nil && engineLibrary.activeName(engine) == nil {
+            shown.append(RailItem(id: "live-" + engine.rawValue, name: engine.title, engine: engine, favorite: false,
+                                  lastConnected: nil, active: activeEngine == engine, open: { openEngine(engine) }))
+        }
+        return shown
+    }
+
+    private var connectionRail: some View {
+        VStack(spacing: 12) {
+            Button(action: goHome) { RowdyIcon(size: 38) }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Commands")
-                .keyboardShortcut("k", modifiers: .command)
-                .help("Search commands, tables, saved connections, and favorite queries")
-                .disabled(busy)
-                Spacer()
-                Menu {
-                    AppearanceOptions(selection: $appearance)
-                } label: {
-                    Image(systemName: "circle.lefthalf.filled")
-                }.accessibilityLabel("Appearance").help("Appearance · \(appearance.title)")
-                // ViewBuilder takes at most 10 children before macOS 14; keep the status labels in one group.
-                if activeEngine == nil {
-                    postgresHeaderLabels
-                } else {
-                    Label(routeStatus.identity, systemImage: "lock").lineLimit(1)
+                .padding(.bottom, 10)
+                .keyboardShortcut("1", modifiers: .command)
+                .accessibilityLabel("Home")
+                .help("Home")
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 12) {
+                    ForEach(railItems) { railBadge($0) }
+                    Button { connectionEditor = ConnectionEditorRequest() } label: {
+                        Image(systemName: "plus").font(.system(size: 15, weight: .semibold)).foregroundStyle(Color.white)
+                            .frame(width: 37, height: 37)
+                            .overlay(RoundedRectangle(cornerRadius: 11)
+                                .strokeBorder(Color.white.opacity(0.45), style: StrokeStyle(lineWidth: 1.5, dash: [4, 3])))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!profileStoreReady)
+                    .accessibilityLabel("New connection")
+                    .help("New connection")
                 }
+                .padding(.vertical, 4)
+                .frame(width: 64)
             }
-            .padding(10).foregroundStyle(highContrast ? Color.primary : Color.white).background(headerBackground)
-
-            if activeEngine == nil { postgresConnectionBar }
-
-            ZStack {
-                workbench.opacity(showingHome || activeEngine != nil ? 0 : 1)
-                    .allowsHitTesting(!showingHome && activeEngine == nil)
-                    .accessibilityHidden(showingHome || activeEngine != nil).disabled(showingHome || activeEngine != nil)
-                if showingHome && activeEngine == nil { home }
-                if let engine = activeEngine { engineWorkspace(engine) }
+            Spacer(minLength: 0)
+            Menu {
+                AppearanceOptions(selection: $appearance)
+            } label: {
+                Image(systemName: "circle.lefthalf.filled")
             }
-
-            statusStrip
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .frame(width: 40, height: 40)
+            .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.08)))
+            .accessibilityLabel("Appearance")
+            .help("Appearance · \(appearance.title)")
         }
-        .modifier(SurveyWorkspaceStyle(appearance: appearance))
+        .padding(.vertical, 14)
+        .frame(width: 64)
+        .frame(maxHeight: .infinity)
+        .background(theme.system ? Color(nsColor: .windowBackgroundColor) : theme.rail)
+        .environment(\.colorScheme, .dark)
     }
 
-    private var postgresHeaderLabels: some View {
-                Group {
-                    if activeProduction { Label("Production", systemImage: "exclamationmark.triangle.fill") }
-                    if !endpoint.isEmpty { Text(endpoint).lineLimit(1) }
-                    if allowRowEdits {
-                        Label("Row edits enabled", systemImage: "lock.open")
-                    }
-                    if !readOnlySQL {
-                        Label("SQL writes require review", systemImage: "checkmark.shield")
-                    }
-                    if !allowRowEdits && readOnlySQL {
-                        Label("Read-only", systemImage: "lock")
-                    }
-                }
-    }
-
-    private var postgresConnectionBar: some View {
-            HStack {
-                Picker("Connection", selection: $selectedProfile) {
-                    Text("New connection").tag(UUID?.none)
-                    ForEach(SavedConnection.ordered(profiles)) { profile in
-                        Text(profile.displayName).tag(Optional(profile.id))
-                    }
-                }.pickerStyle(.menu).labelsHidden()
-                SecureField("PostgreSQL connection URL", text: Binding(get: { url }, set: { value in
-                    if value != url { password = "" }
-                    url = value
-                }))
-                    .textFieldStyle(.roundedBorder).onSubmit(connect)
-                SecureField(profiles.contains(where: { $0.id == selectedProfile && $0.address == url && $0.rememberPassword == true }) ?
-                    "Override saved password" : "Password (optional)", text: $password)
-                    .textFieldStyle(.roundedBorder).frame(maxWidth: 145)
-                    .focused($passwordFocused).onSubmit(connect)
-                Button("Connect", action: connect).buttonStyle(.borderedProminent)
-                    .disabled(url.isEmpty || !pending.isEmpty)
-                Button("Disconnect", action: disconnect)
-                    .disabled(connection == nil || !pending.isEmpty)
-                Button(configuredSsh == nil ? "SSH…" : "SSH on…") { showSsh = true }
-                Menu("Profile actions") {
-                    Button("Connection library…") { showConnections = true }.disabled(!profileStoreReady)
-                    Button("New connection…") { connectionEditor = ConnectionEditorRequest() }.disabled(!profileStoreReady)
-                    Button(connectedProfile == nil ? "Save current profile" : "Edit current profile") {
-                        editCurrentProfile()
-                    }.disabled(connection == nil || !profileStoreReady)
-                    Button("Test connection", action: testConnection).disabled(url.isEmpty)
-                    Button("Remove saved profile…", role: .destructive) {
-                        profileToRemove = profiles.first { $0.id == selectedProfile }
-                    }.disabled(selectedProfile == nil || !profileStoreReady)
-                }
-                Button("Extensions", action: openExtensions).disabled(busy)
-                Menu("Activity") {
-                    Button("Server sessions and query history") { openActivity(.sessions) }
-                    Button("Largest tables") { showCatalogue("Largest tables", sql: Database.largestTables) }.disabled(connection == nil)
-                    Button("Indexes with zero scans") { showCatalogue("Indexes with zero scans", sql: Database.idleIndexes) }.disabled(connection == nil)
-                }
-                Button("Vector Lab", action: openWorkspaceVectorLab)
-                    .disabled(connection == nil)
-            }
-            .disabled(busy).padding(12)
-    }
-
-    /// Survey Office status bar: the Postgres connection, or the open engine page's identity.
-    private var routeStatus: (connected: Bool, connection: String, identity: String) {
-        guard let engine = activeEngine else {
-            let access = allowRowEdits ? "Row edits enabled" : readOnlySQL ? "Read-only" : "SQL writes require review"
-            let profile = connectedProfile.map { " / \($0.displayName)" } ?? ""
-            return (connection != nil, connection == nil ? "Not connected" : "Connected · \(endpoint)",
-                    "PostgreSQL\(profile) · \(access)")
+    private func railBadge(_ item: RailItem) -> some View {
+        let engineName = item.engine?.title ?? "PostgreSQL"
+        return Button(action: item.open) {
+            Text(TrailTheme.glyph(item.name))
+                .font(.trail(13, .bold))
+                .foregroundStyle(Color.white)
+                .frame(width: 40, height: 40)
+                .background(RoundedRectangle(cornerRadius: 11).fill(TrailTheme.badge(item.engine)))
+                .padding(2)
+                .overlay(RoundedRectangle(cornerRadius: 13)
+                    .strokeBorder(item.active ? TrailTheme.color(0xF2B48F) : Color.clear, lineWidth: 2).padding(-2))
+                .contentShape(Rectangle())
         }
-        var title = engine.title
-        let address: String?
-        let name: String?
+        .buttonStyle(.plain)
+        .help("\(item.name) · \(engineName)")
+        .accessibilityLabel("\(item.name), \(engineName)")
+        .accessibilityAddTraits(item.active ? AccessibilityTraits.isSelected : [])
+        .contextMenu {
+            Button("Open", action: item.open)
+            if let edit = item.edit { Button("Edit connection…", action: edit) }
+        }
+    }
+
+    private func goHome() {
+        if activeEngine != nil {
+            activeEngine = nil
+            showingHome = true
+        } else {
+            showingHome.toggle()
+        }
+    }
+
+    private func openProfileFromRail(_ profile: SavedConnection) {
+        guard !busy else { return }
+        activeEngine = nil
+        showingHome = false
+        prepareSavedConnection(profile)
+    }
+
+    private func openSavedEngine(_ saved: EngineConnection, secret: String = "") {
+        if secret.isEmpty, engineState(saved.engine).address != nil, engineLibrary.active[saved.engine] == saved.address {
+            openEngine(saved.engine)
+            return
+        }
+        engineLibrary.pending[saved.engine] = saved.id
+        engineLibrary.pendingSecret[saved.engine] = secret.isEmpty ? nil : secret
+        openEngine(saved.engine)
+        engineRoute = UUID()
+    }
+
+    /// The open engine page's identity, its status line and whether an operation is running.
+    private func engineState(_ engine: EngineKind) -> (title: String, address: String?, status: String, running: Bool) {
         switch engine {
         case .mongodb:
-            address = mongoWorkspace.session?.database
-            name = mongoWorkspace.session?.database
+            return (engine.title, mongoWorkspace.session?.database, mongoWorkspace.status, mongoWorkspace.operation != nil)
         case .redis:
-            address = redisWorkspace.session?.identity
-            name = redisWorkspace.session?.databaseName
+            return (engine.title, redisWorkspace.session?.identity, redisWorkspace.status, redisWorkspace.operation != nil)
         case .sqlite:
-            address = sqliteWorkspace.session.map { ($0.file.path as NSString).abbreviatingWithTildeInPath }
-            name = sqliteWorkspace.session?.file.lastPathComponent
+            return (engine.title, sqliteWorkspace.session.map { ($0.file.path as NSString).abbreviatingWithTildeInPath },
+                    sqliteWorkspace.status, sqliteWorkspace.operation != nil)
         case .mysql:
-            address = mySqlWorkspace.session?.identity
-            name = address.flatMap { $0.split(separator: "/").last.map(String.init) }
-            if let product = mySqlWorkspace.overview?.engine { title = product }
+            return (mySqlWorkspace.overview?.engine ?? engine.title, mySqlWorkspace.session?.identity,
+                    mySqlWorkspace.status, mySqlWorkspace.operation != nil)
         case .arango:
-            address = arangoWorkspace.session?.identity
-            name = address.flatMap { $0.split(separator: "/").last.map(String.init) }
+            return (engine.title, arangoWorkspace.session?.identity, arangoWorkspace.status, arangoWorkspace.operation != nil)
         case .cql:
-            address = cqlWorkspace.session?.identity
-            name = address.flatMap { $0.split(separator: "/").last.map(String.init) }
-            if let product = cqlWorkspace.session?.engine { title = product }
+            return (cqlWorkspace.session?.engine ?? engine.title, cqlWorkspace.session?.identity,
+                    cqlWorkspace.status, cqlWorkspace.operation != nil)
         }
-        var identity = title
-        if let name { identity += " / " + name }
-        identity += " · Read-only"
-        let summary: String = address.map { "Connected · " + $0 } ?? "Not connected"
-        return (address != nil, summary, identity)
+    }
+
+    private func cancelEngineOperation(_ engine: EngineKind) {
+        switch engine {
+        case .mongodb: mongoWorkspace.operation?.cancel()
+        case .redis: redisWorkspace.operation?.cancel()
+        case .sqlite: sqliteWorkspace.operation?.cancel()
+        case .mysql: mySqlWorkspace.operation?.cancel()
+        case .arango: arangoWorkspace.operation?.cancel()
+        case .cql: cqlWorkspace.operation?.cancel()
+        }
+    }
+
+    // MARK: Status bar
+
+    /// Connected state, the operation detail, then engine and access state.
+    private var routeStatus: (connected: Bool, detail: String, identity: String, access: String) {
+        guard let engine = activeEngine else {
+            let access = allowRowEdits ? "Row edits on" : readOnlySQL ? "Read-only" : "SQL writes reviewed"
+            return (connection != nil, status, connection == nil ? "PostgreSQL" : "PostgreSQL · \(endpoint)", access)
+        }
+        let state = engineState(engine)
+        return (state.address != nil, state.status, state.address.map { "\(state.title) · \($0)" } ?? state.title, "Read-only")
     }
 
     private var statusStrip: some View {
         let route = routeStatus
-        return SurveyStatusBar(connected: route.connected, connection: route.connection, identity: route.identity) {
+        let running = activeEngine.map { engineState($0).running } ?? false
+        return TrailStatusBar(connected: route.connected) {
+            if busy || running { ProgressView().controlSize(.small) }
+            Text(route.detail).textSelection(.enabled).truncationMode(.tail).help(route.detail)
+            if let operationStarted, activeEngine == nil {
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    operationTime("Running", elapsed: operationStarted.duration(to: .now))
+                }.fixedSize()
+            } else if let lastOperation, activeEngine == nil {
+                operationTime("Last operation", elapsed: lastOperation).fixedSize()
+            }
+            if let sqlCancellation, activeEngine == nil {
+                Button(cancelTitle(sqlCancellation.kind), action: cancelSQL)
+                    .keyboardShortcut(.cancelAction).disabled(cancellingSQL)
+            } else if let engine = activeEngine, running {
+                Button("Cancel") { cancelEngineOperation(engine) }.keyboardShortcut(.cancelAction)
+            }
+        } trailing: {
             if activeEngine == nil {
                 Button("Session log") { showingSessionLog.toggle() }
                     .popover(isPresented: $showingSessionLog, arrowEdge: .bottom) {
                         WorkspaceSessionLog(events: sessionEvents)
                     }
             }
-            if busy { ProgressView().controlSize(.small) }
-            if activeEngine == nil { Text(status).textSelection(.enabled).lineLimit(1) }
-            Spacer()
-            if let operationStarted {
-                TimelineView(.periodic(from: .now, by: 1)) { _ in
-                    operationTime("Running", elapsed: operationStarted.duration(to: .now))
-                }.fixedSize()
-            } else if let lastOperation {
-                operationTime("Last operation", elapsed: lastOperation).fixedSize()
-            }
-            if let sqlCancellation {
-                Button(cancelTitle(sqlCancellation.kind), action: cancelSQL)
-                    .keyboardShortcut(.cancelAction).disabled(cancellingSQL)
-            }
-        }.controlSize(.small)
+            Text(route.identity).truncationMode(.middle).help(route.identity)
+            Text(route.access).fixedSize()
+        }
+        .buttonStyle(.link)
+        .controlSize(.small)
     }
 
     private func operationTime(_ label: String, elapsed: Duration) -> some View {
         Text("\(label) · \(elapsed.formatted(.time(pattern: .minuteSecond(padMinuteToLength: 2))))")
-            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            .font(.trail(12).monospacedDigit()).foregroundStyle(theme.ink3)
     }
 
     private func cancelTitle(_ kind: SQLCancellation.Kind) -> String {
@@ -1025,303 +1070,760 @@ private struct Workspace: View {
         }
     }
 
-    private var workbench: some View {
-        HSplitView {
-            if showObjectExplorer {
-                VStack(alignment: .leading, spacing: 9) {
-                    HStack {
-                        Text("Object explorer").font(.headline)
-                        Spacer()
-                        Button(action: refreshSchema) { Image(systemName: "arrow.clockwise") }
-                            .accessibilityLabel("Refresh schema").help("Refresh schema").disabled(connection == nil)
+    // MARK: PostgreSQL workspace
+
+    private var postgresWorkspace: some View {
+        HStack(spacing: 0) {
+            postgresSidebar.disabled(busy)
+            VStack(spacing: 0) {
+                TrailTabStrip(tabs: postgresTabs, newTab: {
+                    guard !busy else { return }
+                    showingHome = false
+                    addTab()
+                    editorFocusRequest += 1
+                })
+                HStack(spacing: 0) {
+                    Group {
+                        if showingQuery { queryPane } else { tablePane }
                     }
-                    TextField("Find object", text: $search).textFieldStyle(.roundedBorder)
-                    installedExtensionMenu
-                    let matches = relations.filter {
-                        search.isEmpty || $0.qualified.localizedCaseInsensitiveContains(search)
-                    }
-                    if connection == nil {
-                        HStack {
-                            RowdyArt(pose: "10-offline", size: 40)
-                            Text("Connect to PostgreSQL to browse objects.").foregroundStyle(.secondary)
-                        }
-                    } else if matches.isEmpty {
-                        HStack {
-                            RowdyArt(pose: "07-empty-search", size: 40)
-                            Text(relations.isEmpty ? "No readable tables or views for this role." : "No matching objects.")
-                                .foregroundStyle(.secondary)
-                        }
-                    } else if selected == nil {
-                        HStack {
-                            RowdyArt(pose: "04-find-object", size: 40)
-                            Text("Choose a relation to inspect.").foregroundStyle(.secondary)
-                        }
-                    }
-                    let schemas = Dictionary(grouping: matches, by: \.schema)
-                    List(selection: $selected) {
-                        ForEach(schemas.keys.sorted(), id: \.self) { schema in
-                            Section(schema) {
-                                ForEach(schemas[schema] ?? [], id: \.self) { relation in
-                                    Label(relation.name, systemImage: "tablecells")
-                                        .help(relation.qualified).tag(relation)
-                                }
-                            }
-                        }
-                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    postgresInspector
                 }
-                .disabled(busy).padding(12).frame(minWidth: 200, idealWidth: 240)
             }
-
-                VStack(alignment: .leading, spacing: 12) {
-                    Text(title).font(.title2.bold())
-                    HStack {
-                        Picker("Inspect", selection: $section) {
-                            ForEach(RelationSection.allCases) { Text($0.rawValue).tag($0) }
-                        }.pickerStyle(.segmented).disabled(selected == nil || busy)
-                        Button { refreshTableView() } label: { Image(systemName: "arrow.clockwise") }
-                            .accessibilityLabel("Refresh table view").help("Refresh table view")
-                            .disabled(!canRefreshTableView)
-                        Menu("Table") {
-                            ForEach(Array(RelationSection.allCases.enumerated()), id: \.element) { index, view in
-                                Button(view == .relationships ? "Relationship diagram" : view.rawValue) {
-                                    selectTableView(view)
-                                }.keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: [.command, .option])
-                            }
-                            Divider()
-                            Button("Query this table in SQL") { openTableDraft() }
-                        }.disabled(showingHome || connection == nil || selected == nil || busy)
-                        Menu("Export") {
-                            Button("CSV…") { exportRows(asJSON: false) }
-                            Button("JSON…") { exportRows(asJSON: true) }
-                        }.disabled(result.columns.isEmpty || busy)
-                        Button("Chart", action: openNewChart)
-                            .disabled(visibleRows.isEmpty || busy)
-                    }
-                    if displayedQuery == tabs[activeTab].id {
-                        let tab = tabs[activeTab]
-                        if tab.batch.count > 1 || !tab.plans.isEmpty {
-                            HStack {
-                                Picker("Query output", selection: Binding(
-                                    get: { tabs[activeTab].selectedPlan.map(QueryOutput.plan) ?? .result(tabs[activeTab].selectedResult) },
-                                    set: { output in
-                                        switch output {
-                                        case .result(let index):
-                                            tabs[activeTab].selectedPlan = nil
-                                            tabs[activeTab].selectedResult = index
-                                        case .plan(let index):
-                                            tabs[activeTab].selectedPlan = index
-                                        }
-                                        showTab()
-                                    })) {
-                                    if tab.batch.isEmpty {
-                                        Text("Query results").tag(QueryOutput.result(0))
-                                    } else {
-                                        ForEach(tab.batch.indices, id: \.self) {
-                                            Text("Result \($0 + 1)").tag(QueryOutput.result($0))
-                                        }
-                                    }
-                                    ForEach(tab.plans.indices, id: \.self) {
-                                        Text("Query plan \($0 + 1)").tag(QueryOutput.plan($0))
-                                    }
-                                }.pickerStyle(.menu)
-                                if let index = tab.selectedPlan {
-                                    Button {
-                                        tabs[activeTab].plans.remove(at: index)
-                                        tabs[activeTab].selectedPlan = nil
-                                        showTab()
-                                    } label: {
-                                        Label("Close query plan", systemImage: "xmark").labelStyle(.iconOnly)
-                                    }
-                                }
-                            }.disabled(busy)
-                        }
-                    }
-                    if displayedQuery == tabs[activeTab].id,
-                       let index = tabs[activeTab].selectedPlan {
-                        let plan = tabs[activeTab].plans[index]
-                        PostgresPlanView(plan: plan).id(plan.id)
-                    } else {
-                        rowActions
-                        if !result.columns.isEmpty { resultTools }
-                        HSplitView {
-                            results.frame(minWidth: 240)
-                            inspector.frame(minWidth: 180, idealWidth: 220)
-                        }
-                    }
-                    if !pending.isEmpty || resultRelation != nil { stagedChangesBar }
-                    Divider()
-                    HStack {
-                        Picker("SQL tab", selection: Binding(get: { activeTab }, set: {
-                            activeTab = $0
-                            showTab()
-                            saveDrafts()
-                        })) {
-                            ForEach(tabs.indices, id: \.self) { index in
-                                Text(tabs[index].favorite ? "★ \(tabs[index].title)" : tabs[index].title).tag(index)
-                            }
-                        }.pickerStyle(.menu)
-                        Button { addTab() } label: { Label("New tab", systemImage: "plus") }
-                            .keyboardShortcut("t", modifiers: .command)
-                        Button(action: closeTab) { Label("Close tab", systemImage: "xmark") }
-                            .disabled(tabs.count == 1)
-                        Button("Query history") { openActivity(.history) }
-                        Menu("Query tools") {
-                            // Sections keep each builder under the 10-child limit that applies before macOS 14.
-                            Section {
-                                Button("Query details…", action: editTabDetails)
-                                Button("Open SQL file…", action: openSQLFile)
-                                Button("Save SQL file…", action: saveSQLFile)
-                                Button("Copy selected row as JSON", action: copySelectedRow)
-                                    .disabled(selectedRow == nil)
-                            }
-                            Section {
-                                Button("Save as snippet…", action: beginSnippet)
-                                Button("Query library…") { queryPanel = .library }
-                                Button("Saved charts…") { showSavedCharts = true }
-                                    .disabled(tabs[activeTab].charts.isEmpty)
-                                Button("Reopen closed query", action: reopenTab)
-                                    .keyboardShortcut("t", modifiers: [.command, .shift])
-                                    .disabled(library.closed.isEmpty)
-                            }
-                            Section {
-                                Button("Move tab left") { moveActiveTab(by: -1) }
-                                    .disabled(activeTab == 0)
-                                Button("Move tab right") { moveActiveTab(by: 1) }
-                                    .disabled(activeTab == tabs.count - 1)
-                            }
-                        }
-                    }.disabled(busy)
-                    SQLEditor(text: Binding(get: { tabs[activeTab].sql }, set: {
-                        tabs[activeTab].sql = $0
-                        saveDrafts()
-                    }), selection: $tabs[activeTab].selection, editable: !busy, focusRequest: editorFocusRequest)
-                        .frame(height: 100)
-                    let caret = SQLLanguage.caretLocation(tabs[activeTab].sql, utf16Offset: tabs[activeTab].selection.location)
-                    Text("Ln \(caret.line), Col \(caret.column) · PostgreSQL · UTF-8")
-                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    HStack {
-                        Toggle("Read-only SQL", isOn: $readOnlySQL)
-                            .toggleStyle(.checkbox).disabled(busy || connection == nil)
-                            .help("Turn off to review and confirm each run that can write to PostgreSQL.")
-                        Button("Run statement") { runSQL(explain: false) }
-                            .keyboardShortcut(.return, modifiers: .command)
-                            .disabled(!canRun)
-                        Button("Run all") { runSQL(explain: false, all: true) }
-                            .keyboardShortcut(.return, modifiers: [.command, .shift])
-                            .disabled(!canRun)
-                        Button("Explain plan") { runSQL(explain: true) }
-                            .disabled(!canRun)
-                        Button("Format SQL", action: formatSQL)
-                            .keyboardShortcut("f", modifiers: [.command, .shift])
-                            .disabled(busy || tabs[activeTab].sql.isEmpty)
-                        Button("Completions", action: completeSQL)
-                            .keyboardShortcut(" ", modifiers: .control)
-                            .disabled(busy)
-                    }
-                }.padding(14).frame(minWidth: 540)
-            }
-
+            .frame(minWidth: 540)
+        }
     }
 
-    private var home: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                HStack(spacing: 18) {
-                    RowdyArt(pose: "01-welcome", size: 88)
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Survey Office").font(.largeTitle.bold())
-                        Text(connection == nil ? "Open a database workspace to browse your data." : endpoint)
-                            .foregroundStyle(.secondary)
-                        if let profile = connectedProfile { Text(profile.displayName).font(.callout) }
-                    }
-                    Spacer()
-                    if connection != nil {
-                        Button("Refresh insights") {
-                            homeSnapshot = nil
-                            homeRequestID = UUID()
-                        }.disabled(busy)
-                    }
-                }
-                if let facts = homeSnapshot?.overview, homeResponseID == homeRequestID {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 135), spacing: 12)], spacing: 12) {
-                        homeMetric("Tables", value: facts.tables, detail: facts.database)
-                        if facts.vectorColumns > 0 {
-                            homeMetric("Vector columns", value: facts.vectorColumns.formatted(), detail: "Ready to explore")
-                        }
-                        homeMetric("Extensions", value: facts.extensions, detail: "Installed")
-                        homeMetric("Database size", value: facts.size, detail: "PostgreSQL \(facts.version)")
-                    }
-                }
-                homeRoutes
-                HStack {
-                    RowdyArt(pose: "02-choose-engine", size: 40)
-                    Text("Other databases").font(.headline)
-                }
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), alignment: .leading)], alignment: .leading) {
-                    Button { openEngine(.mongodb) } label: {
-                        Label("Open MongoDB", systemImage: "doc.text.magnifyingglass")
-                    }
-                    Button { openEngine(.redis) } label: {
-                        Label("Open Redis", systemImage: "key")
-                    }
-                    Button { openEngine(.sqlite) } label: {
-                        Label("Open SQLite file", systemImage: "folder")
-                    }
-                    Button { openEngine(.mysql) } label: {
-                        Label("Open MySQL or MariaDB", systemImage: "tablecells")
-                    }
-                    Button { openEngine(.arango) } label: {
-                        Label("Open ArangoDB", systemImage: "point.topleft.down.curvedto.point.bottomright.up")
-                    }
-                    Button { openEngine(.cql) } label: {
-                        Label("Open Cassandra or ScyllaDB", systemImage: "tablecells")
-                    }
-                }
-                if let snapshot = homeSnapshot, homeResponseID == homeRequestID {
-                    homeInsights(snapshot)
-                } else if connection != nil && homeResponseID == homeRequestID {
-                    Text("Database insights are unavailable.").foregroundStyle(.secondary)
-                }
-                homeRecent
-            }.padding(24).frame(maxWidth: 1060).frame(maxWidth: .infinity)
+    /// The SQL tab is shown unless a table, a view or a catalogue result is open in the first tab.
+    private var showingQuery: Bool {
+        displayedQuery != nil || (selected == nil && result.columns.isEmpty && inspectedRelation == nil)
+    }
+
+    private var postgresTabs: [TrailTab] {
+        var items: [TrailTab] = []
+        let query = showingQuery
+        if let selected {
+            items.append(TrailTab(id: "relation", title: selected.name, systemImage: "tablecells", active: !query,
+                                  select: showTableTab, close: closeTableTab))
+        } else if !query {
+            items.append(TrailTab(id: "result", title: title, systemImage: "list.bullet.rectangle", active: true,
+                                  select: {}, close: closeTableTab))
         }
+        for index in tabs.indices {
+            let tab = tabs[index]
+            var close: (() -> Void)?
+            if tabs.count > 1 { close = { closeQueryTab(index) } }
+            items.append(TrailTab(id: tab.id.uuidString, title: (tab.favorite ? "★ " : "") + tab.title, systemImage: nil,
+                                  active: query && index == activeTab, select: { selectQueryTab(index) }, close: close))
+        }
+        return items
+    }
+
+    private func selectQueryTab(_ index: Int) {
+        guard !busy, tabs.indices.contains(index) else { return }
+        showingHome = false
+        activeTab = index
+        showTab()
+        saveDrafts()
+    }
+
+    private func closeQueryTab(_ index: Int) {
+        guard !busy, tabs.indices.contains(index) else { return }
+        activeTab = index
+        closeTab()
+    }
+
+    private func showTableTab() {
+        guard !busy, selected != nil, connection != nil else { return }
+        showingHome = false
+        if displayedQuery != nil { browse() }
+    }
+
+    private func closeTableTab() {
+        guard !busy else { return }
+        selected = nil
+        showTab()
+    }
+
+    private struct RelationGroup: Identifiable {
+        let title: String
+        let relations: [Relation]
+        var id: String { title }
+    }
+
+    private static func relationGroupTitle(_ kind: String) -> String {
+        switch kind {
+        case "v": return "Views"
+        case "m": return "Materialized views"
+        case "f": return "Foreign tables"
+        default: return "Tables"
+        }
+    }
+
+    private static func relationKind(_ relation: Relation) -> String {
+        switch relation.kind {
+        case "v": return "View"
+        case "m": return "Materialized view"
+        case "f": return "Foreign table"
+        case "p": return "Partitioned table"
+        default: return "Table"
+        }
+    }
+
+    private var relationGroups: [RelationGroup] {
+        let matches = relations.filter { search.isEmpty || $0.qualified.localizedCaseInsensitiveContains(search) }
+        let grouped = Dictionary(grouping: matches) { "\($0.schema) · \(Self.relationGroupTitle($0.kind))" }
+        return grouped.keys.sorted().map { RelationGroup(title: $0, relations: grouped[$0] ?? []) }
+    }
+
+    private func openRelation(_ relation: Relation) {
+        guard !busy else { return }
+        showingHome = false
+        if selected == relation { showTableTab() } else { selected = relation }
+    }
+
+    private var postgresSidebar: some View {
+        let profile = connectedProfile
+        return TrailSidebar(title: connection == nil ? "PostgreSQL" : (profile?.displayName ?? "PostgreSQL"),
+                            connected: connection != nil,
+                            detail: connection == nil ? "Not connected" : "PostgreSQL · \(endpoint)",
+                            production: connection != nil && activeProduction) {
+            VStack(alignment: .leading, spacing: 0) {
+                TrailFindField(label: "Find", prompt: "Tables, views…", text: $search)
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 1) {
+                        postgresObjectList
+                        postgresToolList
+                    }
+                    .padding(8)
+                }
+            }
+        } footer: {
+            HStack(spacing: 8) {
+                Menu("Connection") {
+                    Section {
+                        Button(profile == nil ? "Save connection…" : "Connection details…", action: editCurrentProfile)
+                            .disabled(connection == nil || !profileStoreReady)
+                        Button("Edit connection…") {
+                            if let profile { connectionEditor = ConnectionEditorRequest(original: profile) }
+                        }.disabled(profile == nil || !profileStoreReady)
+                        Button("SSH settings…") { showSsh = true }
+                        Button("Test connection", action: testConnection).disabled(url.isEmpty)
+                    }
+                    Section {
+                        Button("Connection library…") { showConnections = true }.disabled(!profileStoreReady)
+                        Button("Remove saved connection…", role: .destructive) {
+                            profileToRemove = profiles.first { $0.id == selectedProfile }
+                        }.disabled(selectedProfile == nil || !profileStoreReady)
+                    }
+                }
+                .trailMenu()
+                Button(action: refreshSchema) { Image(systemName: "arrow.clockwise") }
+                    .accessibilityLabel("Refresh schema").help("Refresh schema").disabled(connection == nil)
+                Spacer(minLength: 4)
+                if connection != nil {
+                    Button("Disconnect", action: disconnect).disabled(!pending.isEmpty)
+                }
+            }
+            .buttonStyle(.trail)
+            .controlSize(.small)
+            .padding(10)
+            .overlay(alignment: .top) { Rectangle().fill(theme.line).frame(height: 1) }
+        }
+    }
+
+    @ViewBuilder private var postgresObjectList: some View {
+        if connection == nil {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Choose a saved connection in the rail, or open a new one.")
+                    .font(.trail(13)).foregroundStyle(theme.ink3).fixedSize(horizontal: false, vertical: true)
+                Button("New connection") { connectionEditor = ConnectionEditorRequest() }
+                    .buttonStyle(.trail).disabled(!profileStoreReady)
+            }
+            .padding(10)
+        } else if relationGroups.isEmpty {
+            TrailEmptyState(text: relations.isEmpty ? "No readable tables or views for this role." : "No matching objects.",
+                            size: 72)
+        } else {
+            ForEach(relationGroups) { group in
+                TrailGroupHeader(title: group.title, count: group.relations.count, first: group.id == relationGroups.first?.id)
+                ForEach(group.relations, id: \.self) { relation in
+                    TrailSidebarRow(title: relation.name, selected: selected == relation) { openRelation(relation) }
+                        .help(relation.qualified)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var postgresToolList: some View {
+        if connection != nil {
+            TrailGroupHeader(title: "Extensions")
+            ForEach(installedDestinations) { item in
+                TrailSidebarRow(title: item.title, systemImage: "puzzlepiece.extension", selected: false) {
+                    openInstalledExtension(item)
+                }
+            }
+            TrailSidebarRow(title: "All extensions…", systemImage: "square.grid.2x2", selected: false, action: openExtensions)
+            TrailGroupHeader(title: "Activity")
+            TrailSidebarRow(title: "Sessions and history", systemImage: "waveform.path.ecg", selected: false) {
+                openActivity(.sessions)
+            }
+            TrailSidebarRow(title: "Largest tables", systemImage: "chart.bar", selected: false) {
+                showCatalogue("Largest tables", sql: Database.largestTables)
+            }
+            TrailSidebarRow(title: "Indexes with zero scans", systemImage: "line.3.horizontal.decrease", selected: false) {
+                showCatalogue("Indexes with zero scans", sql: Database.idleIndexes)
+            }
+        }
+        Group {
+            TrailGroupHeader(title: "Queries")
+            TrailSidebarRow(title: "Query library…", systemImage: "books.vertical", selected: false) { queryPanel = .library }
+            ForEach(history.prefix(5)) { entry in
+                TrailSidebarRow(title: entry.sql.replacingOccurrences(of: "\n", with: " "), mono: true, selected: false) {
+                    showingHome = false
+                    addTab(SQLDraft(title: "From history", sql: entry.sql))
+                    editorFocusRequest += 1
+                }
+            }
+        }
+    }
+
+    private var postgresReadOnlyPill: some View {
+        TrailReadOnlyPill(editing: allowRowEdits || !readOnlySQL, editable: connection != nil) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Access for this session").font(.trail(15, .bold)).foregroundStyle(theme.ink)
+                if !endpoint.isEmpty { Text(endpoint).font(.trailMono(11.5)).foregroundStyle(theme.ink3) }
+                Toggle("Read-only SQL", isOn: $readOnlySQL)
+                    .toggleStyle(.switch).disabled(busy || connection == nil)
+                    .help("Turn off to review and confirm each run that can write to PostgreSQL.")
+                Text("When off, every SQL run that can write waits for your review.")
+                    .font(.trail(12)).foregroundStyle(theme.ink3).fixedSize(horizontal: false, vertical: true)
+                Toggle("Enable row edits", isOn: $allowRowEdits)
+                    .toggleStyle(.switch).disabled(connection == nil || busy)
+                Text("Staged inserts, updates and deletes are applied only after review.")
+                    .font(.trail(12)).foregroundStyle(theme.ink3).fixedSize(horizontal: false, vertical: true)
+                if activeProduction { TrailProductionNote() }
+            }
+        }
+    }
+
+    private var tableBreadcrumb: String {
+        let database = connectedProfile?.displayName ?? (connection == nil ? "PostgreSQL" : "PostgreSQL")
+        guard let selected else { return database }
+        return "\(database) / \(selected.schema)"
+    }
+
+    private var tableMeta: String {
+        guard selected != nil else { return result.columns.isEmpty ? "" : "\(result.rows.count) rows" }
+        if let resultRelation, resultRelation == selected, section == .rows {
+            return "Page \(tablePage + 1) · \(result.rows.count) rows"
+        }
+        return section.rawValue
+    }
+
+    private var tablePane: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            TrailObjectHeader(path: tableBreadcrumb, title: selected?.name ?? title,
+                              type: selected.map(Self.relationKind), meta: tableMeta) {
+                postgresReadOnlyPill
+            }
+            TrailViewBar {
+                if selected != nil {
+                    TrailSegmented("Table view", selection: Binding(get: { section }, set: { selectTableView($0) }),
+                                   segments: RelationSection.allCases.map {
+                                       TrailSegment($0 == .relationships ? "Relations" : $0 == .columns ? "Structure" : $0.rawValue, $0)
+                                   })
+                    .disabled(busy)
+                }
+            } tools: {
+                TextField("Filter loaded rows", text: $gridOptions.search).trailField(mono: true).frame(width: 220)
+                    .disabled(busy || result.columns.isEmpty)
+                Button { refreshTableView() } label: { Image(systemName: "arrow.clockwise") }
+                    .accessibilityLabel("Refresh table view").help("Refresh table view")
+                    .disabled(!canRefreshTableView)
+                Menu("Table") {
+                    ForEach(Array(RelationSection.allCases.enumerated()), id: \.element) { index, view in
+                        Button(view == .relationships ? "Relationship diagram" : view.rawValue) {
+                            selectTableView(view)
+                        }.keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: [.command, .option])
+                    }
+                    Divider()
+                    Button("Query this table in SQL") { openTableDraft() }
+                }
+                .trailMenu()
+                .disabled(showingHome || connection == nil || selected == nil || busy)
+                exportMenu
+                Button("Chart…", action: openNewChart).disabled(visibleRows.isEmpty || busy)
+            }
+            rowActions
+            results
+                .trailPanel()
+                .padding(.horizontal, 24)
+                .padding(.top, 12)
+                .padding(.bottom, 12)
+            if !pending.isEmpty || resultRelation != nil {
+                stagedChangesBar.padding(.horizontal, 24).padding(.bottom, 12)
+            }
+        }
+    }
+
+    private var exportMenu: some View {
+        Menu("Export") {
+            Button("CSV…") { exportRows(asJSON: false) }
+            Button("JSON…") { exportRows(asJSON: true) }
+        }
+        .trailMenu()
+        .disabled(result.columns.isEmpty || busy)
+    }
+
+    private var queryPane: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
+                queryToolbar
+                SQLEditor(text: Binding(get: { tabs[activeTab].sql }, set: {
+                    tabs[activeTab].sql = $0
+                    saveDrafts()
+                }), selection: $tabs[activeTab].selection, editable: !busy, focusRequest: editorFocusRequest)
+                    .frame(minHeight: 120, idealHeight: 190, maxHeight: 260)
+                let caret = SQLLanguage.caretLocation(tabs[activeTab].sql, utf16Offset: tabs[activeTab].selection.location)
+                Text("Ln \(caret.line), Col \(caret.column) · PostgreSQL · UTF-8")
+                    .font(.trail(11.5).monospacedDigit()).foregroundStyle(theme.ink3)
+                    .padding(.horizontal, 16).padding(.vertical, 6)
+            }
+            .background(theme.surface)
+            .overlay(alignment: .bottom) { Rectangle().fill(theme.line).frame(height: 1) }
+            resultSection
+        }
+    }
+
+    private var queryToolbar: some View {
+        HStack(spacing: 8) {
+            Button { runSQL(explain: false) } label: {
+                HStack(spacing: 8) {
+                    Text("Run")
+                    Text("⌘↩").font(.trailMono(11, .medium)).opacity(0.85)
+                }
+            }
+            .buttonStyle(.trailPrimary)
+            .keyboardShortcut(.return, modifiers: .command)
+            .disabled(!canRun)
+            Button("Run all") { runSQL(explain: false, all: true) }
+                .keyboardShortcut(.return, modifiers: [.command, .shift])
+                .disabled(!canRun)
+            Button("Explain") { runSQL(explain: true) }.disabled(!canRun)
+            Button("Format", action: formatSQL)
+                .keyboardShortcut("f", modifiers: [.command, .shift])
+                .disabled(busy || tabs[activeTab].sql.isEmpty)
+            Button("Complete", action: completeSQL)
+                .keyboardShortcut(" ", modifiers: .control)
+                .disabled(busy)
+            Spacer(minLength: 8)
+            Label(readOnlySQL ? "Read-only transaction" : "Writes need review", systemImage: readOnlySQL ? "lock" : "checkmark.shield")
+                .font(.trail(12.5, .medium))
+                .foregroundStyle(readOnlySQL ? theme.okText : theme.warningText)
+            queryToolsMenu
+            Button("History") { openActivity(.history) }
+        }
+        .buttonStyle(.trail)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .overlay(alignment: .bottom) { Rectangle().fill(theme.track).frame(height: 1) }
+    }
+
+    private var queryToolsMenu: some View {
+        Menu("Query") {
+            // Sections keep each builder under the 10-child limit that applies before macOS 14.
+            Section {
+                Button("Query details…", action: editTabDetails)
+                Button("Open SQL file…", action: openSQLFile)
+                Button("Save SQL file…", action: saveSQLFile)
+                Button("Copy selected row as JSON", action: copySelectedRow)
+                    .disabled(selectedRow == nil)
+            }
+            Section {
+                Button("Save as snippet…", action: beginSnippet)
+                Button("Query library…") { queryPanel = .library }
+                Button("Saved charts…") { showSavedCharts = true }
+                    .disabled(tabs[activeTab].charts.isEmpty)
+                Button("Reopen closed query", action: reopenTab)
+                    .keyboardShortcut("t", modifiers: [.command, .shift])
+                    .disabled(library.closed.isEmpty)
+            }
+            Section {
+                Button("Move tab left") { moveActiveTab(by: -1) }
+                    .disabled(activeTab == 0)
+                Button("Move tab right") { moveActiveTab(by: 1) }
+                    .disabled(activeTab == tabs.count - 1)
+            }
+        }
+        .trailMenu()
+        .disabled(busy)
+    }
+
+    private var resultSummary: String {
+        let rows = result.truncated ? "\(result.rows.count)+ rows" : "\(result.rows.count) rows"
+        guard let lastOperation else { return rows }
+        let parts = lastOperation.components
+        let milliseconds = parts.seconds * 1_000 + parts.attoseconds / 1_000_000_000_000_000
+        return "\(rows) · \(milliseconds) ms"
+    }
+
+    private var resultSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                if displayedQuery == tabs[activeTab].id && (tabs[activeTab].batch.count > 1 || !tabs[activeTab].plans.isEmpty) {
+                    queryOutputPicker
+                } else {
+                    TrailCaps("Result")
+                }
+                if !result.columns.isEmpty {
+                    Text(resultSummary).font(.trail(13)).foregroundStyle(theme.ink2)
+                }
+                Spacer(minLength: 8)
+                Group {
+                    TextField("Filter loaded rows", text: $gridOptions.search).trailField(mono: true).frame(width: 200)
+                    Button("Reset view") { gridOptions = ResultGridOptions() }
+                        .disabled(gridOptions.search.isEmpty && gridOptions.filters.isEmpty && gridOptions.sort == nil)
+                    Button("Copy", action: copyResultSelection)
+                        .disabled(checkedRows.isEmpty && selectedRow == nil)
+                        .help("Copy the checked or selected rows")
+                    exportMenu
+                    Button { openNewChart() } label: { Label("Chart…", systemImage: "chart.bar.xaxis") }
+                        .disabled(visibleRows.isEmpty || busy)
+                }
+                .disabled(result.columns.isEmpty || busy)
+            }
+            .buttonStyle(.trail)
+            if displayedQuery == tabs[activeTab].id, let index = tabs[activeTab].selectedPlan,
+               tabs[activeTab].plans.indices.contains(index) {
+                let plan = tabs[activeTab].plans[index]
+                PostgresPlanView(plan: plan).id(plan.id).trailPanel()
+            } else {
+                results.trailPanel()
+            }
+            if !pending.isEmpty { stagedChangesBar }
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 14)
+        .padding(.bottom, 12)
+    }
+
+    private var queryOutputPicker: some View {
+        let tab = tabs[activeTab]
+        return HStack(spacing: 6) {
+            Picker("Query output", selection: Binding(
+                get: { tabs[activeTab].selectedPlan.map(QueryOutput.plan) ?? .result(tabs[activeTab].selectedResult) },
+                set: { output in
+                    switch output {
+                    case .result(let index):
+                        tabs[activeTab].selectedPlan = nil
+                        tabs[activeTab].selectedResult = index
+                    case .plan(let index):
+                        tabs[activeTab].selectedPlan = index
+                    }
+                    showTab()
+                })) {
+                if tab.batch.isEmpty {
+                    Text("Query results").tag(QueryOutput.result(0))
+                } else {
+                    ForEach(tab.batch.indices, id: \.self) {
+                        Text("Result \($0 + 1)").tag(QueryOutput.result($0))
+                    }
+                }
+                ForEach(tab.plans.indices, id: \.self) {
+                    Text("Query plan \($0 + 1)").tag(QueryOutput.plan($0))
+                }
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .fixedSize()
+            if let index = tab.selectedPlan {
+                Button {
+                    tabs[activeTab].plans.remove(at: index)
+                    tabs[activeTab].selectedPlan = nil
+                    showTab()
+                } label: {
+                    Label("Close query plan", systemImage: "xmark").labelStyle(.iconOnly)
+                }
+                .buttonStyle(.plain)
+                .help("Close query plan")
+            }
+        }
+        .disabled(busy)
+    }
+
+    private var postgresInspector: some View {
+        let row: Int? = selectedRow.flatMap { result.rows.indices.contains($0) ? $0 : nil }
+        var facts: [EngineFact] = []
+        if let picked = row {
+            for index in result.columns.indices {
+                facts.append(EngineFact(result.columns[index],
+                                        result.isNull(row: picked, column: index) ? "SQL NULL" : result.rows[picked][index]))
+            }
+        }
+
+        let title: String? = row.map { "Row \($0 + 1)" }
+        let subtitle: String? = row == nil ? nil : "Selected from \(result.rows.count) rows"
+        return TrailInspector("Row", title: title, subtitle: subtitle, facts: facts, production: activeProduction) {
+            if let row {
+                HStack(spacing: 8) {
+                    Button("Copy as JSON", action: copySelectedRow).disabled(busy)
+                    if resultRelation != nil {
+                        Button("Follow foreign key…") { openReferences(row) }.disabled(busy)
+                    }
+                }
+            } else {
+                Text("Select a row to inspect its values.").font(.trail(13)).foregroundStyle(theme.ink3)
+            }
+        }
+    }
+
+    // MARK: Home
+
+    private var home: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("DB Cowboy").font(.trail(15, .bold)).tracking(-0.2).foregroundStyle(theme.ink)
+                Spacer()
+                TrailCommandButton(width: 420, prompt: "Search connections, tables and commands")
+                Spacer()
+                Color.clear.frame(width: 120, height: 1)
+            }
+            .padding(.horizontal, 24)
+            .frame(height: 52)
+            .overlay(alignment: .bottom) { Rectangle().fill(theme.line).frame(height: 1) }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 36) {
+                    homeHero
+                    HStack(alignment: .top, spacing: 24) {
+                        homeRecent.frame(maxWidth: .infinity)
+                        homeEngines.frame(width: 400)
+                    }
+                    if connection != nil { homeDatabase }
+                    HStack(spacing: 12) {
+                        Image(systemName: "lock").foregroundStyle(theme.ink2).accessibilityHidden(true)
+                        Text("New connections open ") + Text("read-only").bold()
+                            + Text(". Turn on editing per session when you mean it; every change is reviewed before it runs.")
+                    }
+                    .font(.trail(13.5))
+                    .foregroundStyle(theme.ink2)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 12).fill(theme.track))
+                }
+                .padding(EdgeInsets(top: 48, leading: 56, bottom: 40, trailing: 56))
+                .frame(maxWidth: 1232)
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .background(theme.paper)
+        .disabled(busy)
         .task(id: homeRequestID) { await loadHomeSnapshot() }
+    }
+
+    private var homeHero: some View {
+        HStack(alignment: .center, spacing: 40) {
+            RowdyArt(pose: "01-welcome", size: 200)
+            VStack(alignment: .leading, spacing: 14) {
+                Text(profiles.isEmpty && engineLibrary.connections.isEmpty ? "WELCOME" : "WELCOME BACK")
+                    .font(.trail(13, .semibold)).tracking(0.4).foregroundStyle(theme.accent)
+                Text("Where to today?").font(.trail(44, .heavy)).tracking(-1.4).foregroundStyle(theme.ink)
+                Text("Pick up a saved connection, or open a new one. Every database gets the same workspace: tabs, an object list and an inspector.")
+                    .font(.trail(17)).lineSpacing(4).foregroundStyle(theme.ink2)
+                    .frame(maxWidth: 560, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 10) {
+                    Button { connectionEditor = ConnectionEditorRequest() } label: {
+                        Label("New connection", systemImage: "plus")
+                    }
+                    .buttonStyle(.trailPrimary)
+                    .disabled(!profileStoreReady)
+                    Button("Open a SQLite file") { openEngine(.sqlite) }.buttonStyle(.trail)
+                }
+                .padding(.top, 6)
+            }
+        }
+    }
+
+    private struct RecentEntry: Identifiable {
+        let id: String
+        let name: String
+        let engine: EngineKind?
+        let production: Bool
+        let detail: String
+        let date: Date
+        let open: () -> Void
+    }
+
+    private var recentEntries: [RecentEntry] {
+        var entries: [RecentEntry] = []
+        for profile in profiles {
+            guard let date = profile.lastConnected else { continue }
+            entries.append(RecentEntry(id: profile.id.uuidString, name: profile.displayName, engine: nil,
+                                       production: profile.production == true, detail: "PostgreSQL · \(profile.endpoint)",
+                                       date: date, open: { openProfileFromRail(profile) }))
+        }
+        for saved in engineLibrary.connections {
+            guard let date = saved.lastConnected else { continue }
+            entries.append(RecentEntry(id: saved.id.uuidString, name: saved.name, engine: saved.engine,
+                                       production: saved.production, detail: "\(saved.engine.title) · \(saved.address)",
+                                       date: date, open: { openSavedEngine(saved) }))
+        }
+        return Array(entries.sorted { $0.date > $1.date }.prefix(6))
+    }
+
+    private static func relativeTime(_ date: Date) -> String {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .short
+        return formatter.localizedString(for: date, relativeTo: Date())
+    }
+
+    private func homeCard<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title).font(.trail(17, .bold)).foregroundStyle(theme.ink)
+            content()
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .padding(22)
+        .background(RoundedRectangle(cornerRadius: 14).fill(theme.surface))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(theme.line, lineWidth: 1))
+    }
+
+    private var homeRecent: some View {
+        let entries = recentEntries
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Recent connections").font(.trail(17, .bold)).foregroundStyle(theme.ink)
+                Spacer()
+                Button("Manage") { showConnections = true }
+                    .buttonStyle(.link).font(.trail(13, .semibold)).disabled(!profileStoreReady)
+            }
+            .padding(.horizontal, 2)
+            .padding(.bottom, 8)
+            if entries.isEmpty {
+                VStack(spacing: 10) {
+                    RowdyArt(pose: "07-empty-search", size: 96)
+                    Text("No saved connections yet.").font(.trail(13.5)).foregroundStyle(theme.ink3)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+            }
+            ForEach(entries) { entry in
+                Button(action: entry.open) {
+                    HStack(spacing: 14) {
+                        TrailGlyph(name: entry.name, engine: entry.engine)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 8) {
+                                Text(entry.name).font(.trail(14.5, .bold)).foregroundStyle(theme.ink).lineLimit(1)
+                                if entry.production { TrailProductionBadge() }
+                            }
+                            Text(entry.detail).font(.trail(13)).foregroundStyle(theme.ink3).lineLimit(1).truncationMode(.middle)
+                        }
+                        Spacer(minLength: 8)
+                        Text(Self.relativeTime(entry.date)).font(.trail(12)).foregroundStyle(theme.ink3)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(entry.engine == nil && !pending.isEmpty)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .padding(EdgeInsets(top: 22, leading: 22, bottom: 14, trailing: 22))
+        .background(RoundedRectangle(cornerRadius: 14).fill(theme.surface))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(theme.line, lineWidth: 1))
+    }
+
+    private static let homeEngineChoices: [(code: String, title: String, engine: EngineKind?)] = [
+        ("PG", "PostgreSQL", nil), ("MG", "MongoDB", .mongodb), ("RD", "Redis", .redis), ("SQ", "SQLite", .sqlite),
+        ("MY", "MySQL · MariaDB", .mysql), ("AR", "ArangoDB", .arango), ("CQ", "Cassandra · ScyllaDB", .cql)
+    ]
+
+    private var homeEngines: some View {
+        homeCard("Connect to") {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                ForEach(Array(Self.homeEngineChoices.enumerated()), id: \.offset) { item in
+                    Button { connectionEditor = ConnectionEditorRequest(engine: item.element.engine) } label: {
+                        HStack(spacing: 12) {
+                            TrailGlyph(name: item.element.code, engine: item.element.engine, size: 28)
+                            Text(item.element.title).font(.trail(13.5, .semibold)).foregroundStyle(theme.ink).lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .background(RoundedRectangle(cornerRadius: 12).fill(theme.surface))
+                        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(theme.line, lineWidth: 1))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!profileStoreReady)
+                }
+            }
+        }
+    }
+
+    /// The open PostgreSQL database at a glance: size, largest tables, idle indexes, extensions and recent queries.
+    private var homeDatabase: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text(connectedProfile?.displayName ?? endpoint).font(.trail(20, .heavy)).foregroundStyle(theme.ink)
+                Text(endpoint).font(.trail(13)).foregroundStyle(theme.ink3).lineLimit(1)
+                Spacer()
+                Button("Open workspace") { showingHome = false }.buttonStyle(.trail)
+                Button("Refresh") {
+                    homeSnapshot = nil
+                    homeRequestID = UUID()
+                }.buttonStyle(.trail)
+            }
+            if let facts = homeSnapshot?.overview, homeResponseID == homeRequestID {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 12)], spacing: 12) {
+                    homeMetric("Tables", value: facts.tables, detail: facts.database)
+                    if facts.vectorColumns > 0 {
+                        homeMetric("Vector columns", value: facts.vectorColumns.formatted(), detail: "Ready to explore")
+                    }
+                    homeMetric("Extensions", value: facts.extensions, detail: "Installed")
+                    homeMetric("Database size", value: facts.size, detail: "PostgreSQL \(facts.version)")
+                }
+            }
+            if let snapshot = homeSnapshot, homeResponseID == homeRequestID {
+                homeInsights(snapshot)
+            } else if homeResponseID == homeRequestID {
+                Text("Database insights are unavailable.").font(.trail(13)).foregroundStyle(theme.ink3)
+            }
+            homeCard("Recent queries") {
+                if history.isEmpty { Text("Run a query to start your history.").font(.trail(13)).foregroundStyle(theme.ink3) }
+                ForEach(history.prefix(5)) { entry in
+                    Button {
+                        showingHome = false
+                        addTab(SQLDraft(title: "From history", sql: entry.sql))
+                        editorFocusRequest += 1
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(entry.sql).font(.trailMono(12.5)).foregroundStyle(theme.ink).lineLimit(1)
+                            Text(entry.timestamp.formatted()).font(.trail(12)).foregroundStyle(theme.ink3)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
     }
 
     private func homeMetric(_ title: String, value: String, detail: String) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(title).font(.headline)
-            Text(value).font(.title2.monospacedDigit())
-            Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-        }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9))
-    }
-
-    private var homeRoutes: some View {
-        HStack {
-            Button("Open SQL") { showingHome = false; editorFocusRequest += 1 }
-            Button("Browse tables") { showingHome = false }.disabled(connection == nil)
-            Button("Extensions", action: openExtensions).disabled(busy)
-            installedExtensionMenu
-            Menu("Activity") {
-                Button("Server sessions and query history") { openActivity(.sessions) }
-                Button("Largest tables") { showCatalogue("Largest tables", sql: Database.largestTables) }.disabled(connection == nil)
-                Button("Indexes with zero scans") { showCatalogue("Indexes with zero scans", sql: Database.idleIndexes) }.disabled(connection == nil)
-            }
-            Spacer()
-            Button("Connections") { showConnections = true }.disabled(!profileStoreReady)
-            Button("New connection") { connectionEditor = ConnectionEditorRequest() }.disabled(!profileStoreReady)
-        }.disabled(busy)
-    }
-
-    @ViewBuilder private var installedExtensionMenu: some View {
-        if !installedDestinations.isEmpty {
-            Menu("In this database") {
-                ForEach(installedDestinations) { item in
-                    Button(item.title) { openInstalledExtension(item) }
-                }
-            }
+            TrailCaps(title)
+            Text(value).font(.trail(22, .heavy).monospacedDigit()).foregroundStyle(theme.ink)
+            Text(detail).font(.trail(12)).foregroundStyle(theme.ink3).lineLimit(1)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 12).fill(theme.surface))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(theme.line, lineWidth: 1))
     }
 
     private func openInstalledExtension(_ item: ExtensionInsight.Destination) {
@@ -1334,54 +1836,46 @@ private struct Workspace: View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 280), spacing: 14, alignment: .top)], alignment: .leading, spacing: 14) {
             homeCard("Largest tables") {
                 if let tables = snapshot.largest {
-                    if tables.rows.isEmpty { Text("No readable tables.").foregroundStyle(.secondary) }
+                    if tables.rows.isEmpty { Text("No readable tables.").foregroundStyle(theme.ink3) }
                     ForEach(tables.rows.indices, id: \.self) { index in
                         let row = tables.rows[index]
                         Button { openHomeTable(schema: row[0], name: row[1]) } label: {
                             VStack(alignment: .leading, spacing: 3) {
-                                Text(row[0] + "." + row[1]).lineLimit(1).help(row[0] + "." + row[1])
-                                Text("\(row[2]) total · About \(row[3]) rows").font(.caption).foregroundStyle(.secondary)
-                            }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
-                        }.disabled(busy)
+                                Text(row[0] + "." + row[1]).font(.trail(13.5, .semibold)).lineLimit(1).help(row[0] + "." + row[1])
+                                Text("\(row[2]) total · About \(row[3]) rows").font(.trail(12)).foregroundStyle(theme.ink3)
+                            }.frame(maxWidth: .infinity, alignment: .leading).padding(4).contentShape(Rectangle())
+                        }.buttonStyle(.plain).disabled(busy)
                     }
-                } else { Text("Table sizes are unavailable.").foregroundStyle(.secondary) }
+                } else { Text("Table sizes are unavailable.").foregroundStyle(theme.ink3) }
             }
             homeCard("Indexes with zero scans") {
                 if let indexes = snapshot.idle {
                     if !indexes.rows.isEmpty && !indexes.isNull(row: 0, column: 4) {
-                        Text("Statistics reset \(indexes.rows[0][4])").font(.caption).foregroundStyle(.secondary)
+                        Text("Statistics reset \(indexes.rows[0][4])").font(.trail(12)).foregroundStyle(theme.ink3)
                     }
-                    if indexes.rows.isEmpty { Text("No matching indexes.").foregroundStyle(.secondary) }
+                    if indexes.rows.isEmpty { Text("No matching indexes.").foregroundStyle(theme.ink3) }
                     ForEach(indexes.rows.indices, id: \.self) { index in
                         let row = indexes.rows[index]
-                        Text(row[2]).lineLimit(1).help(row[2])
-                        Text("\(row[0]).\(row[1]) · \(row[3])").font(.caption).foregroundStyle(.secondary)
+                        Text(row[2]).font(.trailMono(12.5)).lineLimit(1).help(row[2])
+                        Text("\(row[0]).\(row[1]) · \(row[3])").font(.trail(12)).foregroundStyle(theme.ink3)
                     }
-                } else { Text("Index statistics are unavailable.").foregroundStyle(.secondary) }
+                } else { Text("Index statistics are unavailable.").foregroundStyle(theme.ink3) }
             }
             homeCard("Installed extensions") {
                 if let extensions = snapshot.extensions {
-                    if extensions.rows.isEmpty { Text("No extensions installed.").foregroundStyle(.secondary) }
+                    if extensions.rows.isEmpty { Text("No extensions installed.").foregroundStyle(theme.ink3) }
                     ForEach(extensions.rows.indices, id: \.self) { index in
                         let row = extensions.rows[index]
                         HStack {
                             Text(row[0]).lineLimit(1)
                             Spacer()
-                            Text(row[1]).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            Text(row[1]).font(.trailMono(12)).foregroundStyle(theme.ink3)
                         }
                     }
-                    Button("Manage extensions", action: openExtensions).disabled(busy)
-                } else { Text("Extension details are unavailable.").foregroundStyle(.secondary) }
+                    Button("Manage extensions", action: openExtensions).buttonStyle(.trail).disabled(busy)
+                } else { Text("Extension details are unavailable.").foregroundStyle(theme.ink3) }
             }
         }
-    }
-
-    private func homeCard<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.headline)
-            content()
-        }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9))
     }
 
     private func openHomeTable(schema: String, name: String) {
@@ -1412,53 +1906,36 @@ private struct Workspace: View {
         }
     }
 
-    private var homeRecent: some View {
-        let recent = profiles.filter { $0.lastConnected != nil }
-            .sorted { ($0.lastConnected ?? .distantPast) > ($1.lastConnected ?? .distantPast) }
-        let engineRecent = engineLibrary.recent(limit: 4)
-        return HStack(alignment: .top, spacing: 24) {
-            VStack(alignment: .leading, spacing: 9) {
-                Text("Recent connections").font(.headline)
-                if recent.isEmpty && engineRecent.isEmpty {
-                    Text("Opened connections will appear here.").foregroundStyle(.secondary)
+    private var passwordSheet: some View {
+        let profile = profiles.first { $0.id == selectedProfile && $0.address == url }
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("Password for \(profile?.displayName ?? "PostgreSQL")").font(.trail(17, .bold))
+            if let profile {
+                Text(profile.endpoint).font(.trailMono(11.5)).foregroundStyle(theme.ink3).textSelection(.enabled)
+            }
+            SecureField("Password", text: $password).textFieldStyle(.roundedBorder).onSubmit(submitPassword)
+            HStack {
+                Button("SSH settings…") {
+                    askingPassword = false
+                    showSsh = true
                 }
-                ForEach(recent.prefix(4)) { profile in
-                    Button { prepareSavedConnection(profile) } label: {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(profile.displayName)
-                            Text(profile.endpoint).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
-                    }.disabled(!pending.isEmpty)
-                }
-                ForEach(engineRecent) { saved in
-                    Button {
-                        engineLibrary.pending[saved.engine] = saved.id
-                        openEngine(saved.engine)
-                    } label: {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(saved.name)
-                            Text("\(saved.engine.title) · \(saved.address)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
-                    }
-                }
-            }.frame(maxWidth: .infinity, alignment: .leading)
-            VStack(alignment: .leading, spacing: 9) {
-                Text("Recent queries").font(.headline)
-                if history.isEmpty { Text("Run a query to start your history.").foregroundStyle(.secondary) }
-                ForEach(history.prefix(5)) { entry in
-                    Button {
-                        showingHome = false
-                        addTab(SQLDraft(title: "From history", sql: entry.sql))
-                        editorFocusRequest += 1
-                    } label: {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(entry.sql).font(.system(.body, design: .monospaced)).lineLimit(1)
-                            Text(entry.timestamp.formatted()).font(.caption).foregroundStyle(.secondary)
-                        }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
-                    }
-                }
-            }.frame(maxWidth: .infinity, alignment: .leading)
-        }.disabled(busy)
+                Spacer()
+                Button("Cancel") {
+                    askingPassword = false
+                    password = ""
+                }.keyboardShortcut(.cancelAction)
+                Button("Connect", action: submitPassword).keyboardShortcut(.defaultAction).buttonStyle(.trailPrimary)
+                    .disabled(url.isEmpty)
+            }
+            .buttonStyle(.trail)
+        }
+        .padding(20)
+        .frame(width: 440)
+    }
+
+    private func submitPassword() {
+        askingPassword = false
+        connect()
     }
 
     @MainActor
@@ -1496,15 +1973,22 @@ private struct Workspace: View {
             resumeOutputAfterEditor = false
             resumeWorkspaceOutput()
         }) { request in
-            ConnectionEditor(original: request.original, save: { candidate, password, sshSecret in
-                try await saveFromConnectionEditor(candidate, password: password, sshSecret: sshSecret)
-            }, test: { candidate, password, sshSecret in
-                try await testFromConnectionEditor(candidate, original: request.original,
-                                                   password: password, sshSecret: sshSecret)
-            }, canOpen: pending.isEmpty, startup: request.startup, open: { candidate, password, sshSecret in
-                try await saveFromConnectionEditor(candidate, password: password, sshSecret: sshSecret, open: true)
-            })
+            NewConnectionSheet(engine: request.engine, picksEngine: request.original == nil && request.engineOriginal == nil,
+                               engineOriginal: request.engineOriginal, openEngine: { saved, secret in
+                openSavedEngine(saved, secret: secret)
+            }) {
+                ConnectionEditor(original: request.original, save: { candidate, password, sshSecret in
+                    try await saveFromConnectionEditor(candidate, password: password, sshSecret: sshSecret)
+                }, test: { candidate, password, sshSecret in
+                    try await testFromConnectionEditor(candidate, original: request.original,
+                                                       password: password, sshSecret: sshSecret)
+                }, canOpen: pending.isEmpty, startup: request.startup, open: { candidate, password, sshSecret in
+                    try await saveFromConnectionEditor(candidate, password: password, sshSecret: sshSecret, open: true)
+                })
+            }
+            .modifier(TrailWorkspaceStyle())
         }
+        .sheet(isPresented: $askingPassword) { passwordSheet.modifier(TrailWorkspaceStyle()) }
         .sheet(isPresented: $showRelationshipDiagram) {
             if let selected, let connection {
                 RelationshipDiagram(focus: selected, uri: connection, password: sessionPassword,
@@ -1528,7 +2012,6 @@ private struct Workspace: View {
                 }
             }.padding(20).frame(minWidth: 580)
         }
-        .background(workspaceBackground)
         .onChange(of: selected) { _ in browse() }
         .onChange(of: section) { _ in browse() }
         .onChange(of: selectedProfile) { id in
@@ -1548,7 +2031,7 @@ private struct Workspace: View {
         }
         .sheet(isPresented: $askingForName) {
             VStack(alignment: .leading, spacing: 12) {
-                Text(connectedProfile == nil ? "Save PostgreSQL profile" : "Edit PostgreSQL profile").font(.headline)
+                Text(connectedProfile == nil ? "Save connection" : "Connection details").font(.headline)
                 TextField("Connection name", text: $profileName)
                 Toggle("Production connection", isOn: $profileProduction)
                 Picker("Password storage", selection: $profilePasswordPolicy) {
@@ -1556,7 +2039,7 @@ private struct Workspace: View {
                         Text(policy.rawValue).tag(policy).disabled(policy == .keychain && sessionPassword.isEmpty)
                     }
                 }
-                Text("Your SQL drafts are saved with this profile.")
+                Text("Your SQL drafts are saved with this connection.")
                     .foregroundStyle(.secondary)
                 if !profileError.isEmpty { Text(profileError).foregroundStyle(.secondary).textSelection(.enabled) }
                 if busy { ProgressView().controlSize(.small) }
@@ -1568,11 +2051,11 @@ private struct Workspace: View {
                 }
             }.padding().frame(width: 450).disabled(busy).interactiveDismissDisabled(busy)
         }
-        .alert("Remove saved profile?", isPresented: Binding(get: { profileToRemove != nil }, set: {
+        .alert("Remove saved connection?", isPresented: Binding(get: { profileToRemove != nil }, set: {
             if !$0 { profileToRemove = nil }
         }), presenting: profileToRemove) { profile in
             Button("Cancel", role: .cancel) { profileToRemove = nil }
-            Button("Remove profile", role: .destructive) { removeProfile(profile) }
+            Button("Remove connection", role: .destructive) { removeProfile(profile) }
         } message: { profile in
             Text("\(profile.name) and its remembered password will be removed from the connection list. Saved SQL and the current session are kept.")
         }
@@ -1686,8 +2169,8 @@ private struct Workspace: View {
         let connected = connection != nil
         let availableToSwitch = pending.isEmpty
         let draft = !tabs[activeTab].sql.isEmpty
-        add("Home", "Survey Office") { activeEngine = nil; showingHome = true }
-        add("Open workbench", "Tables and queries") { showingHome = false }
+        add("Home", "Welcome and recent connections") { activeEngine = nil; showingHome = true }
+        add("Open PostgreSQL workspace", "Tables and queries") { activeEngine = nil; showingHome = false }
         add("Open MongoDB", "Collections and read-only queries") { openEngine(.mongodb) }
         add("Open Redis", "Keys and read-only inspection") { openEngine(.redis) }
         add("Open SQLite file", "Tables, views and read-only queries") { openEngine(.sqlite) }
@@ -1699,7 +2182,13 @@ private struct Workspace: View {
         add("Connection library", "Connections", when: profileStoreReady) { showConnections = true }
         add("Connect to PostgreSQL", "Connections", when: availableToSwitch && !url.isEmpty, run: connect)
         add("Test connection", "Connections", when: !url.isEmpty, run: testConnection)
-        add("Edit current profile", "Connections", when: connected && profileStoreReady, run: editCurrentProfile)
+        add("Connection details", "Connections", when: connected && profileStoreReady, run: editCurrentProfile)
+        add("Vector Lab", "PostgreSQL vector search", when: connected && !busy, run: openWorkspaceVectorLab)
+        add("Toggle inspector", "View") {
+            let visible = UserDefaults.standard.object(forKey: TrailInspectorVisibility.key) as? Bool ?? true
+            UserDefaults.standard.set(!visible, forKey: TrailInspectorVisibility.key)
+
+        }
         add("Disconnect", "Connections", when: connected && availableToSwitch, run: disconnect)
         add("Configure SSH", "Connections") { showSsh = true }
         add("Refresh schema", "Object explorer", when: connected && !busy, run: refreshSchema)
@@ -1794,7 +2283,7 @@ private struct Workspace: View {
         prepareProfile(profile)
         if !retryPassword.contains(profile.id), profile.rememberPassword == true ||
             !sessionProfilePasswords.password(for: profile, address: profile.address, route: profile.ssh).isEmpty { connect() }
-        else { passwordFocused = true }
+        else { askingPassword = true }
     }
 
     private func closeConnectionLibrary(_ next: ConnectionLibraryAction) {
@@ -1926,7 +2415,7 @@ private struct Workspace: View {
         if selectedProfile == candidate.id && url == original?.address { prepareProfile(candidate) }
         if connection != nil && activeProfile == candidate.id && !changed { activeProduction = candidate.production == true }
         status = changed && connection != nil && activeProfile == candidate.id ?
-            "Profile saved. The active session still uses its earlier endpoint." : "Saved \(candidate.name)."
+            "Connection saved. The active session still uses its earlier endpoint." : "Saved \(candidate.name)."
         if !removed { status += " An old credential could not be removed from Keychain." }
     }
 
@@ -2065,27 +2554,35 @@ private struct Workspace: View {
         }.padding().frame(minWidth: 500, minHeight: 340)
     }
 
-    private var rowActions: some View {
-        HStack {
-            if let resultRelation, resultRelation == selected, section == .rows {
-                Button { browse(page: tablePage - 1) } label: { Image(systemName: "chevron.left") }
-                    .accessibilityLabel("Previous page").help("Previous page")
-                    .disabled(busy || tablePage == 0 || !pending.isEmpty)
-                Button { browse(page: tablePage + 1) } label: { Image(systemName: "chevron.right") }
-                    .accessibilityLabel("Next page").help("Next page")
-                    .disabled(busy || !result.truncated || !pending.isEmpty)
-                Text("Page \(tablePage + 1) · \(result.rows.count) rows")
-                    .help(resultRelation.keyed ? "Primary-key order" : "Page order can vary without a primary key.")
+    /// Paging for table rows; the stage buttons appear only once row edits are turned on in the Read-only pill.
+    @ViewBuilder private var rowActions: some View {
+        let paging = resultRelation != nil && resultRelation == selected && section == .rows
+        if paging || allowRowEdits {
+            HStack(spacing: 8) {
+                if paging, let resultRelation {
+                    Button { browse(page: tablePage - 1) } label: { Image(systemName: "chevron.left") }
+                        .accessibilityLabel("Previous page").help("Previous page")
+                        .disabled(busy || tablePage == 0 || !pending.isEmpty)
+                    Button { browse(page: tablePage + 1) } label: { Image(systemName: "chevron.right") }
+                        .accessibilityLabel("Next page").help("Next page")
+                        .disabled(busy || !result.truncated || !pending.isEmpty)
+                    Text("Page \(tablePage + 1) · \(result.rows.count) rows")
+                        .font(.trail(13)).foregroundStyle(theme.ink2)
+                        .help(resultRelation.keyed ? "Primary-key order" : "Page order can vary without a primary key.")
+                }
+                Spacer(minLength: 8)
+                if allowRowEdits {
+                    Button("Stage insert") { beginChange(.insert) }
+                        .disabled(!canStageInsert)
+                    Button("Stage update") { beginChange(.update) }
+                        .disabled(!canEditSelectedRow)
+                    Button(checkedRows.isEmpty ? "Stage delete" : "Stage delete (\(checkedRows.count))", action: beginDeleteRows)
+                        .disabled(deleteRows.isEmpty || !canSelectDeletions)
+                }
             }
-            Toggle("Enable row edits", isOn: $allowRowEdits)
-                .disabled(connection == nil || busy)
-            Button("Stage insert") { beginChange(.insert) }
-                .disabled(!canStageInsert)
-            Button("Stage update") { beginChange(.update) }
-                .disabled(!canEditSelectedRow)
-            Button(checkedRows.isEmpty ? "Stage delete" : "Stage delete (\(checkedRows.count))", action: beginDeleteRows)
-                .disabled(deleteRows.isEmpty || !canSelectDeletions)
-            Spacer()
+            .buttonStyle(.trail)
+            .padding(.horizontal, 24)
+            .padding(.top, 10)
         }
     }
 
@@ -2093,16 +2590,24 @@ private struct Workspace: View {
         let note = result.partialProjection ? "Showing columns readable by this role. Staging row changes requires table-wide SELECT."
             : resultRelation?.rowEditNote(enabled: allowRowEdits, access: result.rowEditAccess)
         let summary = pending.isEmpty ? note ?? RowChange.batchSummary(pending) : RowChange.batchSummary(pending)
-        return HStack {
-            Text(summary).font(.callout.monospacedDigit())
+        return HStack(spacing: 10) {
+            Image(systemName: pending.isEmpty ? "info.circle" : "tray.full").foregroundStyle(theme.ink2)
+                .accessibilityHidden(true)
+            Text(summary).font(.trail(13).monospacedDigit()).foregroundStyle(theme.ink)
             Spacer()
             Button("Discard batch…") { confirmingDiscard = true }
                 .disabled(pending.isEmpty || busy)
             Button(allowRowEdits && !stagedTargetUnavailable ? "Review & apply" : "Review changes") { reviewChanges = true }
+                .buttonStyle(.trailPrimary)
                 .disabled(pending.isEmpty || busy)
         }
-        .padding(8).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
+        .buttonStyle(.trail)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(RoundedRectangle(cornerRadius: 12).fill(pending.isEmpty ? theme.track : theme.warningFill))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(pending.isEmpty ? theme.line : theme.warningBorder, lineWidth: 1))
     }
+
 
     private var canEditSelectedRow: Bool {
         canStageKeyedRows && result.rowEditAccess?.update != false && selectedSnapshotRow != nil
@@ -2216,10 +2721,7 @@ private struct Workspace: View {
 
     private var reviewSheet: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                RowdyArt(pose: "06-review-changes", size: 48)
-                Text("Review changes").font(.title2.bold())
-            }
+            Text("Review changes").font(.trail(22, .heavy))
             Text(endpoint)
             if activeProduction { productionWarning }
             Text(RowChange.batchSummary(pending)).font(.callout.monospacedDigit())
@@ -2329,20 +2831,6 @@ private struct Workspace: View {
 
     private var visibleRows: [Int] { gridOptions.visibleRows(in: result) }
 
-    private var resultTools: some View {
-        HStack {
-            TextField("Search loaded rows", text: $gridOptions.search)
-                .textFieldStyle(.roundedBorder).frame(maxWidth: 300)
-            Button("Reset view") { gridOptions = ResultGridOptions() }
-                .disabled(gridOptions.search.isEmpty && gridOptions.filters.isEmpty && gridOptions.sort == nil)
-            Button("Copy selection", action: copyResultSelection)
-                .disabled(checkedRows.isEmpty && selectedRow == nil)
-            Spacer()
-            Text("\(visibleRows.count) of \(result.rows.count) loaded rows")
-                .font(.caption).foregroundStyle(.secondary)
-        }.disabled(busy)
-    }
-
     private func columnFilter(_ index: Int) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Filter \(result.columns[index])").font(.headline)
@@ -2379,12 +2867,13 @@ private struct Workspace: View {
             } label: {
                 HStack(spacing: 4) {
                     if filtered { Image(systemName: "line.3.horizontal.decrease.circle.fill").accessibilityHidden(true) }
-                    Text(result.columns[column] + sort).fontWeight(.semibold).lineLimit(1)
+                    Text(result.columns[column] + sort).font(.trail(13, .bold)).foregroundStyle(theme.ink).lineLimit(1)
                 }
             }
             .menuStyle(.borderlessButton)
-            .padding(8)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .menuIndicator(.hidden)
+            .padding(.horizontal, 14)
+            .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
             .help(filtered ? "Column filtered" : "Sort or filter this column")
             .disabled(busy)
             ResultColumnGrip(name: result.columns[column], width: Binding(
@@ -2396,76 +2885,63 @@ private struct Workspace: View {
         resultColumnWidths[column] ?? ResultColumnGrip.initialWidth(result.columns[column])
     }
 
+    /// White grid: #F6F4EE header, 40pt rows on hairline row lines, the selected row tinted with a teal bar.
     private var results: some View {
         let rows = visibleRows
-        return VStack(alignment: .leading, spacing: 4) {
-            ScrollView([.horizontal, .vertical]) {
-                Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 1) {
-                    GridRow {
-                        Text("Select").font(.caption).padding(.horizontal, 6)
-                        ForEach(result.columns.indices, id: \.self) { column in
-                            resultHeader(column)
-                        }
-                    }.background(rowHighlight.opacity(highContrast ? 0.24 : 0.10))
-                    ForEach(rows, id: \.self) { row in
+        return VStack(alignment: .leading, spacing: 0) {
+            if result.columns.isEmpty {
+                Text(showingQuery ? "Run a statement to see its result here." : "Choose a table, a view or a tool in the sidebar.")
+                    .font(.trail(13.5)).foregroundStyle(theme.ink3)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView([.horizontal, .vertical]) {
+                    Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
                         GridRow {
-                            Toggle("Select row \(row + 1)", isOn: Binding(
-                                get: { checkedRows.contains(row) },
-                                set: { value in
-                                    if value { checkedRows.insert(row) } else { checkedRows.remove(row) }
-                                }
-                            )).toggleStyle(.checkbox).labelsHidden().padding(.horizontal, 6).disabled(busy)
-                            ForEach(result.rows[row].indices, id: \.self) { column in
-                                resultCell(row: row, column: column)
+                            Color.clear.frame(width: 1, height: 1).accessibilityLabel("Select")
+                            ForEach(result.columns.indices, id: \.self) { column in
+                                resultHeader(column)
                             }
                         }
-                        .background(selectedRow == row ? rowHighlight.opacity(highContrast ? 0.35 : 0.22) : .clear)
-                        .contentShape(Rectangle())
-                        .onTapGesture { selectedRow = row }
-                        .accessibilityAddTraits(.isButton)
-                        .accessibilityAction { selectedRow = row }
-                    }
-                }
-            }
-            if rows.isEmpty && !result.rows.isEmpty {
-                Text("No loaded rows match these filters.").foregroundStyle(.secondary).padding(.horizontal, 8)
-            }
-        }
-    }
-
-    private var inspector: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Row inspector").font(.headline)
-                if let selectedRow, result.rows.indices.contains(selectedRow) {
-                    Button("Copy row as JSON", action: copySelectedRow).disabled(busy)
-                    if resultRelation != nil {
-                        Button("Follow foreign key…") { openReferences(selectedRow) }
-                            .disabled(busy)
-                    }
-                    ForEach(result.columns.indices, id: \.self) { index in
-                        VStack(alignment: .leading) {
-                            Text(result.columns[index]).font(.caption).foregroundStyle(.secondary)
-                            Text(result.isNull(row: selectedRow, column: index) ? "SQL NULL" : result.rows[selectedRow][index])
-                                .textSelection(.enabled)
+                        .background(theme.gridHeader)
+                        .overlay(alignment: .bottom) { Rectangle().fill(theme.line).frame(height: 1) }
+                        ForEach(rows, id: \.self) { row in
+                            GridRow {
+                                Toggle("Select row \(row + 1)", isOn: Binding(
+                                    get: { checkedRows.contains(row) },
+                                    set: { value in
+                                        if value { checkedRows.insert(row) } else { checkedRows.remove(row) }
+                                    }
+                                )).toggleStyle(.checkbox).labelsHidden().padding(.horizontal, 10).disabled(busy)
+                                ForEach(result.rows[row].indices, id: \.self) { column in
+                                    resultCell(row: row, column: column)
+                                }
+                            }
+                            .background(selectedRow == row ? theme.selectedRow : Color.clear)
+                            .overlay(alignment: .leading) {
+                                if selectedRow == row { Rectangle().fill(theme.ok).frame(width: 3) }
+                            }
+                            .overlay(alignment: .bottom) { Rectangle().fill(theme.rowLine).frame(height: 1) }
+                            .contentShape(Rectangle())
+                            .onTapGesture { selectedRow = row }
+                            .accessibilityAddTraits(.isButton)
+                            .accessibilityAction { selectedRow = row }
                         }
                     }
-                } else {
-                    Text("Select a row to inspect its values.").foregroundStyle(.secondary)
                 }
-                Divider()
-                Label(allowRowEdits ? "Row changes require review" : "Write actions are disabled",
-                      systemImage: allowRowEdits ? "lock.open" : "lock")
-                    .font(.caption).foregroundStyle(.secondary)
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(10)
+                if rows.isEmpty && !result.rows.isEmpty {
+                    Text("No loaded rows match these filters.").font(.trail(13)).foregroundStyle(theme.ink3)
+                        .padding(12)
+                }
+            }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     private func resultCell(row: Int, column: Int) -> some View {
         let value = result.isNull(row: row, column: column) ? nil : result.rows[row][column]
-        return Text(value ?? "∅").lineLimit(1)
+        return Text(value ?? "∅").font(.trailMono(12.5)).foregroundStyle(value == nil ? theme.ink3 : theme.ink).lineLimit(1)
             .help(value ?? "SQL NULL")
-            .padding(8).frame(width: resultColumnWidth(column), alignment: .leading)
+            .padding(.horizontal, 14).frame(width: resultColumnWidth(column), height: 40, alignment: .leading)
             .contentShape(Rectangle())
             .onTapGesture(count: 2) { inspectCell(row: row, column: column) }
             .contextMenu {
@@ -2655,7 +3131,8 @@ private struct Workspace: View {
         let reusable = profile?.acceptsRoute(config) == true ? profile : nil
         if password.isEmpty, let reusable, retryPassword.contains(reusable.id) {
             status = "Enter a password to retry this connection."
-            passwordFocused = true
+            askingPassword = true
+
             return
         }
         let entered = password.isEmpty ? sessionProfilePasswords.password(for: profile, address: candidate, route: config) : password
@@ -2978,7 +3455,7 @@ private struct Workspace: View {
         let updated = profiles.filter { $0.id != profile.id }
         let workspaceStore = store
         busy = true
-        status = "Removing saved profile…"
+        status = "Removing saved connection…"
         Task { @MainActor in
             defer { busy = false }
             do {
@@ -2990,7 +3467,8 @@ private struct Workspace: View {
                 connectionFailures[profile.id] = nil
                 retryPassword.remove(profile.id)
                 if selectedProfile == profile.id { selectedProfile = nil }
-                status = "Removed saved profile \(profile.name)."
+                status = "Removed saved connection \(profile.name)."
+
                 if !removedCredentials { status += " A credential could not be removed from Keychain." }
             } catch { status = error.localizedDescription }
         }

@@ -44,8 +44,27 @@ struct RowEditAccess {
     bool operator==(const RowEditAccess&) const = default;
 };
 
+// Names of the built-in PostgreSQL types a result column most often has (pg_type OIDs are fixed for these).
+inline const char* builtinTypeName(unsigned oid) {
+    switch (oid) {
+        case 16: return "bool"; case 17: return "bytea"; case 18: return "char"; case 19: return "name";
+        case 20: return "int8"; case 21: return "int2"; case 23: return "int4"; case 25: return "text"; case 26: return "oid";
+        case 114: return "json"; case 142: return "xml"; case 700: return "float4"; case 701: return "float8";
+        case 869: return "inet"; case 1042: return "bpchar"; case 1043: return "varchar"; case 1082: return "date";
+        case 1083: return "time"; case 1114: return "timestamp"; case 1184: return "timestamptz"; case 1186: return "interval";
+        case 1266: return "timetz"; case 1700: return "numeric"; case 2950: return "uuid"; case 3802: return "jsonb";
+        case 1000: return "bool[]"; case 1005: return "int2[]"; case 1007: return "int4[]"; case 1016: return "int8[]";
+        case 1009: return "text[]"; case 1015: return "varchar[]"; case 1021: return "float4[]"; case 1022: return "float8[]";
+        case 2205: return "regclass"; case 2206: return "regtype"; case 3769: return "regdictionary";
+        default: return "";
+    }
+}
+
 struct Result {
     std::vector<std::string> columns;
+    // PostgreSQL type names for the grid's second header line ("int4", "text"); empty where unknown.
+    std::vector<std::string> columnTypes;
+    std::string serverVersion;
     std::vector<std::vector<std::string>> rows;
     bool truncated = false;
     std::string connectionLabel;
@@ -1235,6 +1254,7 @@ public:
 
         Result result;
         result.connectionLabel = std::string(PQdb(connection.get())) + " @ " + PQhost(connection.get());
+        if (const char* version = PQparameterStatus(connection.get(), "server_version")) result.serverVersion = version;
         while (auto raw = PQgetResult(connection.get())) {
             Response response(raw, PQclear);
             switch (PQresultStatus(raw)) {
@@ -1249,7 +1269,10 @@ public:
                         if (const char* count = PQcmdTuples(raw); *count) result.affected = std::stoll(count);
                     }
                     if (result.columns.empty())
-                        for (int i = 0; i < PQnfields(raw); ++i) result.columns.emplace_back(PQfname(raw, i));
+                        for (int i = 0; i < PQnfields(raw); ++i) {
+                            result.columns.emplace_back(PQfname(raw, i));
+                            result.columnTypes.emplace_back(builtinTypeName(PQftype(raw, i)));
+                        }
                     if (PQntuples(raw) == 0) continue;
                     if (result.rows.size() == static_cast<size_t>(limit)) {
                         result.truncated = true;

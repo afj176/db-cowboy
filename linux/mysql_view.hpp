@@ -129,6 +129,11 @@ class MySqlView : public EnginePage {
         if (values.columns != result.columns) gridOptions = {};
         result = std::move(values);
         set(heading, title);
+        const auto chosen = selection();
+        if (session && chosen >= 0 && static_cast<size_t>(chosen) < relations.size()) {
+            const auto& relation = relations[chosen];
+            announceObject({session->identity(), relation.name, relation.kind == "VIEW" ? "View" : "Table", title});
+        } else announceObject({});
         gtk_box_append(GTK_BOX(table), relationalGrid(result, &gridOptions));
     }
 
@@ -404,18 +409,8 @@ public:
     }
 
     void show() {
-        auto root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
-        for (auto side : {gtk_widget_set_margin_start, gtk_widget_set_margin_end, gtk_widget_set_margin_top, gtk_widget_set_margin_bottom})
-            side(root, 16);
-        auto header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-        auto title = label("MySQL and MariaDB");
-        gtk_widget_add_css_class(title, "title-2");
-        gtk_box_append(GTK_BOX(header), title);
+        // Connection controls; the shell shows them from the sidebar's connection menu.
         identity = label("Disconnected");
-        gtk_widget_set_hexpand(identity, true);
-        gtk_box_append(GTK_BOX(header), identity);
-        gtk_box_append(GTK_BOX(header), label("Read-only"));
-        gtk_box_append(GTK_BOX(root), header);
         auto connection = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         address = gtk_password_entry_new();
         g_object_set(address, "placeholder-text", "mysql://user@localhost:3306/warehouse", nullptr);
@@ -432,53 +427,67 @@ public:
             view->controls();
         }));
         cancel = button(connection, "Cancel", G_CALLBACK(+[](MySqlView* view) { g_cancellable_cancel(view->operation.get()); }));
-        gtk_box_append(GTK_BOX(root), connection);
+        cancelButton = cancel;
+        auto area = connectionArea(identity, connection);
         attachSavedConnections("mysql", {MySqlWorkspace::splitPassword, MySqlWorkspace::withPassword, MySqlWorkspace::signsIn},
             [this](const std::string& value) { connectAddress(value); },
-            [this] { return std::string(text(address)); }, connection, header);
+            [this] { return std::string(text(address)); }, connection);
         notice = label("Enter a MySQL or MariaDB connection URI.");
         gtk_label_set_wrap(GTK_LABEL(notice), true);
-        gtk_box_append(GTK_BOX(root), notice);
-        auto panels = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
-        gtk_paned_set_position(GTK_PANED(panels), 240);
-        gtk_widget_set_vexpand(panels, true);
-        auto explorer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-        {
-            auto section = label("Tables and views");
-            gtk_widget_add_css_class(section, "survey-caps");
-            gtk_box_append(GTK_BOX(explorer), section);
-        }
-        refresh = button(explorer, "Refresh schema", G_CALLBACK(+[](MySqlView* view) {
+        gtk_box_append(GTK_BOX(area), notice);
+        adoptNotice(notice);
+
+        // Sidebar: tables and views.
+        auto explorer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+        gtk_widget_add_css_class(explorer, "sidebar-objects");
+        gtk_box_append(GTK_BOX(explorer), capsLabel("Tables and views"));
+        list = gtk_list_box_new();
+        gtk_widget_add_css_class(list, "object-list");
+        gtk_box_append(GTK_BOX(explorer), scroll(list, true));
+        auto schemaTools = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+        gtk_widget_add_css_class(schemaTools, "sidebar-tools");
+        refresh = button(schemaTools, "Refresh schema", G_CALLBACK(+[](MySqlView* view) {
             if (!view->session) return;
             auto result = std::make_shared<MySqlWorkspace::Overview>();
             view->work("Refreshing schema…", [result, session = view->session](GCancellable* cancel) {
                 *result = session->discover(cancel);
             }, [view, result] { view->showSchema(std::move(*result)); });
         }));
-        list = gtk_list_box_new();
-        gtk_box_append(GTK_BOX(explorer), scroll(list, true));
-        gtk_paned_set_start_child(GTK_PANED(panels), explorer);
-        auto desk = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-        gtk_widget_set_margin_start(desk, 12);
-        auto tools = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        gtk_widget_add_css_class(refresh, "flat");
+        gtk_box_append(GTK_BOX(explorer), schemaTools);
+        sidebarRoot = explorer;
+
+        // Content: Rows / Columns / Indexes / Foreign keys / Version history, the SQL editor, then results.
+        auto desk = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+        gtk_widget_add_css_class(desk, "engine-content");
+        auto tools = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
         rows = button(tools, "Rows", G_CALLBACK(+[](MySqlView* view) { view->browse(0, false); }));
         columns = button(tools, "Columns", G_CALLBACK(+[](MySqlView* view) { view->browse(0, true); }));
         indexes = button(tools, "Indexes", G_CALLBACK(+[](MySqlView* view) { view->metadata(true); }));
         foreignKeys = button(tools, "Foreign keys", G_CALLBACK(+[](MySqlView* view) { view->metadata(false); }));
         history = button(tools, "Version history", G_CALLBACK(+[](MySqlView* view) { view->versionHistory(); }));
-        gtk_box_append(GTK_BOX(desk), tools);
-        gtk_box_append(GTK_BOX(desk), label("SQL query"));
+        gtk_box_append(GTK_BOX(desk), toolbarRow(segmented(tools), {}));
+        auto queryCaption = label("SQL query");
+        gtk_widget_add_css_class(queryCaption, "fact-caption");
+        gtk_box_append(GTK_BOX(desk), queryCaption);
         editor = gtk_text_view_new();
         gtk_text_view_set_monospace(GTK_TEXT_VIEW(editor), true);
-        gtk_box_append(GTK_BOX(desk), scroll(editor, false, 74));
+        gtk_widget_add_css_class(editor, "sql-editor");
+        auto editorScroll = scroll(editor, false, 74);
+        gtk_widget_add_css_class(editorScroll, "editor-frame");
+        gtk_box_append(GTK_BOX(desk), editorScroll);
         auto execution = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         run = button(execution, "Run", G_CALLBACK(+[](MySqlView* view) { view->query(false); }));
+        gtk_widget_add_css_class(run, "suggested-action");
         plan = button(execution, "Explain plan", G_CALLBACK(+[](MySqlView* view) { view->query(true); }));
         digests = button(execution, "Statement digests", G_CALLBACK(+[](MySqlView* view) { view->statementDigests(); }));
+        for (auto tool : {plan, digests}) gtk_widget_add_css_class(tool, "tool");
         gtk_box_append(GTK_BOX(desk), execution);
-        heading = label("Results");
-        gtk_box_append(GTK_BOX(desk), heading);
         auto paging = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        heading = label("Results");
+        gtk_widget_add_css_class(heading, "fact-caption");
+        gtk_widget_set_hexpand(heading, true);
+        gtk_box_append(GTK_BOX(paging), heading);
         previous = button(paging, "Previous page", G_CALLBACK(+[](MySqlView* view) { view->browse(view->page - 1, false); }));
         next = button(paging, "Next page", G_CALLBACK(+[](MySqlView* view) { view->browse(view->page + 1, false); }));
         copy = button(paging, "Copy CSV", G_CALLBACK(+[](MySqlView* view) {
@@ -487,13 +496,14 @@ public:
         }));
         exportCsv = button(paging, "Export CSV", G_CALLBACK(+[](MySqlView* view) { view->exportResults(false); }));
         exportJson = button(paging, "Export JSON", G_CALLBACK(+[](MySqlView* view) { view->exportResults(true); }));
+        for (auto tool : {previous, next, copy, exportCsv, exportJson}) gtk_widget_add_css_class(tool, "tool");
         gtk_box_append(GTK_BOX(desk), paging);
         table = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
         gtk_widget_set_vexpand(table, true);
         gtk_box_append(GTK_BOX(table), relationalGrid(result, &gridOptions));
         gtk_box_append(GTK_BOX(desk), table);
         comparisonPanel = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
-        gtk_box_append(GTK_BOX(comparisonPanel), label("Row comparison"));
+        gtk_box_append(GTK_BOX(comparisonPanel), capsLabel("Row comparison"));
         pairPicker = gtk_drop_down_new(nullptr, nullptr);
         gtk_accessible_update_property(GTK_ACCESSIBLE(pairPicker), GTK_ACCESSIBLE_PROPERTY_LABEL, "Row versions to compare", -1);
         gtk_box_append(GTK_BOX(comparisonPanel), pairPicker);
@@ -508,8 +518,7 @@ public:
             auto view = static_cast<MySqlView*>(data);
             if (view->pageRoot && gtk_widget_get_realized(view->pageRoot)) view->showDifference();
         }), this);
-        gtk_paned_set_end_child(GTK_PANED(panels), desk);
-        gtk_box_append(GTK_BOX(root), panels);
+        auto root = desk;
         g_signal_connect_swapped(address, "changed", G_CALLBACK(+[](MySqlView* view) { view->controls(); }), this);
         g_signal_connect_swapped(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), "changed",
             G_CALLBACK(+[](MySqlView* view) { view->controls(); }), this);

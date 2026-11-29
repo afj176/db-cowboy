@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import SwiftUI
 
 struct RowdyArt: View {
@@ -13,208 +14,266 @@ struct RowdyArt: View {
     }
 }
 
+/// The app icon (designs/rowdy-review.png), shown at the top of the connection rail.
+struct RowdyIcon: View {
+    let size: CGFloat
+
+    var body: some View {
+        if let url = Bundle.main.url(forResource: "Rowdy", withExtension: "png"), let image = NSImage(contentsOf: url) {
+            Image(nsImage: image).resizable().scaledToFit().frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+        } else {
+            RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.12)).frame(width: size, height: size)
+        }
+    }
+}
+
+/// System, Light and Dark. Older choices (Blueprint, Canyon Clay, Midnight Transit) migrate to System.
 enum WorkspaceAppearance: String, CaseIterable {
     case system = "System"
-    case surveyPaper = "Light"
-    case blueprint = "Blueprint"
-    case canyonClay = "Canyon Clay"
-    case pineNight = "Dark"
-    case midnightTransit = "Midnight Transit"
+    case light = "Light"
+    case dark = "Dark"
 
     static let preferenceKey = "workspaceAppearance"
 
-    // Keep the original AppStorage values for the two default palettes.
-    var title: String {
-        switch self {
-        case .surveyPaper: "Survey Paper"
-        case .pineNight: "Pine Night"
-        default: rawValue
-        }
-    }
+    var title: String { rawValue }
 
     var colorScheme: ColorScheme? {
         switch self {
-        case .system: nil
-        case .surveyPaper, .blueprint, .canyonClay: .light
-        case .pineNight, .midnightTransit: .dark
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
         }
     }
 
-    func palette(for systemScheme: ColorScheme) -> SurveyPalette {
+    /// Rewrites a stored choice this version no longer offers to System. Returns true when it changed the value.
+    @discardableResult
+    static func migrate(_ defaults: UserDefaults) -> Bool {
+        guard let stored = defaults.string(forKey: preferenceKey), WorkspaceAppearance(rawValue: stored) == nil else {
+            return false
+        }
+        defaults.set(WorkspaceAppearance.system.rawValue, forKey: preferenceKey)
+        return true
+    }
+}
+
+/// Manrope variable weights used by the UI.
+enum TrailWeight: Double {
+    case regular = 400
+    case medium = 500
+    case semibold = 600
+    case bold = 700
+    case heavy = 800
+
+    var system: Font.Weight {
         switch self {
-        case .system:
-            return (systemScheme == .dark ? Self.pineNight : Self.surveyPaper).palette(for: systemScheme)
-        case .surveyPaper:
-            return SurveyPalette(paper: 0xfaf9f3, header: 0x073e32, selection: 0x3d7057, accent: 0xc83515,
-                                 chrome: SurveyChrome.surveyPaper)
-        case .blueprint: return SurveyPalette(paper: 0xeaf3fc, header: 0x092a52, selection: 0x2869bd, accent: 0x0747c5)
-        case .canyonClay: return SurveyPalette(paper: 0xfcefe8, header: 0x421936, selection: 0xa65250, accent: 0xa63817)
-        case .pineNight:
-            return SurveyPalette(paper: 0x102521, header: 0x0a322a, selection: 0x76bb9a, accent: 0xf0ad49, dark: true)
-        case .midnightTransit:
-            return SurveyPalette(paper: 0x121e32, header: 0x0a1428, selection: 0x7698df, accent: 0x9aafff, dark: true)
+        case .regular: return .regular
+        case .medium: return .medium
+        case .semibold: return .semibold
+        case .bold: return .bold
+        case .heavy: return .heavy
         }
     }
 }
 
-struct SurveyPalette {
-    private let paper: UInt32
-    private let header: UInt32
-    private let selection: UInt32
-    private let accent: UInt32
-    /// Engine page tokens (designs/mongo.html, designs/redis.html) resolved for this palette.
-    let chrome: SurveyChrome
+/// Bundled Manrope (Contents/Resources/Manrope.ttf), registered for this process at launch.
+/// Falls back to the system UI font when the file is missing or registration fails.
+enum TrailFonts {
+    private(set) static var manropeName: String?
+    private static var cache: [String: Font] = [:]
 
-    /// Survey Paper passes the approved tokens; the other palettes derive theirs from their four colours.
-    init(paper: UInt32, header: UInt32, selection: UInt32, accent: UInt32, dark: Bool = false, chrome: SurveyChrome? = nil) {
-        self.paper = paper
-        self.header = header
-        self.selection = selection
-        self.accent = accent
-        self.chrome = chrome ?? SurveyChrome(paper: paper, header: header, selection: selection, accent: accent, dark: dark)
+    static func register() {
+        guard manropeName == nil, let url = Bundle.main.url(forResource: "Manrope", withExtension: "ttf") else { return }
+        var error: Unmanaged<CFError>?
+        let registered = CTFontManagerRegisterFontsForURL(url as CFURL, .process, &error)
+        let descriptors = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor] ?? []
+        guard let first = descriptors.first,
+              let name = CTFontDescriptorCopyAttribute(first, kCTFontNameAttribute) as? String else { return }
+        // Registration fails harmlessly when the font is already active for this process.
+        if registered || NSFont(name: name, size: 12) != nil { manropeName = name }
     }
 
-    var background: Color { Self.color(paper) }
-    var headerBackground: Color { Self.color(header) }
-    var selectionColor: Color { Self.color(selection) }
-    var accentColor: Color { Self.color(accent) }
-
-    static func color(_ value: UInt32) -> Color {
-        Color(red: Double((value >> 16) & 255) / 255,
-              green: Double((value >> 8) & 255) / 255,
-              blue: Double(value & 255) / 255)
-    }
-
-    /// Blends two 0xRRGGBB colours: `amount` 0 keeps `base`, 1 gives `other`.
-    static func mix(_ base: UInt32, _ other: UInt32, _ amount: Double) -> UInt32 {
-        var result: UInt32 = 0
-        for shift: UInt32 in [16, 8, 0] {
-            let first = Double((base >> shift) & 255)
-            let second = Double((other >> shift) & 255)
-            let blended: Double = (first + (second - first) * amount).rounded()
-            result |= UInt32(min(max(blended, 0), 255)) << shift
+    static func ui(_ size: CGFloat, _ weight: TrailWeight) -> Font {
+        guard let name = manropeName else { return .system(size: size, weight: weight.system) }
+        let key = "\(size)-\(weight.rawValue)"
+        if let font = cache[key] { return font }
+        let wght = NSNumber(value: 0x7767_6874 as UInt32)
+        let descriptor = NSFontDescriptor(fontAttributes: [
+            .name: name,
+            .variation: [wght: NSNumber(value: weight.rawValue)]
+        ])
+        let font: Font
+        if let resolved = NSFont(descriptor: descriptor, size: size) {
+            font = Font(resolved as CTFont)
+        } else {
+            font = .system(size: size, weight: weight.system)
         }
-        return result
+        cache[key] = font
+        return font
     }
 }
 
-/// Colours for the engine page chrome: sidebar, breadcrumb, tabs, grid, inspector and status bar.
-struct SurveyChrome {
-    let ink: Color
-    let headerBar: Color
-    let sidebar: Color
-    let sidebarBorder: Color
-    let caption: Color
+extension Font {
+    /// Manrope UI text, e.g. `.trail(13, .semibold)`.
+    static func trail(_ size: CGFloat, _ weight: TrailWeight = .regular) -> Font { TrailFonts.ui(size, weight) }
+
+    /// Data, code, keys and types: the platform monospace (SF Mono).
+    static func trailMono(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
+        .system(size: size, weight: weight, design: .monospaced)
+    }
+}
+
+/// The "Trail Map" tokens (the Trail Map design). Increase Contrast uses system colours.
+struct TrailTheme {
+    let paper: Color
+    let surface: Color
+    let sunk: Color
+    let inspector: Color
+    let track: Color
+    let segment: Color
+    let line: Color
+    let rowLine: Color
+    let strong: Color
     let field: Color
     let fieldBorder: Color
-    let sidebarSelection: Color
-    let breadcrumb: Color
-    let title: Color
-    let badgeBorder: Color
-    let tabActive: Color
-    let tabUnderline: Color
-    let tabRule: Color
-    let control: Color
-    let controlBorder: Color
+    let hover: Color
+    let ink: Color
+    let ink2: Color
+    let ink3: Color
+    let rail: Color
+    let accent: Color
+    let accentHover: Color
+    let onAccent: Color
+    let ok: Color
+    let okSoft: Color
+    let okBorder: Color
+    let okText: Color
+    let selectedRow: Color
     let gridHeader: Color
-    let rowSelection: Color
-    let rowBar: Color
-    let inspectorBorder: Color
-    let factRule: Color
-    let muted: Color
-    let statusBar: Color
-    let statusBorder: Color
-    let statusDot: Color
+    let typeFill: Color
+    let typeText: Color
+    let productionText: Color
+    let productionFill: Color
+    let warningFill: Color
+    let warningBorder: Color
+    let warningText: Color
+    let isDark: Bool
+    let system: Bool
 
-    /// Takes the 25 tokens in declaration order.
-    private init(colors: [Color]) {
-        precondition(colors.count == 25, "SurveyChrome takes 25 colours.")
-        ink = colors[0]
-        headerBar = colors[1]
-        sidebar = colors[2]
-        sidebarBorder = colors[3]
-        caption = colors[4]
-        field = colors[5]
-        fieldBorder = colors[6]
-        sidebarSelection = colors[7]
-        breadcrumb = colors[8]
-        title = colors[9]
-        badgeBorder = colors[10]
-        tabActive = colors[11]
-        tabUnderline = colors[12]
-        tabRule = colors[13]
-        control = colors[14]
-        controlBorder = colors[15]
-        gridHeader = colors[16]
-        rowSelection = colors[17]
-        rowBar = colors[18]
-        inspectorBorder = colors[19]
-        factRule = colors[20]
-        muted = colors[21]
-        statusBar = colors[22]
-        statusBorder = colors[23]
-        statusDot = colors[24]
+    private init(_ values: [Color], dark: Bool, system: Bool = false) {
+        precondition(values.count == 32, "TrailTheme takes 32 colours.")
+        paper = values[0]; surface = values[1]; sunk = values[2]; inspector = values[3]
+        track = values[4]; segment = values[5]; line = values[6]; rowLine = values[7]
+        strong = values[8]; field = values[9]; fieldBorder = values[10]; hover = values[11]
+        ink = values[12]; ink2 = values[13]; ink3 = values[14]; rail = values[15]
+        accent = values[16]; accentHover = values[17]; onAccent = values[18]; ok = values[19]
+        okSoft = values[20]; okBorder = values[21]; okText = values[22]; selectedRow = values[23]
+        gridHeader = values[24]; typeFill = values[25]; typeText = values[26]; productionText = values[27]
+        productionFill = values[28]; warningFill = values[29]; warningBorder = values[30]; warningText = values[31]
+        isDark = dark
+        self.system = system
+
     }
 
-    private init(values: [UInt32]) {
-        self.init(colors: values.map { SurveyPalette.color($0) })
+    private init(hex: [UInt32], dark: Bool) {
+        self.init(hex.map(TrailTheme.color), dark: dark)
     }
 
-    /// The approved Survey Paper (light) tokens.
-    static let surveyPaper = SurveyChrome(values: [
-        0x1b342b, 0x073e32, 0xf1f3ea, 0xb4c1b5, 0x50675b, 0xfcfcf6, 0xabbab0, 0xd7e6d5, 0x52685c, 0x163d2f,
-        0xaebdad, 0x963910, 0xc84d20, 0x9ead9e, 0xfffef9, 0xa2b3a6, 0xebeee2, 0xd7e7d7, 0x337556, 0xc2cdc2,
-        0xdce1d7, 0x53695a, 0xe4eadf, 0xb1bfb1, 0x27764b
-    ])
-
-    /// Derives the tokens from a palette's paper, header, selection and accent colours.
-    init(paper: UInt32, header: UInt32, selection: UInt32, accent: UInt32, dark: Bool) {
-        let white: UInt32 = 0xffffff
-        let black: UInt32 = 0x000000
-        // Light palettes take text and rules from the header colour; dark palettes from a near-white tint.
-        let ink: UInt32 = dark ? SurveyPalette.mix(white, selection, 0.12) : SurveyPalette.mix(header, black, 0.1)
-        let strong: UInt32 = dark ? ink : header
-        let lift: UInt32 = dark ? SurveyPalette.mix(paper, white, 0.05) : SurveyPalette.mix(paper, white, 0.45)
-        let raised: UInt32 = dark ? SurveyPalette.mix(paper, white, 0.07) : SurveyPalette.mix(paper, white, 0.7)
-        let title: UInt32 = dark ? ink : SurveyPalette.mix(header, paper, 0.05)
-        let activeTab: UInt32 = dark ? accent : SurveyPalette.mix(accent, black, 0.25)
-        let selected: UInt32 = SurveyPalette.mix(paper, selection, dark ? 0.28 : 0.2)
-        let dot: UInt32 = dark ? 0x5fbf86 : 0x27764b
-        let rule: (Double) -> UInt32 = { SurveyPalette.mix(paper, strong, $0) }
-        let text: (Double) -> UInt32 = { SurveyPalette.mix(strong, paper, $0) }
-        var values: [UInt32] = [ink, header, rule(0.05), rule(0.28), text(0.35)]
-        values += [lift, rule(0.3), selected, text(0.38), title]
-        values += [rule(0.3), activeTab, accent, rule(0.38), raised]
-        values += [rule(0.35), rule(0.07), selected, selection, rule(0.22)]
-        values += [rule(0.12), text(0.32), rule(0.1), rule(0.28), dot]
-        self.init(values: values)
+    static func color(_ value: UInt32) -> Color {
+        Color(red: Double((value >> 16) & 255) / 255, green: Double((value >> 8) & 255) / 255, blue: Double(value & 255) / 255)
     }
+
+    /// Light (the default).
+    static let light = TrailTheme(hex: [
+        0xF7F5EF, 0xFFFFFF, 0xF1EEE6, 0xFBFAF6,
+        0xEFEDE5, 0xFFFFFF, 0xE2DED3, 0xEAE7DE,
+        0xCFCAB9, 0xFBFAF6, 0xD6D1C3, 0xE9E6DC,
+        0x17221D, 0x4B5A52, 0x5B6A62, 0x0E3B30,
+        0xC2461B, 0xA63A15, 0xFFFFFF, 0x1F7A6A,
+        0xEEF5F1, 0xBFD9CF, 0x17604F, 0xF3F7F4,
+        0xF6F4EE, 0xE6ECF2, 0x2F4A63, 0x9A3412,
+        0xFBE7DC, 0xFDF1EA, 0xF0CDB8, 0x8A3A12
+    ], dark: false)
+
+    /// Dark ("Pine Night").
+    static let dark = TrailTheme(hex: [
+        0x111C18, 0x16241F, 0x0F1915, 0x0F1915,
+        0x18271F, 0x24382F, 0x1C2B25, 0x22342D,
+        0x2E433A, 0x16241F, 0x2E433A, 0x1B2C25,
+        0xE8EFEA, 0xA9B8B0, 0x93A59C, 0x0A1512,
+        0xF0A27A, 0xE58C5E, 0x2A1206, 0x4FC3A1,
+        0x142E25, 0x2D5446, 0x8FDCC0, 0x1F3A31,
+        0x1B2C25, 0x1E3240, 0xA9C4DC, 0x2A1206,
+        0xF0A27A, 0x2A1A12, 0x5A3220, 0xF3CDB8
+    ], dark: true)
 
     /// Increase Contrast keeps to system colours.
-    static let system = SurveyChrome(colors: [
-        Color(nsColor: .labelColor), Color(nsColor: .controlBackgroundColor), Color(nsColor: .windowBackgroundColor),
-        Color(nsColor: .separatorColor), Color(nsColor: .secondaryLabelColor), Color(nsColor: .textBackgroundColor),
+    static let systemColors = TrailTheme([
+        Color(nsColor: .windowBackgroundColor), Color(nsColor: .textBackgroundColor),
+        Color(nsColor: .controlBackgroundColor), Color(nsColor: .controlBackgroundColor),
+        Color(nsColor: .controlBackgroundColor), Color(nsColor: .selectedControlColor),
+        Color(nsColor: .separatorColor), Color(nsColor: .separatorColor),
+        Color(nsColor: .separatorColor), Color(nsColor: .textBackgroundColor),
         Color(nsColor: .separatorColor), Color(nsColor: .unemphasizedSelectedContentBackgroundColor),
-        Color(nsColor: .secondaryLabelColor), Color(nsColor: .labelColor),
-        Color(nsColor: .separatorColor), Color(nsColor: .labelColor), Color(nsColor: .controlAccentColor),
-        Color(nsColor: .separatorColor), Color(nsColor: .controlBackgroundColor),
-        Color(nsColor: .separatorColor), Color(nsColor: .controlBackgroundColor),
-        Color(nsColor: .unemphasizedSelectedContentBackgroundColor), Color(nsColor: .controlAccentColor),
-        Color(nsColor: .separatorColor),
-        Color(nsColor: .separatorColor), Color(nsColor: .secondaryLabelColor), Color(nsColor: .windowBackgroundColor),
-        Color(nsColor: .separatorColor), Color(nsColor: .systemGreen)
-    ])
+        Color(nsColor: .labelColor), Color(nsColor: .labelColor), Color(nsColor: .secondaryLabelColor),
+        Color(nsColor: .windowBackgroundColor),
+        Color(nsColor: .controlAccentColor), Color(nsColor: .controlAccentColor), Color(nsColor: .alternateSelectedControlTextColor),
+        Color(nsColor: .systemGreen),
+        Color(nsColor: .controlBackgroundColor), Color(nsColor: .separatorColor), Color(nsColor: .labelColor),
+        Color(nsColor: .selectedContentBackgroundColor).opacity(0.3),
+        Color(nsColor: .controlBackgroundColor), Color(nsColor: .controlBackgroundColor), Color(nsColor: .labelColor),
+        Color(nsColor: .labelColor), Color(nsColor: .systemOrange).opacity(0.25),
+        Color(nsColor: .controlBackgroundColor), Color(nsColor: .systemOrange), Color(nsColor: .labelColor)
+    ], dark: false, system: true)
+
+    static func resolve(_ scheme: ColorScheme, contrast: ColorSchemeContrast) -> TrailTheme {
+        if contrast == .increased { return systemColors }
+        return scheme == .dark ? dark : light
+    }
+
+    /// Rail and glyph badge colours. `nil` is PostgreSQL.
+    static func badge(_ engine: EngineKind?) -> Color {
+        guard let engine else { return color(0x3B5B7A) }
+        switch engine {
+        case .mongodb: return color(0x3E7B4F)
+        case .redis: return color(0xB23A2E)
+        case .sqlite: return color(0x2D6E8E)
+        case .mysql: return color(0xA06A1F)
+        case .arango: return color(0x5E7D1F)
+        case .cql: return color(0x5A4E8C)
+        }
+    }
+
+    /// Two uppercase letters from a connection name: initials of the first two words, else its first two letters.
+    static func glyph(_ name: String) -> String {
+        let words = name.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+        if words.count >= 2, let first = words[0].first, let second = words[1].first {
+            return String([first, second]).uppercased()
+        }
+        let letters = name.filter { $0.isLetter || $0.isNumber }
+        return letters.isEmpty ? "DB" : String(letters.prefix(2)).uppercased()
+    }
 }
 
-private struct SurveyChromeKey: EnvironmentKey {
-    static let defaultValue = SurveyChrome.surveyPaper
+private struct TrailThemeKey: EnvironmentKey {
+    static let defaultValue = TrailTheme.light
+}
+
+private struct OpenCommandsKey: EnvironmentKey {
+    static let defaultValue: () -> Void = {}
 }
 
 extension EnvironmentValues {
-    /// Set by `SurveyWorkspaceStyle`; system colours under Increase Contrast.
-    var surveyChrome: SurveyChrome {
-        get { self[SurveyChromeKey.self] }
-        set { self[SurveyChromeKey.self] = newValue }
+    /// Set by `TrailWorkspaceStyle`; system colours under Increase Contrast.
+    var trail: TrailTheme {
+        get { self[TrailThemeKey.self] }
+        set { self[TrailThemeKey.self] = newValue }
+    }
+
+    /// Opens the command search; the tab strip's search button calls it.
+    var openCommands: () -> Void {
+        get { self[OpenCommandsKey.self] }
+        set { self[OpenCommandsKey.self] = newValue }
     }
 }
 
@@ -230,17 +289,17 @@ struct AppearanceOptions: View {
     }
 }
 
-struct SurveyWorkspaceStyle: ViewModifier {
-    let appearance: WorkspaceAppearance
+/// Paper background, copper tint and the theme tokens for everything inside the workspace window.
+struct TrailWorkspaceStyle: ViewModifier {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
 
     func body(content: Content) -> some View {
-        let palette = appearance.palette(for: scheme)
-        let highContrast = contrast == .increased
+        let theme = TrailTheme.resolve(scheme, contrast: contrast)
         content
-            .background(highContrast ? Color(nsColor: .windowBackgroundColor) : palette.background)
-            .tint(highContrast ? nil : palette.accentColor)
-            .environment(\.surveyChrome, highContrast ? SurveyChrome.system : palette.chrome)
+            .font(.trail(13.5))
+            .background(theme.paper)
+            .tint(theme.system ? nil : theme.accent)
+            .environment(\.trail, theme)
     }
 }

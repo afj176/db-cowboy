@@ -26,6 +26,9 @@
 
 #include <gtk/gtk.h>
 #include <adwaita.h>
+#include <fontconfig/fontconfig.h>
+#include <pango/pangocairo.h>
+#include <pango/pangofc-fontmap.h>
 
 #include <functional>
 #include <future>
@@ -40,37 +43,34 @@
 #include <array>
 
 namespace {
-constexpr std::array relationTitles{"Rows", "Columns", "Indexes", "Foreign keys", "Relationships", "Overview"};
+// The table view switch (the Trail Map design · PostgreSQL): Rows / Structure / Indexes / Keys (foreign keys) / Relations / Overview.
+constexpr std::array relationTitles{"Rows", "Structure", "Indexes", "Keys", "Relations", "Overview"};
 constexpr int resultGridFirstDataColumn = 2;
 
 struct Workspace {
     static constexpr WindowPlacement startupPlacement{1200, 740, false};
-    struct SurveyPalette {
-        const char *paper, *ink, *header, *heading, *line, *field, *accent, *accentText;
-        // designs/*.html: status bar, selected row and its left bar, section caps, active tab and its underline.
-        const char *statusBar, *selected, *selectedBar, *caps, *tab, *tabLine;
+    // the Trail Map design tokens: Light (default) and Dark (Pine Night). High contrast keeps the system colours.
+    struct TrailPalette {
+        const char *paper, *surface, *sunk, *inspector, *track, *line, *rowLine, *strong;
+        const char *ink, *ink2, *ink3, *rail, *accent, *accentHover, *accentText, *ok, *okSoft, *okLine, *okText;
+        const char *selected, *gridHeader, *productionText, *productionBack, *hover, *field;
         bool dark;
     };
-    static constexpr std::array surveyPalettes{
-        SurveyPalette{"#faf9f3", "#183b31", "#073e32", "#ebeee2", "#ced9cf", "#fffdf7", "#c83515", "#ffffff",
-            "#e4eadf", "#d7e7d7", "#337556", "#50675b", "#963910", "#c84d20", false},
-        SurveyPalette{"#eaf3fc", "#102a4b", "#092a52", "#d6e7fa", "#aec7e3", "#f4f9ff", "#0747c5", "#ffffff",
-            "#dbe8f6", "#cfe1f6", "#2b5c9b", "#46607f", "#0747c5", "#0747c5", false},
-        SurveyPalette{"#fcefe8", "#361c30", "#421936", "#f4dbd6", "#cfadae", "#fff7f2", "#a63817", "#ffffff",
-            "#f3e0d8", "#f2d6cd", "#8a3a2a", "#6c4b56", "#963910", "#c84d20", false},
-        SurveyPalette{"#102521", "#e8f0e9", "#0a322a", "#25483d", "#365b4d", "#0b211d", "#f0ad49", "#102521",
-            "#0b1d19", "#24493d", "#6fbf95", "#9fb8a9", "#f0ad49", "#f0ad49", true},
-        SurveyPalette{"#121e32", "#eff4ff", "#0a1428", "#253654", "#405577", "#0e192d", "#9aafff", "#0a1428",
-            "#0c1629", "#253a5e", "#9aafff", "#a3b3d1", "#c5d0ff", "#9aafff", true},
+    static constexpr std::array trailPalettes{
+        TrailPalette{"#F7F5EF", "#FFFFFF", "#F1EEE6", "#FBFAF6", "#EFEDE5", "#E2DED3", "#EAE7DE", "#CFCAB9",
+            "#17221D", "#4B5A52", "#5B6A62", "#0E3B30", "#C2461B", "#A63A15", "#FFFFFF", "#1F7A6A", "#EEF5F1", "#BFD9CF", "#17604F",
+            "#F3F7F4", "#F6F4EE", "#9A3412", "#FBE7DC", "#E9E6DC", "#FBFAF6", false},
+        TrailPalette{"#111C18", "#16241F", "#0F1915", "#0F1915", "#18271F", "#1C2B25", "#22342D", "#2E433A",
+            "#E8EFEA", "#A9B8B0", "#93A59C", "#0A1512", "#F0A27A", "#F7C2A6", "#2A1206", "#4FC3A1", "#142E25", "#2D5446", "#8FDCC0",
+            "#1F3A31", "#1B2C25", "#2A1206", "#F0A27A", "#1D2E28", "#16241F", true},
     };
-    static_assert(surveyPalettes.size() + 1 == appearanceKeys.size());
+    static_assert(trailPalettes.size() + 1 == appearanceKeys.size());
     std::unique_ptr<GtkCssProvider, decltype(&g_object_unref)> appearanceCSS{nullptr, g_object_unref};
     WorkspaceAppearance appearance = WorkspaceAppearance::system;
     GtkApplication* app;
-    GtkWidget *notebook{}, *explain{}, *exportButton{}, *extensions{}, *activity{}, *vectors{}, *historyButton{};
-    GtkWidget *largestTablesButton{}, *idleIndexesButton{};
-    GtkWidget *window{}, *entry{}, *connect{}, *objects{}, *title{}, *status{}, *output{}, *run{};
-    // Engine workspaces hosted as main-window pages (commands.inc), and their saved connections.
+    GtkWidget *notebook{}, *explain{}, *exportButton{}, *historyButton{};
+    GtkWidget *window{}, *objects{}, *title{}, *status{}, *output{}, *run{}, *endpoint{};
+    // Engine workspaces hosted in the shell (commands.inc), and their saved connections.
     struct EngineSlot {
         std::string key, engine;
         GtkWidget* frame;
@@ -86,25 +86,50 @@ struct Workspace {
     ArangoView* arangoView{};
     EngineConnectionLibrary engineConnections;
     int engineHomeListener = 0;
-    GtkWidget *pgToolbar{}, *pgHeaderScope{}, *engineHeaderScope{}, *engineStatus{};
-    GtkWidget *inspector{}, *removeTab{}, *endpoint{}, *disconnectButton{};
+    // The shell (the Trail Map design · Layout): rail, sidebar, tab strip, object header, inspector and status bar.
+    GtkWidget *rail{}, *railBadges{}, *railHome{}, *appearanceButton{};
+    std::string railSignature;
+    GtkWidget *sidebarColumn{}, *sidebarStack{}, *sidebarName{}, *sidebarDot{}, *sidebarDetail{}, *sidebarProduction{};
+    GtkWidget *connectionMenu{}, *connectionStack{};
+    GtkWidget *tabStrip{}, *tabsBox{}, *newTabButton{}, *inspectorToggle{};
+    std::string tabSignature;
+    GtkWidget *objectHeader{}, *objectCrumb{}, *objectKind{}, *objectMeta{};
+    GtkWidget *accessPill{}, *accessTitle{}, *accessHint{}, *accessStack{};
+    GtkWidget *inspectorColumn{}, *inspectorStack{}, *productionCard{};
+    GtkWidget *statusBar{}, *statusDot{}, *statusConnection{}, *statusAccessLabel{}, *engineStatus{}, *engineNotice{}, *engineCancel{};
+    std::vector<GBinding*> engineBindings;
+    GtkWidget *headerSearch{};
+    bool inspectorHidden = false;
+    // PostgreSQL workbench: a table (or catalogue) tab beside the SQL tabs.
+    enum class PgMode { query, table };
+    PgMode pgMode = PgMode::query;
+    struct TableTab {
+        std::string crumb, heading, kind, meta;
+        Result result;
+        std::optional<Relation> browsed, inspected;
+    };
+    std::optional<TableTab> tableTab;
+    GtkWidget *pgSidebar{}, *extensionList{}, *historyList{}, *toolList{};
+    GtkWidget *viewRow{}, *sqlArea{}, *resultBar{}, *resultSummary{}, *resultStack{}, *chartArea{}, *chartKind{};
+    GtkWidget *resultViewSwitch{}, *chartTableButton{}, *chartChartButton{}, *chartExport{};
+    bool showingChart = false;
+    GtkWidget *inspector{}, *pgInspectorStack{};
     GtkWidget* cellMenu{};
-    GtkWidget *passwordEntry{}, *profilePicker{}, *profileSave{}, *profileName{};
-    GtkWidget *profileProduction{}, *profilePasswordPolicy{}, *profileNotice{}, *productionBadge{};
-    GtkWidget *profileEditor{}, *profileRemove{};
-    GtkWidget* sshButton{};
+    GtkWidget *profileNotice{}, *profileName{}, *profileProduction{}, *profilePasswordPolicy{}, *profileEditor{}, *profileRemove{};
+    GtkWidget* passwordPrompt{};
+    // The PostgreSQL address and password the next Connect uses (from a saved connection or New connection).
+    std::string addressDraft, passwordDraft, selectedProfileId;
     bool activeProduction = false;
-    GtkWidget *writeToggle{}, *writeLabel{}, *stageInsert{}, *stageUpdate{}, *stageDelete{}, *reviewButton{};
+    GtkWidget *writeToggle{}, *stageInsert{}, *stageUpdate{}, *stageDelete{}, *reviewButton{};
     GtkWidget *stagedChangesBar{}, *stagedChangesLabel{}, *discardChangesButton{};
     GtkWidget* chartButton{};
     GtkWidget* relationshipButton{};
-    GtkWidget *objectExplorer{}, *explorerToggle{};
     GtkWidget* explorerSearch{};
     GtkWidget* refreshSchemaButton{};
     GtkWidget* refreshTableButton{};
     GtkWidget* commandsButton{};
     GtkWidget* appearancePicker{};
-    GtkWidget *previousPage{}, *nextPage{}, *pageSummary{};
+    GtkWidget *previousPage{}, *nextPage{}, *pageSummary{}, *rowActions{};
     GtkWidget *resultTools{}, *gridSearch{}, *gridSummary{}, *resetGridButton{}, *copyGridSelection{};
     GtkWidget *rowPreview{}, *planHost{}, *closePlan{};
     GtkWidget *formatButton{}, *completionButton{};
@@ -115,22 +140,19 @@ struct Workspace {
     GtkWidget* savedChartsButton{};
     GtkWidget *moveTabLeft{}, *moveTabRight{};
     GtkWidget* cancelSQLButton{};
-    GtkWidget* connectionLibraryButton{};
-    GtkWidget *mainPages{}, *homePage{}, *homeToggle{}, *homeIdentity{}, *homeFactsLabel{}, *homeRoutes{};
-    GtkWidget *findObjectArt{}, *offlineArt{};
-    GtkWidget *homeInsights{}, *homeRefresh{};
-    GtkWidget *homeTables{}, *homeConnections{}, *homeNew{};
-    GtkWidget *homeExtensionMenu{}, *explorerExtensionMenu{};
+    GtkWidget *mainPages{}, *homePage{}, *homeRecentConnections{}, *homeEyebrow{};
+    GtkWidget *findObjectArt{}, *objectsEmpty{};
+    bool explorerHidden = false;
+    std::string serverVersion;
+    GtkWidget *homeInsights{}, *homeFactsLabel{};
     std::vector<ExtensionInsight::Destination> installedDestinations;
-    GtkWidget *homeRecentConnections{}, *homeRecentQueries{};
-    std::vector<std::pair<std::string, std::string>> homeConnectionItems;
-    std::vector<std::string> homeQueryItems;
+    std::string homeConnectionSignature;
     std::uint64_t homeRequest = 0;
     std::optional<std::uint64_t> homeFactsGeneration;
-    bool syncingProfileNames = false;
     GtkWidget* displayedQueryEditor{};
     bool updatingResults = false;
     std::array<GtkWidget*, relationTitles.size()> relationTabs{};
+    GtkWidget* relationSwitch{};
     struct QueryTab {
         GtkWidget* editor;
         std::string title;
@@ -240,6 +262,29 @@ struct Workspace {
 #include "selftest/postgres.inc"
 }
 
+namespace {
+// Manrope (the Trail Map design · Tokens; SIL Open Font License, shared with the Windows edition) ships inside the binary.
+// Fontconfig reads fonts from files, so it is written once to the user's cache and added as an application font;
+// when that is not possible the system UI font is used.
+void registerBundledFonts() {
+    std::unique_ptr<GBytes, decltype(&g_bytes_unref)> bytes(
+        g_resources_lookup_data("/com/dbcowboy/App/Fonts/Manrope.ttf", G_RESOURCE_LOOKUP_FLAGS_NONE, nullptr), g_bytes_unref);
+    if (!bytes) return;
+    gsize size = 0;
+    const auto data = static_cast<const char*>(g_bytes_get_data(bytes.get(), &size));
+    const auto directory = std::filesystem::path(g_get_user_cache_dir()) / "db-cowboy" / "fonts";
+    const auto file = directory / "Manrope.ttf";
+    std::error_code error;
+    if (!std::filesystem::exists(file, error) || std::filesystem::file_size(file, error) != size) {
+        std::filesystem::create_directories(directory, error);
+        if (!g_file_set_contents(file.c_str(), data, static_cast<gssize>(size), nullptr)) return;
+    }
+    if (!FcConfigAppFontAddFile(FcConfigGetCurrent(), reinterpret_cast<const FcChar8*>(file.c_str()))) return;
+    if (auto map = pango_cairo_font_map_get_default(); PANGO_IS_FC_FONT_MAP(map))
+        pango_fc_font_map_config_changed(PANGO_FC_FONT_MAP(map));
+}
+}
+
 int main(int argc, char** argv) {
     if (argc == 2) {
         const std::string_view command(argv[1]);
@@ -261,6 +306,7 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    registerBundledFonts();
     auto app = GTK_APPLICATION(adw_application_new("com.dbcowboy.App",
         startupCheck ? G_APPLICATION_NON_UNIQUE : G_APPLICATION_DEFAULT_FLAGS));
     Workspace workspace{app};

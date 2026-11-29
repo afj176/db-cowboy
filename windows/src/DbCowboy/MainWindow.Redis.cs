@@ -23,13 +23,17 @@ public sealed partial class MainWindow
         var address = new PasswordBox { Header = "Connection URI", PlaceholderText = "redis://localhost:6379/0", MinWidth = 310 };
         var keyPattern = new TextBox { Header = "Key pattern", Text = "*", MinWidth = 150 };
         var fieldPattern = new TextBox { Header = "Hash field pattern", Text = "*", MinWidth = 160 };
-        var keyList = new TreeView { Height = 340, SelectionMode = TreeViewSelectionMode.Single };
-        var results = new ListView { Height = 255, SelectionMode = ListViewSelectionMode.Single };
+        var keyList = new TreeView { SelectionMode = TreeViewSelectionMode.Single, FontFamily = Trail.Mono };
+        var results = RedisEntryLook(new ListView { SelectionMode = ListViewSelectionMode.Single, MaxHeight = 420 });
         var value = new TextBox
         {
             Header = "Selected value preview", IsReadOnly = true, TextWrapping = TextWrapping.Wrap,
-            FontFamily = new FontFamily("Consolas"), MinHeight = 54
+            FontFamily = Trail.Mono, FontSize = 12.5, MinHeight = 54
         };
+        var header = ObjectHeader("redis");
+        var keyInspector = new StackPanel();
+        inspectors[RedisRoute] = keyInspector;
+        CapsHeader(keyPattern);
         AutomationProperties.SetName(keyList, "Redis keys");
         AutomationProperties.SetName(results, "Key entries");
         var identity = Text("Disconnected", 13);
@@ -38,6 +42,8 @@ public sealed partial class MainWindow
         commandPreview.FontFamily = new FontFamily("Consolas");
         commandPreview.IsTextSelectionEnabled = true;
         var commands = Stack(Eyebrow("Read-only command preview"), commandPreview);
+        var commandHint = new TextBlock { FontFamily = Trail.Mono, FontSize = 12, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 420, IsTextSelectionEnabled = true };
+        Themed(commandHint, (t, dark) => { if (!HighContrast) t.Foreground = new SolidColorBrush(Trail.Of(dark).Ink3); });
         commands.Visibility = Visibility.Collapsed;
         var previousKeys = Muted("Showing the previous scan. Scan to apply the key pattern.", 12);
         previousKeys.Name = "RedisPreviousKeys";
@@ -56,15 +62,28 @@ public sealed partial class MainWindow
         var previousEntries = Button("Previous entries");
         var nextEntries = Button("Next entries");
         var cancelRedis = Button("Cancel");
-        var fieldsTab = new PivotItem { Header = "Entries", Content = Stack(fieldPattern, Row(previousEntries, nextEntries), commands, previousFields, results, value, copyValue) };
+        var entryTable = Surface(results, 0, 12);
+        var fieldsContent = Stack(Row(fieldPattern, previousEntries, nextEntries), previousFields, entryTable, value, copyValue);
+        previousEntries.VerticalAlignment = nextEntries.VerticalAlignment = VerticalAlignment.Bottom;
         var metadata = Text("", 13);
         metadata.IsTextSelectionEnabled = true;
         var expiration = Text("", 13);
         expiration.IsTextSelectionEnabled = true;
-        var inspectorTabs = new Pivot();
-        inspectorTabs.Items.Add(fieldsTab);
-        inspectorTabs.Items.Add(new PivotItem { Header = "Key details", Content = Stack(metadata, Text("Write actions are disabled for this read-only session.", 12)) });
-        inspectorTabs.Items.Add(new PivotItem { Header = "TTL", Content = expiration });
+        // Fields · Key details · TTL: one segmented switch over three panels.
+        Button[] keyViews = [new Button { Content = "Entries" }, new Button { Content = "Key details" }, new Button { Content = "TTL" }];
+        var keyPanels = new FrameworkElement[] { fieldsContent, Surface(metadata, 18), Surface(expiration, 18) };
+        var keyViewSwitch = SegmentedButtons(0, keyViews);
+        void ShowKeyView(int index)
+        {
+            for (int i = 0; i < keyPanels.Length; i++) keyPanels[i].Visibility = i == index ? Visibility.Visible : Visibility.Collapsed;
+            SelectSegment(keyViewSwitch, index);
+        }
+        for (int i = 0; i < keyViews.Length; i++) { int index = i; keyViews[i].Click += (_, _) => ShowKeyView(index); }
+        var keyPanelHost = new Grid();
+        foreach (var panel in keyPanels) keyPanelHost.Children.Add(panel);
+        var inspectorTabs = new ScrollViewer { Content = keyPanelHost, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Padding = new Thickness(0, 0, 8, 0) };
+        ShowKeyView(0);
+        long? lastCount = null; long lastTtl = -1;
         IReadOnlyList<RedisWorkspace.Entry> entries = [];
         string keyCursor = "0", fieldCursor = "0", activeKeyPattern = "*", activeFieldPattern = "*";
         string[] keyStarts = ["0"], entryStarts = ["0"];
@@ -108,7 +127,17 @@ public sealed partial class MainWindow
             previousFields.Visibility = selected && isHash && !MatchesFieldPattern() ? Visibility.Visible : Visibility.Collapsed;
             cancelRedis.Visibility = idle ? Visibility.Collapsed : Visibility.Visible;
             commands.Visibility = key is not null && isHash ? Visibility.Visible : Visibility.Collapsed;
-            inspectorTabs.Visibility = selected && metadata.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+            inspectorTabs.Visibility = keyViewSwitch.Visibility = selected && metadata.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+            string ttlText = lastTtl >= 0 ? "expires in " + RedisWorkspace.DescribeExpiration(lastTtl) : inspectedType.Length > 0 ? RedisWorkspace.DescribeExpiration(lastTtl).ToLowerInvariant() : "";
+            string countText = lastCount is { } n ? $"{n:N0} {(isHash ? "fields" : inspectedType == "string" ? "bytes" : "entries")}" : "";
+            header.Set(redisSession is { } live ? $"db {live.Target.Database}" + (key is not null && RedisWorkspace.Display(key) is var shownKey && shownKey.Contains(':') ? " / " + shownKey[..shownKey.IndexOf(':')] + ":*" : "") : "",
+                key is null ? (connected ? redisSession!.Target.Identity : "Redis") : RedisWorkspace.Display(key),
+                key is null || inspectedType.Length == 0 ? null : char.ToUpperInvariant(inspectedType[0]) + inspectedType[1..],
+                key is null ? (connected ? notice.Text : "Not connected") : string.Join(" · ", new[] { countText, ttlText }.Where(t => t.Length > 0)),
+                mono: key is not null, tone: Tone.Warn);
+            commandHint.Text = key is not null && isHash ? RedisWorkspace.HashCommandPreview(key, fieldPattern.Text, "0").Split('\n')[0] : "";
+            RenderRedisInspector();
+            RefreshShell();
             if (key is not null && isHash)
             {
                 commandPreview.Text = "Refresh key\n" + RedisWorkspace.HashCommandPreview(key, fieldPattern.Text, "0");
@@ -118,6 +147,8 @@ public sealed partial class MainWindow
                     commandPreview.Text += "\nNext entries\n" + RedisWorkspace.HashCommandPreview(key, fieldPattern.Text, fieldCursor);
             }
             else commandPreview.Text = "";
+            // The full read-only command preview, including the paging reads, is the hint's tooltip.
+            ToolTipService.SetToolTip(commandHint, commandPreview.Text.Length > 0 ? commandPreview.Text : null);
         }
 
         void ClearInspection()
@@ -131,8 +162,9 @@ public sealed partial class MainWindow
             value.Text = "";
             details.Text = "Select a key to inspect its type, TTL and value.";
             metadata.Text = expiration.Text = "";
-            fieldsTab.Header = "Entries";
-            inspectorTabs.SelectedIndex = 0;
+            keyViews[0].Content = "Entries";
+            lastCount = null; lastTtl = -1;
+            ShowKeyView(0);
         }
 
         void ShowKeys(RedisWorkspace.ScanPage<byte[]> page)
@@ -217,7 +249,8 @@ public sealed partial class MainWindow
             value.Text = entries.Count == 0 ? "" : entries[0].Value;
             var ttl = RedisWorkspace.DescribeExpiration(result.TtlMilliseconds);
             var missing = result.Type == "none";
-            fieldsTab.Header = isHash ? "Fields" : "Entries";
+            keyViews[0].Content = isHash ? "Fields" : "Entries";
+            lastCount = result.Count; lastTtl = result.TtlMilliseconds;
             details.Text = missing ? "The key has expired or been removed." :
                 $"{RedisWorkspace.Display(key)} · {result.Type} · {(result.TtlMilliseconds >= 0 ? $"Expires in {ttl}" : ttl)}";
             metadata.Text = $"Logical database  db{session.Target.Database}\n" +
@@ -259,7 +292,7 @@ public sealed partial class MainWindow
                 address.Password = "";
                 ShowKeys(page);
                 saved.Connected(full);
-                UpdateTitleConnection();
+                RefreshShell();
             }
             finally
             {
@@ -276,7 +309,7 @@ public sealed partial class MainWindow
             identity.Text = "Disconnected";
             notice.Text = "Enter a Redis connection URI.";
             saved.Disconnected();
-            UpdateTitleConnection();
+            RefreshShell();
             UpdateControls();
         };
         scan.Click += async (_, _) => await Search(RedisPageMove.First);
@@ -303,6 +336,15 @@ public sealed partial class MainWindow
         previousEntries.Click += async (_, _) => await Inspect(RedisPageMove.Previous);
         nextEntries.Click += async (_, _) => await Inspect(RedisPageMove.Next);
         cancelRedis.Click += (_, _) => redisOperation?.Cancel();
+        // A theme change redraws the key list; the selection is kept without reading the key again.
+        keyList.ActualThemeChanged += (_, _) =>
+        {
+            var chosen = keyList.SelectedNode; var nodes = keyList.RootNodes.ToList();
+            changedList = true;
+            keyList.RootNodes.Clear(); foreach (var node in nodes) keyList.RootNodes.Add(node); keyList.SelectedNode = chosen;
+            // The tree reports the restored selection later; it is ignored until the queue has drained.
+            keyList.DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => changedList = false);
+        };
         keyList.SelectionChanged += async (_, _) =>
         {
             if (changedList) return;
@@ -319,17 +361,97 @@ public sealed partial class MainWindow
         scanRedisKeys = async () => { if (scan.IsEnabled) await Search(RedisPageMove.First); };
         UpdateControls();
 
-        var workbench = new Grid { ColumnSpacing = 16 };
-        workbench.ColumnDefinitions.Add(new() { Width = new GridLength(300) });
-        workbench.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-        workbench.Children.Add(Surface(Stack(Eyebrow("Keys"), Row(keyPattern, scan), Row(previousKeyPage, nextKeyPage), previousKeys, keyList), 12));
-        var inspector = Surface(Stack(Eyebrow("Key inspector"), details, Row(refresh, copyKey), inspectorTabs), 12);
-        Grid.SetColumn(inspector, 1);
-        workbench.Children.Add(inspector);
-        return new ScrollViewer
+        // ---- Sidebar: match keys, scan pages, keys grouped by prefix ----
+        scan.VerticalAlignment = VerticalAlignment.Bottom;
+        var match = new Grid { ColumnSpacing = 8, Padding = new Thickness(12, 12, 12, 6) };
+        match.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        match.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        match.Children.Add(keyPattern); Grid.SetColumn(scan, 1); match.Children.Add(scan);
+        engineExplorers[RedisRoute] = EngineExplorer(match, Stack(Row(previousKeyPage, nextKeyPage), previousKeys), SidebarList(keyList));
+        engineObjects[RedisRoute] = (() => SelectedKey() is { } current ? RedisWorkspace.Display(current) : null, name =>
         {
-            Content = Stack(PageHeader(Display("Redis", 30), identity, Pill("Read-only", Tone.Good)),
-                Surface(ScrollTools(Row(saved.Picker, address, connectRedis, disconnectRedis, cancelRedis, saved.Save, saved.Remove, saved.Badge)), 12), notice, workbench)
+            var node = keyList.RootNodes.SelectMany(branch => branch.Children).FirstOrDefault(n => n.Content?.ToString() == name);
+            if (node is not null) keyList.SelectedNode = node;
+            return Task.CompletedTask;
+        });
+        engineDisconnect[RedisRoute] = () => InvokeButton(disconnectRedis);
+
+        // ---- Inspector: the key's facts ----
+        void RenderRedisInspector()
+        {
+            keyInspector.Children.Clear();
+            if (SelectedKey() is not { } key || inspectedType.Length == 0)
+            {
+                keyInspector.Children.Add(InspectorHeading("Key", "Nothing selected", redisSession is null ? "Connect, then choose a key in the sidebar." : "Choose a key in the sidebar."));
+                return;
+            }
+            keyInspector.Children.Add(InspectorHeading("Key", RedisWorkspace.Display(key), mono: true));
+            keyInspector.Children.Add(Fact("Type", char.ToUpperInvariant(inspectedType[0]) + inspectedType[1..] + (lastCount is { } n ? $" · {n:N0} {(isHash ? "fields" : inspectedType == "string" ? "bytes" : "entries")}" : "")));
+            keyInspector.Children.Add(Fact("Expires in", RedisWorkspace.DescribeExpiration(lastTtl)));
+            keyInspector.Children.Add(Fact("Logical database", redisSession is { } live ? $"db {live.Target.Database}" : "", last: true));
+            var copyRow = new WrapRow([copyKey, refresh]) { Margin = new Thickness(0, 10, 0, 0) };
+            if (copyKey.Parent is Panel old) old.Children.Remove(copyKey);
+            if (refresh.Parent is Panel oldRefresh) oldRefresh.Children.Remove(refresh);
+            keyInspector.Children.Add(copyRow);
+        }
+
+        // ---- Page: connection strip, key header, Fields · Key details · TTL ----
+        var strip = Surface(ScrollTools(Row(saved.Picker, address, connectRedis, disconnectRedis, cancelRedis, saved.Save, saved.Remove, saved.Badge)), 12);
+        engineConnectionStrips[RedisRoute] = strip;
+        var viewRow = new Grid { ColumnSpacing = 12 };
+        viewRow.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        viewRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        viewRow.Children.Add(keyViewSwitch);
+        var hintRow = Row(commandHint);
+        Grid.SetColumn(hintRow, 1); viewRow.Children.Add(hintRow);
+        details.Visibility = Visibility.Collapsed;
+        var page = EnginePage(strip, header.Root, viewRow, notice, inspectorTabs);
+        RenderRedisInspector();
+        UpdateControls();
+        return page;
+    }
+
+    /// <summary>A text box header drawn as a caps label.</summary>
+    static void CapsHeader(TextBox box) =>
+        box.HeaderTemplate = (DataTemplate)Microsoft.UI.Xaml.Markup.XamlReader.Load("<DataTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'>" +
+            "<TextBlock Text='{Binding}' FontSize='11' FontWeight='Bold' CharacterSpacing='90' Opacity='0.72' Margin='4,0,0,0'/></DataTemplate>");
+
+    /// <summary>Draws "name    value" entries as a two-column Field / Value table with row lines.</summary>
+    static ListView RedisEntryLook(ListView list)
+    {
+        list.ItemTemplate = (DataTemplate)Microsoft.UI.Xaml.Markup.XamlReader.Load("<DataTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'><Grid/></DataTemplate>");
+        list.ItemContainerStyle = new Style(typeof(ListViewItem)) { Setters = { new Setter(Control.PaddingProperty, new Thickness(0)), new Setter(FrameworkElement.MarginProperty, new Thickness(0)), new Setter(Control.CornerRadiusProperty, new CornerRadius(0)), new Setter(Control.MinHeightProperty, 40d), new Setter(Control.HorizontalContentAlignmentProperty, HorizontalAlignment.Stretch) } };
+        // Rows are drawn with the theme's colours, so a theme change draws them again.
+        void Paint(Grid cell)
+        {
+            if (BrandUi.HighContrast || cell.Children.Count == 0) return;
+            bool dark = cell.ActualTheme == ElementTheme.Dark;
+            var t = Trail.Of(dark);
+            cell.BorderBrush = new SolidColorBrush(t.RowLine);
+            ((TextBlock)cell.Children[0]).Foreground = new SolidColorBrush(dark ? Windows.UI.Color.FromArgb(255, 0xA9, 0xC7, 0xBA) : t.OkText);
+        }
+        list.ActualThemeChanged += (_, _) =>
+        {
+            for (int i = 0; i < list.Items.Count; i++)
+                if (list.ContainerFromIndex(i) is ListViewItem { ContentTemplateRoot: Grid cell }) Paint(cell);
         };
+        list.ContainerContentChanging += (_, e) =>
+        {
+            if (e.ItemContainer.ContentTemplateRoot is not Grid cell) return;
+            cell.Children.Clear(); cell.ColumnDefinitions.Clear();
+            if (e.InRecycleQueue) return;
+            var text = e.Item?.ToString() ?? "";
+            int split = text.IndexOf("    ", StringComparison.Ordinal);
+            string name = split < 0 ? text : text[..split], shown = split < 0 ? "" : text[(split + 4)..];
+            cell.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+            cell.ColumnDefinitions.Add(new() { Width = new GridLength(1.4, GridUnitType.Star) });
+            cell.Height = 40; cell.BorderThickness = new Thickness(0, 0, 0, 1);
+            var key = new TextBlock { Text = name, FontFamily = Trail.Mono, FontSize = 12.5, Margin = new Thickness(16, 0, 16, 0), VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+            var value = new TextBlock { Text = shown, FontSize = 13.5, Margin = new Thickness(16, 0, 16, 0), VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+            cell.Children.Add(key); Grid.SetColumn(value, 1); cell.Children.Add(value);
+            Paint(cell);
+            ToolTipService.SetToolTip(cell, text);
+        };
+        return list;
     }
 }
