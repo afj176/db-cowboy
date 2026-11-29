@@ -385,7 +385,10 @@ jobs:
       - name: Run Cassandra fixture checks
         run: |
           set -euo pipefail
-          brew install cassandra
+          brew install cassandra openjdk@17
+          # Cassandra needs the Java Security Manager, which current JDKs removed; run the server on Java 17.
+          export JAVA_HOME="$(brew --prefix openjdk@17)/libexec/openjdk.jdk/Contents/Home"
+          "$JAVA_HOME/bin/java" -version
           cassandra="$(brew --prefix cassandra)"
           bash .github/fixtures/check-cassandra-native.sh \
             "$cassandra/bin/cassandra" "$cassandra/bin/cqlsh" "$(brew --prefix)/etc/cassandra" \
