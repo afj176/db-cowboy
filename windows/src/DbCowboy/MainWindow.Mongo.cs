@@ -128,6 +128,13 @@ public sealed partial class MainWindow
         var cancelMongo = Button("Cancel");
         var copy = Button("Copy Extended JSON");
 
+        SavedConnectionBar saved = null!;
+        saved = SavedConnections("mongodb", () => address.Password, async full =>
+        {
+            address.Password = full; var before = mongoSession;
+            await ConnectMongo();
+            return mongoSession is not null && !ReferenceEquals(before, mongoSession);
+        }, MongoWorkspace.SplitPassword, () => mongoSession?.DatabaseName);
         connectMongo.Click += async (_, _) => await ConnectMongo();
         address.PasswordChanged += (_, _) => UpdateControls();
         disconnectMongo.Click += (_, _) =>
@@ -141,6 +148,7 @@ public sealed partial class MainWindow
             database.Text = "";
             identity.Text = "Disconnected";
             notice.Text = "Enter the connection URI and choose Connect.";
+            saved.Disconnected();
             UpdateTitleConnection();
             UpdateControls();
         };
@@ -247,7 +255,8 @@ public sealed partial class MainWindow
 
         Task ConnectMongo() => Work("Connecting to MongoDB…", async token =>
         {
-            var next = new MongoWorkspace(address.Password.Trim(), database.Text);
+            var full = address.Password.Trim();
+            var next = new MongoWorkspace(full, database.Text);
             bool attached = false;
             try
             {
@@ -265,6 +274,7 @@ public sealed partial class MainWindow
                     $"{names.Count:N0} readable objects · Select one to preview documents.";
                 address.Password = "";
                 database.Text = "";
+                saved.Connected(full);
                 UpdateTitleConnection();
             }
             finally { if (!attached) next.Dispose(); }
@@ -373,7 +383,7 @@ public sealed partial class MainWindow
         return new ScrollViewer
         {
             Content = Stack(PageHeader(Display("MongoDB collections", 30), identity, Pill("Read-only", Tone.Good)),
-                Surface(Row(address, database, connectMongo, disconnectMongo), 12), notice, workbench)
+                Surface(ScrollTools(Row(saved.Picker, address, database, connectMongo, disconnectMongo, saved.Save, saved.Remove, saved.Badge)), 12), notice, workbench)
         };
     }
 

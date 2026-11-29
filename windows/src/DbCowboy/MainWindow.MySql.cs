@@ -211,15 +211,25 @@ public sealed partial class MainWindow
                 : $"Showing {result.Table.Rows.Count:N0} statement digests" + (result.More ? " · Preview limited" : "");
         });
         editor.TextChanged += (_, _) => Controls();
-        connect.Click += async (_, _) => await Work("Opening connection…", async token =>
+        SavedConnectionBar saved = null!;
+        saved = SavedConnections("mysql", () => endpoint.Password, async full =>
         {
-            var session = new MySqlWorkspace(endpoint.Password.Trim());
+            endpoint.Password = full; var before = mySqlSession;
+            await ConnectMySql();
+            return mySqlSession is not null && !ReferenceEquals(before, mySqlSession);
+        }, MySqlWorkspace.SplitPassword, () => mySqlSession?.Identity);
+        connect.Click += async (_, _) => await ConnectMySql();
+        Task ConnectMySql() => Work("Opening connection…", async token =>
+        {
+            var full = endpoint.Password.Trim();
+            var session = new MySqlWorkspace(full);
             var catalog = await session.Discover(token);
             token.ThrowIfCancellationRequested();
             mySqlSession = session;
             endpoint.Password = "";
             editor.Text = "";
             schema.SelectedIndex = -1;
+            saved.Connected(full);
             ShowSchema(catalog);
         });
         disconnect.Click += (_, _) =>
@@ -233,6 +243,7 @@ public sealed partial class MainWindow
             notice.Text = "Enter a MySQL or MariaDB connection URI.";
             heading.Text = "Results";
             paging = more = false;
+            saved.Disconnected();
             UpdateTitleConnection();
             Controls();
         };
@@ -278,7 +289,7 @@ public sealed partial class MainWindow
         return new ScrollViewer
         {
             Content = Stack(PageHeader(Display("MySQL and MariaDB", 30), identity, Pill("Read-only", Tone.Good)),
-                Surface(Row(endpoint, connect, disconnect), 12), notice, workbench)
+                Surface(ScrollTools(Row(saved.Picker, endpoint, connect, disconnect, saved.Save, saved.Remove, saved.Badge)), 12), notice, workbench)
         };
     }
 }

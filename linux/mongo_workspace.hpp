@@ -1,5 +1,7 @@
 #pragma once
 
+#include "engine_uri.hpp"
+
 #include <mongoc/mongoc.h>
 #include <json-glib/json-glib.h>
 #include <gio/gio.h>
@@ -201,6 +203,51 @@ public:
     }
 
     const std::string& name() const { return databaseName; }
+
+    // Saved connections (docs/engine-connections.md). mongodb+srv:// and multi-host seed lists are outside GUri's
+    // grammar, so the user information is cut textually and checked against the MongoDB driver's own parser.
+    static std::pair<size_t, size_t> authority(const std::string& address) {
+        if (!address.starts_with("mongodb://") && !address.starts_with("mongodb+srv://"))
+            throw std::invalid_argument("Enter a mongodb:// or mongodb+srv:// connection URI.");
+        bson_error_t error{};
+        std::unique_ptr<mongoc_uri_t, decltype(&mongoc_uri_destroy)> uri(mongoc_uri_new_with_error(address.c_str(), &error), mongoc_uri_destroy);
+        if (!uri) throw std::invalid_argument("Check the MongoDB URI and connection options.");
+        const auto start = address.find("://") + 3;
+        const auto end = address.find_first_of("/?", start);
+        return {start, end == std::string::npos ? address.size() : end};
+    }
+
+    static SplitAddress splitPassword(const std::string& address) {
+        const auto [start, end] = authority(address);
+        const auto at = address.rfind('@', end - 1);
+        if (at == std::string::npos || at < start) return {address, {}};
+        const auto colon = address.find(':', start);
+        if (colon == std::string::npos || colon > at) return {address, {}};
+        const auto encoded = address.substr(colon + 1, at - colon - 1);
+        std::unique_ptr<char, decltype(&g_free)> password(g_uri_unescape_string(encoded.c_str(), nullptr), g_free);
+        if (!password) throw std::invalid_argument("The password in this MongoDB URI is not valid percent-encoding.");
+        bson_error_t error{};
+        std::unique_ptr<mongoc_uri_t, decltype(&mongoc_uri_destroy)> uri(mongoc_uri_new_with_error(address.c_str(), &error), mongoc_uri_destroy);
+        if (!uri || g_strcmp0(mongoc_uri_get_password(uri.get()), password.get()) != 0)
+            throw std::invalid_argument("Check the MongoDB URI's user name and password encoding.");
+        return {address.substr(0, colon) + address.substr(at), password.get()};
+    }
+
+    static std::string withPassword(const std::string& address, const std::string& password) {
+        if (password.empty()) return address;
+        const auto [start, end] = authority(address);
+        const auto at = address.rfind('@', end - 1);
+        if (at == std::string::npos || at < start)
+            throw std::invalid_argument("Add a user name to this MongoDB address before giving a password.");
+        std::unique_ptr<char, decltype(&g_free)> encoded(g_uri_escape_string(password.c_str(), nullptr, false), g_free);
+        return address.substr(0, at) + ":" + encoded.get() + address.substr(at);
+    }
+
+    static bool signsIn(const std::string& address) {
+        const auto [start, end] = authority(address);
+        const auto at = address.rfind('@', end - 1);
+        return at != std::string::npos && at >= start;
+    }
 
     std::vector<Source> refreshCollections(GCancellable* cancel = nullptr) {
         bson_t options = BSON_INITIALIZER;

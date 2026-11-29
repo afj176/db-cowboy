@@ -32,7 +32,7 @@ On Apple silicon macOS, install Xcode command-line tools and run `brew install l
 
 On Ubuntu 24.04 amd64, install `cmake`, `g++`, `pkg-config`, `libgtk-4-dev`, `libadwaita-1-dev`, `libpq-dev`, `libsecret-1-dev`, `libjson-glib-dev`, `libmongoc-dev`, `libhiredis-dev`, `libsqlite3-dev`, `libmysqlclient-dev`, `libcurl4-openssl-dev`, `libuv1-dev`, `libssl-dev`, `zlib1g-dev`, and `glib-networking`. Run `cmake -S linux -B linux/artifacts`, then `cmake --build linux/artifacts` and `cpack --config linux/artifacts/CPackConfig.cmake -B linux/artifacts`.
 
-Open the **MongoDB** workspace from Survey Office to discover collections, query with Extended JSON filters and read-only aggregation, and inspect typed BSON documents. MongoDB credentials are kept for the current session.
+Open the **MongoDB** workspace from Survey Office to discover collections, query with Extended JSON filters and read-only aggregation, and inspect typed BSON documents. MongoDB credentials are kept for the current session unless you save the connection.
 
 The MongoDB explorer groups collections and views and filters their names with **Find object**. Views support document filters and aggregation. Index and validation inspection are available for collections.
 
@@ -48,9 +48,11 @@ Choose **Indexes** and **Load indexes** to inspect a MongoDB collection’s inde
 
 Choose **Validation** and **Load validation** to inspect the collection’s rule, validation level, and action as configured in MongoDB. Collections with no validation settings show an empty state. The connected role needs permission to read collection metadata.
 
-Open **Redis** to scan keys on a standalone endpoint, filter hash fields, and inspect data types and expiration. Values are shown as bounded previews. Use a `redis://` or `rediss://` URI with an optional database number and an account with read permissions. When Redis reports its server mode, the browser identifies Cluster and Sentinel endpoints during connection setup and asks for a standalone endpoint.
+Open **Redis** to scan keys on a standalone endpoint, filter hash fields, and inspect data types and expiration. Values are shown as bounded previews. Use a `redis://` or `rediss://` URI with an optional database number and an account with read permissions. A password is only sent to a remote server over `rediss://`; plain `redis://` with a password is limited to this computer. When Redis reports its server mode, the browser identifies Cluster and Sentinel endpoints during connection setup and asks for a standalone endpoint.
 
 You can return to Survey Office and reopen any database workspace during the same app session. The workspace keeps the connection or open SQLite file, query drafts, and loaded results in memory. Choose **Disconnect** or **Close file** to end the session.
+
+Every engine workspace opens inside the main window and has **Saved connections**. Choose **Save connection…** to keep the address with a name, and choose where its password lives: your system credential store, this app session, or ask each time. The address is saved without its password. Mark a saved connection as **Production** to show the Production badge while it is open. Saved connections appear in Survey Office under **Recent connections** with their engine, and **Remove** deletes the saved address and its kept password. See [docs/engine-connections.md](docs/engine-connections.md).
 
 In a server workspace, enter another URI and choose **Switch connection** to move to a different database or server. The current connection and results stay available if the new connection fails or is cancelled.
 
@@ -105,7 +107,7 @@ All three connection editors can import PostgreSQL URLs, libpq keyword strings, 
 
 On macOS and Linux, `verify-full` uses the operating system’s CA bundle when the profile, libpq environment, and user `root.crt` file supply no CA. PostgreSQL still verifies the server name.
 
-Use **SSH…** to route PostgreSQL through a bastion with a password or a private key. The tunnel listens on loopback and preserves the PostgreSQL hostname for TLS verification. Save the working connection to retain its SSH settings and recorded server key. A changed bastion key blocks the connection until you reset the recorded key in the SSH settings.
+Use **SSH…** to route PostgreSQL through a bastion with a password or a private key. The tunnel listens on loopback and preserves the PostgreSQL hostname for TLS verification. Save the working connection to retain its SSH settings and recorded server key. The first time you connect through a bastion, DB Cowboy shows its key type and SHA256 fingerprint and asks you to **Trust and connect** before any password or key is sent. A bastion already listed in your own `known_hosts` (`~/.ssh/known_hosts`, or `%USERPROFILE%\.ssh\known_hosts` on Windows) is trusted without asking. A changed bastion key blocks the connection until you reset the recorded key in the SSH settings.
 
 Open **Profile actions → Connection library** to search saved profiles by name, endpoint, or tag. Favorites appear first, followed by recently used profiles. An active profile offers **Open workspace** to return to its live results and staged edits. If its saved settings changed, choose **Reconnect to apply**. The active profile also offers explicit reconnect and disconnect actions. A duplicate keeps the connection settings and gets its own password, passphrase, and connection history entries.
 

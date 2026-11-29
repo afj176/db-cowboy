@@ -26,6 +26,21 @@ Reject(() => MongoWorkspace.ParseFilter("[]"));
 Require(MongoWorkspace.ParseFilter("""{"_id":{"$oid":"64f000000000000000000001"}}""")["_id"].IsObjectId,
     "Extended JSON must preserve the ObjectId type.");
 
+// Saved connections: the address keeps everything but the password, and the password goes back in unchanged.
+foreach (var (full, saved, secret) in new[]
+{
+    ("mongodb://cowboy:p%40ss%3Aw%2Frd@db1.example.org:27017,db2.example.org/warehouse?replicaSet=rs0&authSource=admin",
+        "mongodb://cowboy@db1.example.org:27017,db2.example.org/warehouse?replicaSet=rs0&authSource=admin", "p@ss:w/rd"),
+    ("mongodb+srv://reader:s3cret@cluster0.example.net/warehouse", "mongodb+srv://reader@cluster0.example.net/warehouse", "s3cret"),
+    ("mongodb://localhost:27017/warehouse", "mongodb://localhost:27017/warehouse", "")
+})
+{
+    var (address, password) = MongoWorkspace.SplitPassword(full);
+    Require(address == saved && password == secret && MongoWorkspace.SplitPassword(address).Password == "" &&
+        MongoWorkspace.SplitPassword(EngineAddress.WithPassword(address, password)) == (saved, secret),
+        $"A saved MongoDB address must drop only the password: {address}");
+}
+
 if (args.Contains("--parser-only"))
 {
     Console.WriteLine("MongoDB Extended JSON and read-only query checks passed.");

@@ -27,6 +27,19 @@ foreach (var (field, value) in new[] { ("", " "), (new string('雪', 86), "null"
 }
 
 var uri = Environment.GetEnvironmentVariable("DBCOWBOY_TEST_ARANGO_URI");
+// Saved connections: the address keeps everything but the password, and the password goes back in unchanged.
+foreach (var (full, saved, secret) in new[]
+{
+    ("https://root:p%40ss%3Aw%2Frd@arango.example.org:8529/warehouse", "https://root@arango.example.org:8529/warehouse", "p@ss:w/rd"),
+    ("http://reader@localhost:8529/warehouse", "http://reader@localhost:8529/warehouse", "")
+})
+{
+    var (address, password) = ArangoWorkspace.SplitPassword(full);
+    Require(address == saved && password == secret && ArangoWorkspace.SplitPassword(address).Password == "" &&
+        ArangoWorkspace.SplitPassword(EngineAddress.WithPassword(address, password)) == (saved, secret),
+        $"A saved ArangoDB address must drop only the password: {address}");
+}
+
 if (uri is null)
 {
     Require(args.Contains("--parser-only"), "Set DBCOWBOY_TEST_ARANGO_URI or pass --parser-only.");

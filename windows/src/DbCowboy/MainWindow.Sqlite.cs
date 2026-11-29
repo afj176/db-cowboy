@@ -178,6 +178,14 @@ public sealed partial class MainWindow
                     (result.MoreRows ? " · Check stopped at the report limit." : "");
         });
 
+        // SQLite has no address box or password: a saved connection is the file path, and Save connection… saves the open file.
+        SavedConnectionBar saved = null!;
+        saved = SavedConnections("sqlite", () => "", async path =>
+        {
+            var before = sqliteSession;
+            await OpenPath(path);
+            return sqliteSession is not null && !ReferenceEquals(before, sqliteSession);
+        }, path => (path, ""), () => sqliteSession is { } open ? Path.GetFileName(open.FilePath) : null);
         Task OpenPath(string path) => Work("Reading SQLite file…", async token =>
         {
             var session = new SqliteWorkspace(path);
@@ -187,6 +195,7 @@ public sealed partial class MainWindow
             sqliteSession = session;
             sql.Text = "";
             UpdateSchema(session, schema);
+            saved.Connected(session.FilePath);
             UpdateTitleConnection();
         });
 
@@ -215,6 +224,7 @@ public sealed partial class MainWindow
             ResetResult();
             identity.Text = "No file open";
             notice.Text = "Open a local SQLite database file.";
+            saved.Disconnected();
             UpdateTitleConnection();
             UpdateControls();
         };
@@ -273,7 +283,7 @@ public sealed partial class MainWindow
         return new ScrollViewer
         {
             Content = Stack(PageHeader(Display("SQLite", 30), identity, Pill("Read-only", Tone.Good)),
-                Surface(Row(openFile, closeFile, integrity), 12), notice, workspace)
+                Surface(ScrollTools(Row(saved.Picker, openFile, closeFile, integrity, saved.Save, saved.Remove, saved.Badge)), 12), notice, workspace)
         };
     }
 }

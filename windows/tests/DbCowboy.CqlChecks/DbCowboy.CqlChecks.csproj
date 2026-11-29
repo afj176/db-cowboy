@@ -9,5 +9,6 @@
   <ItemGroup>
     <PackageReference Include="CassandraCSharpDriver" Version="3.23.0" />
     <Compile Include="../../src/DbCowboy/CqlWorkspace.cs" Link="CqlWorkspace.cs" />
+    <Compile Include="../../src/DbCowboy/EngineAddress.cs" Link="EngineAddress.cs" />
   </ItemGroup>
 </Project>

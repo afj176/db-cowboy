@@ -31,6 +31,19 @@ foreach (var sql in new[] { "SELECT 1; SELECT 2", "UPDATE shipments SET note='ch
 MySqlWorkspace.ValidateQuery("SELECT 'a\\b'", "NO_BACKSLASH_ESCAPES");
 
 var fixture = Environment.GetEnvironmentVariable("DBCOWBOY_TEST_MYSQL_URI");
+// Saved connections: the address keeps everything but the password, and the password goes back in unchanged.
+foreach (var (full, saved, secret) in new[]
+{
+    ("mysql://cowboy:p%40ss%3Aw%2Frd@db.example.org:3307/inventory?tls=verify-full", "mysql://cowboy@db.example.org:3307/inventory?tls=verify-full", "p@ss:w/rd"),
+    ("mariadb://cowboy@127.0.0.1/inventory", "mariadb://cowboy@127.0.0.1/inventory", "")
+})
+{
+    var (address, password) = MySqlWorkspace.SplitPassword(full);
+    Require(address == saved && password == secret && MySqlWorkspace.Parse(address).Password == "" &&
+        MySqlWorkspace.Parse(EngineAddress.WithPassword(address, password)) == MySqlWorkspace.Parse(full),
+        $"A saved MySQL address must drop only the password: {address}");
+}
+
 if (fixture is null)
 {
     Require(args.Contains("--parser-only"), "Set DBCOWBOY_TEST_MYSQL_URI or pass --parser-only.");

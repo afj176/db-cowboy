@@ -24,6 +24,74 @@ var numericKeys = numericDisplay.Select((value, index) => (Key: ResultValueOrder
 Check(numericKeys.OrderBy(item => item.Key).Select(item => item.Index).SequenceEqual([9, 5, 12, 11, 8, 13, 6, 7, 2, 0, 4, 3, 10, 1]) &&
     numericKeys.OrderByDescending(item => item.Key).Select(item => item.Index).SequenceEqual([1, 10, 3, 4, 0, 2, 6, 7, 13, 8, 11, 12, 5, 9]),
     "result grid preserves exact decimal order, type grouping, and stable numeric ties");
+// SSH host keys are shown and recorded in OpenSSH's form; these values come from ssh-keygen -l.
+Check(SshTunnel.Fingerprint([]) == "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU", "an SSH fingerprint is SHA256: and unpadded base64");
+var bastionKey = Convert.FromBase64String("AAAAC3NzaC1lZDI1NTE5AAAAIKnxGAqRwf1E0Td+evFbVJeeKceZQv/Bui1aGDMJPwNF");
+Check(SshTunnel.Fingerprint(bastionKey) == "SHA256:c0lR8pOQ4ezHN+kl0A0uJzE39NSinDyoD4yg4xaQkk4" &&
+    SshTunnel.KeyType("ssh-ed25519") == "ED25519" && SshTunnel.KeyType("rsa-sha2-512") == "RSA" && SshTunnel.KeyType("ssh-rsa") == "RSA" &&
+    SshTunnel.KeyType("ecdsa-sha2-nistp256") == "ECDSA", "an ED25519 host key fingerprint and key type match ssh-keygen");
+var unknownHost = new SshHostKeyUnknownException("cowboy", "bastion.example.org", 2222, "ED25519", SshTunnel.Fingerprint(bastionKey));
+Check(unknownHost.Target == "cowboy@bastion.example.org:2222" && unknownHost.Message.EndsWith("\nED25519 SHA256:c0lR8pOQ4ezHN+kl0A0uJzE39NSinDyoD4yg4xaQkk4", StringComparison.Ordinal) &&
+    unknownHost.Message.StartsWith("DB Cowboy has not connected to cowboy@bastion.example.org:2222 before.", StringComparison.Ordinal), "the host-key prompt names user@host:port, the key type and the fingerprint");
+const string bastionLine = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKnxGAqRwf1E0Td+evFbVJeeKceZQv/Bui1aGDMJPwNF";
+Check(SshTunnel.KnownHost(["# comment", "other.example.org,bastion.example.org " + bastionLine], "bastion.example.org", 22, bastionKey) &&
+    SshTunnel.KnownHost(["[bastion.example.org]:2222 " + bastionLine], "bastion.example.org", 2222, bastionKey) &&
+    SshTunnel.KnownHost(["|1|AAECAwQFBgcICQoLDA0ODxAREhM=|5xLC3Fv83ARH0SGg8apxbTGM5wA= " + bastionLine], "bastion.example.org", 2222, bastionKey) &&
+    !SshTunnel.KnownHost(["bastion.example.org " + bastionLine], "bastion.example.org", 2222, bastionKey) &&
+    !SshTunnel.KnownHost(["bastion.example.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOtherKeyOtherKeyOtherKeyOtherKeyOtherKeyOth"], "bastion.example.org", 22, bastionKey) &&
+    !SshTunnel.KnownHost(["!bastion.example.org,*.example.org " + bastionLine], "bastion.example.org", 22, bastionKey) &&
+    !SshTunnel.KnownHost(["bastion.example.org " + bastionLine, "@revoked * " + bastionLine, "@revoked bastion.example.org " + bastionLine], "bastion.example.org", 22, bastionKey),
+    "known_hosts matches plain, bracketed-port and hashed names, and never a different, negated or revoked key");
+
+// Saved engine connections: the JSON holds the address without its password, and the password lives apart, protected.
+// The protected store is this Windows account's (DPAPI).
+if (OperatingSystem.IsWindows())
+{
+    var previousDataHome = Environment.GetEnvironmentVariable("DBCOWBOY_DATA_HOME");
+    var engineHome = Path.Combine(Path.GetTempPath(), "dbcowboy-engine-" + Guid.NewGuid().ToString("N"));
+    Environment.SetEnvironmentVariable("DBCOWBOY_DATA_HOME", engineHome);
+    try
+    {
+        const string engineSecret = "p@ss:w/rd-engine-secret";
+        string full = "rediss://cowboy:" + Uri.EscapeDataString(engineSecret) + "@cache.example.org:6380/2";
+        var savedAddress = EngineAddress.WithoutPassword(full);
+        var stamp = new DateTimeOffset(2026, 11, 29, 9, 30, 0, TimeSpan.FromHours(1));
+        var engineList = new List<EngineConnection>
+        {
+            new() { Engine = "redis", Name = "Cache", Address = savedAddress, PasswordPolicy = "system", Favorite = true, Production = true, LastConnected = stamp },
+            new() { Engine = "sqlite", Name = "Field notes", Address = @"C:\data\field notes.db", PasswordPolicy = "ask" }
+        };
+        Store.Write(EngineConnections.ConnectionsFile, engineList);
+        EngineConnections.SetSecret(engineList[0].Id, engineSecret);
+        var engineJson = File.ReadAllText(Path.Combine(engineHome, EngineConnections.ConnectionsFile));
+        var secretsJson = File.ReadAllText(Path.Combine(engineHome, EngineConnections.SecretsFile));
+        var reread = Store.Read<List<EngineConnection>>(EngineConnections.ConnectionsFile)!;
+        Check(reread.SequenceEqual(engineList) && savedAddress == "rediss://cowboy@cache.example.org:6380/2" &&
+            EngineAddress.WithPassword(savedAddress, engineSecret) == full,
+            "saved engine connections round-trip through engine-connections.json");
+        foreach (var field in new[] { "\"id\"", "\"engine\"", "\"name\"", "\"address\"", "\"passwordPolicy\"", "\"favorite\"", "\"production\"", "\"lastConnected\"" })
+            Check(engineJson.Contains(field, StringComparison.Ordinal), "engine-connections.json uses the shared field name " + field);
+        Check(!engineJson.Contains("p@ss", StringComparison.Ordinal) && !engineJson.Contains("p%40ss", StringComparison.Ordinal) && !engineJson.Contains("engine-secret", StringComparison.Ordinal) &&
+            !secretsJson.Contains("engine-secret", StringComparison.Ordinal) && !secretsJson.Contains("p@ss", StringComparison.Ordinal),
+            "no password text appears in engine-connections.json or in the protected secret file");
+        Check(EngineConnections.Secret(engineList[0].Id) == engineSecret && EngineConnections.Secret(engineList[1].Id) is null,
+            "a saved engine password is read back for this Windows account by connection id");
+        bool entropyRequired = false;
+        try { Store.Unprotect(Store.Read<Dictionary<string, string>>(EngineConnections.SecretsFile)![engineList[0].Id.ToString()]); }
+        catch (System.Security.Cryptography.CryptographicException) { entropyRequired = true; }
+        Check(entropyRequired && Store.Unprotect(Store.Protect("legacy")) == "legacy", "engine secrets need their own entropy; PostgreSQL secrets still read without it");
+        EngineConnections.SetSecret(engineList[0].Id, null);
+        Check(EngineConnections.Secret(engineList[0].Id) is null, "removing a saved engine connection's secret removes it from the protected store");
+        Check(EngineConnections.Ordered([.. engineList, engineList[0] with { Id = Guid.NewGuid(), Name = "Older", Favorite = false, LastConnected = stamp.AddDays(-1) }], "redis").Select(c => c.Name).SequenceEqual(["Cache", "Older"]) &&
+            EngineConnections.Recent(engineList).Single().Name == "Cache", "saved engine connections list favorites first, then the most recent");
+    }
+    finally
+    {
+        Environment.SetEnvironmentVariable("DBCOWBOY_DATA_HOME", previousDataHome);
+        try { Directory.Delete(engineHome, true); } catch (IOException) { }
+    }
+}
+
 var (profile,password)=CheckTarget.Resolve();
 await using var db=new Db(profile with { ReadOnly=false },password);
 var serverVersion=await db.Test(ct);Check(serverVersion.StartsWith("17.")||serverVersion.StartsWith("18."),"Docker PostgreSQL 17 or 18 connection");

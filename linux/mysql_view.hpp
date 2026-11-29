@@ -1,5 +1,6 @@
 #pragma once
 
+#include "engine_page.hpp"
 #include "workspace_shortcut.hpp"
 #include "sql_language.hpp"
 
@@ -8,7 +9,7 @@
 
 #include <functional>
 
-class MySqlView {
+class MySqlView : public EnginePage {
     struct Task { std::function<void(GCancellable*)> work; std::function<void()> show; std::string error; };
     GtkWindow* window;
     GApplication* app;
@@ -92,10 +93,10 @@ class MySqlView {
         controls();
         set(notice, caption);
         g_application_hold(app);
-        auto task = g_task_new(window, operation.get(), +[](GObject*, GAsyncResult* result, gpointer data) {
+        auto task = g_task_new(pageRoot, operation.get(), +[](GObject*, GAsyncResult* result, gpointer data) {
             const auto view = static_cast<MySqlView*>(data);
             const auto state = static_cast<Task*>(g_task_get_task_data(G_TASK(result)));
-            const bool visible = gtk_widget_get_visible(GTK_WIDGET(view->window));
+            const bool visible = view->pageShown;
             if (visible) {
                 if (g_cancellable_is_cancelled(view->operation.get())) set(view->notice, "SQL operation stopped.");
                 else if (!state->error.empty()) set(view->notice, state->error);
@@ -133,15 +134,15 @@ class MySqlView {
 
     void exportResults(bool json) {
         const auto visible = gridOptions.projected(result);
-        struct Destination { GtkWindow* parent; std::string bytes; };
-        auto context = new Destination{GTK_WINDOW(g_object_ref(window)), json ? visible.json() : visible.csv()};
+        struct Destination { GObject* parent; std::string bytes; };
+        auto context = new Destination{G_OBJECT(g_object_ref(pageRoot)), json ? visible.json() : visible.csv()};
         auto dialog = gtk_file_dialog_new();
         gtk_file_dialog_set_initial_name(dialog, json ? "mysql-results.json" : "mysql-results.csv");
         gtk_file_dialog_save(dialog, window, nullptr, +[](GObject* source, GAsyncResult* task, gpointer data) {
             std::unique_ptr<Destination> context(static_cast<Destination*>(data));
-            auto view = static_cast<MySqlView*>(g_object_get_data(G_OBJECT(context->parent), "mysql-workspace"));
+            auto view = static_cast<MySqlView*>(g_object_get_data(context->parent, "mysql-workspace"));
             auto file = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(source), task, nullptr);
-            if (file && view && gtk_widget_get_visible(GTK_WIDGET(context->parent))) {
+            if (file && view && view->pageShown) {
                 const bool saved = g_file_replace_contents(file, context->bytes.data(), context->bytes.size(), nullptr,
                     false, G_FILE_CREATE_NONE, nullptr, nullptr, nullptr);
                 set(view->notice, saved ? "Results exported." : "Could not save the results.");
@@ -176,15 +177,18 @@ class MySqlView {
     void open() {
         struct Opened { std::shared_ptr<const MySqlWorkspace> workspace; MySqlWorkspace::Overview overview; };
         auto data = std::make_shared<Opened>();
-        work("Opening connection…", [data, endpoint = std::string(text(address))](GCancellable* cancel) {
+        const auto endpoint = std::string(text(address));
+        work("Opening connection…", [data, endpoint](GCancellable* cancel) {
             data->workspace = std::make_shared<const MySqlWorkspace>(endpoint);
             data->overview = data->workspace->discover(cancel);
-        }, [this, data] {
+        }, [this, data, endpoint] {
             session = std::move(data->workspace);
             gtk_editable_set_text(GTK_EDITABLE(address), "");
             gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), "", 0);
             gtk_list_box_unselect_all(GTK_LIST_BOX(list));
+            const auto engine = data->overview.engine;
             showSchema(std::move(data->overview));
+            announceConnected(endpoint, engine + " · " + session->identity());
         });
     }
 
@@ -380,10 +384,26 @@ public:
         return click(disconnect) && !session;
     }
 
-    MySqlView(GtkWindow* window, GApplication* app) : window(window), app(app) {}
+    MySqlView(GtkWindow* window, GApplication* app, EngineConnectionLibrary* library = nullptr)
+        : EnginePage(library), window(window), app(app) {}
+
+    // Leaving the page keeps the session, as closing the old window did; a running read is stopped first.
+    bool requestClose() {
+        if (!operation) {
+            gtk_editable_set_text(GTK_EDITABLE(address), "");
+            return true;
+        }
+        g_cancellable_cancel(operation.get());
+        return false;
+    }
+
+    void connectAddress(const std::string& value) {
+        if (operation) return;
+        gtk_editable_set_text(GTK_EDITABLE(address), value.c_str());
+        open();
+    }
 
     void show() {
-        gtk_window_set_icon_name(window, "com.dbcowboy.App");
         auto root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
         for (auto side : {gtk_widget_set_margin_start, gtk_widget_set_margin_end, gtk_widget_set_margin_top, gtk_widget_set_margin_bottom})
             side(root, 16);
@@ -408,10 +428,14 @@ public:
             gtk_editable_set_text(GTK_EDITABLE(view->address), "");
             gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(view->editor)), "", 0);
             view->showSchema({});
+            view->announceDisconnected();
             view->controls();
         }));
         cancel = button(connection, "Cancel", G_CALLBACK(+[](MySqlView* view) { g_cancellable_cancel(view->operation.get()); }));
         gtk_box_append(GTK_BOX(root), connection);
+        attachSavedConnections("mysql", {MySqlWorkspace::splitPassword, MySqlWorkspace::withPassword, MySqlWorkspace::signsIn},
+            [this](const std::string& value) { connectAddress(value); },
+            [this] { return std::string(text(address)); }, connection, header);
         notice = label("Enter a MySQL or MariaDB connection URI.");
         gtk_label_set_wrap(GTK_LABEL(notice), true);
         gtk_box_append(GTK_BOX(root), notice);
@@ -419,7 +443,11 @@ public:
         gtk_paned_set_position(GTK_PANED(panels), 240);
         gtk_widget_set_vexpand(panels, true);
         auto explorer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-        gtk_box_append(GTK_BOX(explorer), label("Tables and views"));
+        {
+            auto section = label("Tables and views");
+            gtk_widget_add_css_class(section, "survey-caps");
+            gtk_box_append(GTK_BOX(explorer), section);
+        }
         refresh = button(explorer, "Refresh schema", G_CALLBACK(+[](MySqlView* view) {
             if (!view->session) return;
             auto result = std::make_shared<MySqlWorkspace::Overview>();
@@ -478,7 +506,7 @@ public:
         gtk_box_append(GTK_BOX(desk), comparisonPanel);
         g_signal_connect(pairPicker, "notify::selected", G_CALLBACK(+[](GObject*, GParamSpec*, gpointer data) {
             auto view = static_cast<MySqlView*>(data);
-            if (gtk_widget_get_realized(GTK_WIDGET(view->window))) view->showDifference();
+            if (view->pageRoot && gtk_widget_get_realized(view->pageRoot)) view->showDifference();
         }), this);
         gtk_paned_set_end_child(GTK_PANED(panels), desk);
         gtk_box_append(GTK_BOX(root), panels);
@@ -487,25 +515,15 @@ public:
             G_CALLBACK(+[](MySqlView* view) { view->controls(); }), this);
         g_signal_connect(list, "row-selected", G_CALLBACK(+[](GtkListBox* list, GtkListBoxRow* item, gpointer data) {
             auto view = static_cast<MySqlView*>(data);
-            if (view->updating || view->operation || !gtk_widget_get_realized(GTK_WIDGET(view->window)) ||
+            if (view->updating || view->operation || !view->pageRoot || !gtk_widget_get_realized(view->pageRoot) ||
                 gtk_widget_get_root(GTK_WIDGET(list)) != GTK_ROOT(view->window)) return;
             view->paging = false;
             view->showResult({}, "Results");
             view->controls();
             if (item) view->browse(0, false);
         }), this);
-        g_signal_connect(window, "close-request", G_CALLBACK(+[](GtkWindow*, gpointer data) -> gboolean {
-            const auto view = static_cast<MySqlView*>(data);
-            if (!view->operation) {
-                gtk_editable_set_text(GTK_EDITABLE(view->address), "");
-                return false;
-            }
-            g_cancellable_cancel(view->operation.get());
-            return true;
-        }), this);
-        gtk_window_set_child(window, root);
-        bindWorkspaceShortcuts(window, run, cancel);
+        pageRoot = root;
+        bindWorkspaceShortcuts(root, run, cancel);
         controls();
-        gtk_window_present(window);
     }
 };

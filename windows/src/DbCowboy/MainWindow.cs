@@ -59,6 +59,7 @@ public sealed partial class MainWindow : Window
         profiles = Store.Load<List<Profile>>(Store.ConnectionsFile, unreadable) ?? [];
         history = Store.Load<List<QueryLog>>(Store.HistoryFile, unreadable) ?? [];
         workspace = Store.Load<WorkspaceState>(WorkspaceState.File, unreadable) ?? new();
+        engineConnections = Store.Load<List<EngineConnection>>(EngineConnections.ConnectionsFile, unreadable) ?? [];
         ApplyAppearance(SurveyPalette.ParsePreference(workspace.Preferences.Theme));
         Fluent.ReducedMotion = () => workspace.Preferences.ReducedMotion;
         RestorePlacement(); TrackPlacement(); Fluent.FollowContrast(root, ApplyAccentTheme);

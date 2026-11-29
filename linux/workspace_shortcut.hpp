@@ -2,7 +2,7 @@
 
 #include <gtk/gtk.h>
 
-inline void bindWorkspaceShortcuts(GtkWindow* window, GtkWidget* run, GtkWidget* cancel) {
+inline void bindWorkspaceShortcuts(GtkWidget* host, GtkWidget* run, GtkWidget* cancel) {
     auto controller = gtk_event_controller_key_new();
     gtk_event_controller_set_propagation_phase(controller, GTK_PHASE_CAPTURE);
     g_object_set_data_full(G_OBJECT(controller), "run-button", g_object_ref(run), g_object_unref);
@@ -19,7 +19,7 @@ inline void bindWorkspaceShortcuts(GtkWindow* window, GtkWidget* run, GtkWidget*
         g_signal_emit_by_name(button, "clicked");
         return true;
     }), nullptr);
-    gtk_widget_add_controller(GTK_WIDGET(window), controller);
+    gtk_widget_add_controller(host, controller);
     gtk_widget_set_tooltip_text(run, "Ctrl+Enter");
     gtk_widget_set_tooltip_text(cancel, "Esc");
 }

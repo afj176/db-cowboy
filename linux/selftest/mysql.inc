@@ -1,0 +1,133 @@
+// `dbcowboy --check-mysql`. Included inside main.cpp's anonymous namespace.
+int runMySqlCheck() {
+        try {
+            const auto address = g_getenv("DBCOWBOY_TEST_MYSQL_URI");
+            if (!address) throw std::runtime_error("Set DBCOWBOY_TEST_MYSQL_URI to a disposable MySQL or MariaDB fixture.");
+            auto require = [](bool condition, const char* error) { if (!condition) throw std::runtime_error(error); };
+            for (const auto invalid : {"SELECT 1; SELECT 2", "SELECT 1 INTO OUTFILE 'disabled'", "SELECT * FROM shipments FOR UPDATE",
+                "WITH sample AS (SELECT 1) DELETE FROM shipments", "SELECT 1 /*! INTO @a */", "SELECT 1 /*M! INTO @a */",
+                "SELECT /*+ SET_VAR(max_execution_time=100) */ 1", "SELECT GET_LOCK('disabled', 1)", "SELECT @var := 1"}) {
+                try { MySqlWorkspace::validate(invalid, ""); }
+                catch (const std::invalid_argument&) { continue; }
+                throw std::runtime_error("An unsafe MySQL statement was accepted.");
+            }
+            MySqlWorkspace::validate("WITH selected AS (SELECT 1) SELECT * FROM selected; # comment", "");
+            const MySqlWorkspace mysql(address);
+            const auto catalog = mysql.discover(nullptr);
+            const std::string expected = std::string_view(address).starts_with("mariadb:") ? "MariaDB" : "MySQL";
+            const bool checkHistory = g_strcmp0(g_getenv("DBCOWBOY_TEST_MARIADB_HISTORY"), "1") == 0;
+            require(catalog.engine == expected && catalog.relations.size() == (checkHistory ? 6 : 4), "MySQL or MariaDB discovery failed.");
+            const auto relation = std::ranges::find(catalog.relations, "shipments", &MySqlWorkspace::Relation::name);
+            require(relation != catalog.relations.end(), "MySQL or MariaDB did not find the fixture table.");
+            require(!relation->hasVersionHistory(), "A regular table was marked as system-versioned.");
+            if (checkHistory) {
+                const auto explicitTable = std::ranges::find(catalog.relations, "temporal\x60orders", &MySqlWorkspace::Relation::name);
+                const auto implicitTable = std::ranges::find(catalog.relations, "temporal_implicit", &MySqlWorkspace::Relation::name);
+                require(explicitTable != catalog.relations.end() && explicitTable->hasVersionHistory() &&
+                    implicitTable != catalog.relations.end() && implicitTable->hasVersionHistory(), "MariaDB versioned table discovery failed.");
+                const auto snapshot = mysql.versionHistory(*explicitTable, nullptr);
+                const auto& history = snapshot.preview;
+                const auto implicitHistory = mysql.versionHistory(*implicitTable, nullptr).preview;
+                const auto current = mysql.browse(*explicitTable, 0, nullptr);
+                std::set<std::string> descriptions;
+                for (const auto& row : history.rows) descriptions.insert(row[1]);
+                require(history.columns == std::vector<std::string>{"id", "note", "payload", "optional_note",
+                        "row_number_in_preview", "Valid from", "Valid until"} &&
+                    history.rows.size() == 3 && history.rows[0][1] == "After update" &&
+                    descriptions == std::set<std::string>{"After update", "Before update", "Deleted row"} &&
+                    implicitHistory.rows.size() == 2 && implicitHistory.rows[0][1] == "Current value" &&
+                    implicitHistory.rows[1][1] == "Initial value" && current.rows.size() == 1 && current.rows[0][1] == "After update",
+                    "MariaDB lost versions, period columns or history order.");
+                require(snapshot.pairs.size() == 1 && history.rows[snapshot.pairs[0].older][1] == "Before update",
+                    "MariaDB did not pair the matching row versions.");
+                const auto changes = MySqlWorkspace::History::difference(history, snapshot.pairs[0]);
+                require(changes.rows.size() == 3 && changes.rows[0][1] == "Before update" && changes.rows[0][2] == "After update" &&
+                    changes.rows[1][3] == "Changed beyond this preview" &&
+                    changes.isNull(2, 1) && !changes.isNull(2, 2) && changes.rows[2][2] == "NULL",
+                    "MariaDB did not preserve long-value changes or SQL NULL.");
+                if (const auto limitedAddress = g_getenv("DBCOWBOY_TEST_MARIADB_HISTORY_LIMITED_URI")) {
+                    const MySqlWorkspace limited(limitedAddress);
+                    const auto visible = limited.discover(nullptr);
+                    const auto table = std::ranges::find(visible.relations, "limited_history", &MySqlWorkspace::Relation::name);
+                    require(table != visible.relations.end(), "The restricted versioned table was missing.");
+                    bool denied = false;
+                    try { limited.versionHistory(*table, nullptr); }
+                    catch (const std::runtime_error& error) {
+                        if (std::string_view(error.what()).find("cannot verify the system-period columns") == std::string_view::npos)
+                            throw;
+                        denied = true;
+                    }
+                    require(denied, "Ordinary columns were exposed as validity periods.");
+                }
+            }
+            const auto indexes = mysql.indexes(*relation, nullptr);
+            const auto field = [&](const char* name) {
+                const auto found = std::ranges::find(indexes.columns, name);
+                require(found != indexes.columns.end(), "Expected index metadata column is missing.");
+                return static_cast<size_t>(found - indexes.columns.begin());
+            };
+            const auto name = field("Key_name"), sequence = field("Seq_in_index"), column = field("Column_name"), length = field("Sub_part");
+            std::vector<std::pair<std::string, std::string>> prefix;
+            for (const auto& row : indexes.rows) if (row[name] == "shipment_prefix")
+                prefix.emplace_back(row[sequence], row[column] + (row[sequence] == "1" ? ":" + row[length] : ""));
+            std::ranges::sort(prefix);
+            require(prefix == std::vector<std::pair<std::string, std::string>>{{"1", "note:12"}, {"2", "id"}},
+                "MySQL index term order or prefix length was lost.");
+            if (expected == "MariaDB") {
+                const auto ignored = field("Ignored");
+                require(std::ranges::any_of(indexes.rows, [&](const auto& row) {
+                    return row[name] == "shipment_prefix" && row[ignored] == "YES";
+                }), "MariaDB ignored index metadata was lost.");
+            } else {
+                const auto visible = field("Visible"), expression = field("Expression");
+                require(std::ranges::any_of(indexes.rows, [&](const auto& row) {
+                    return row[name] == "shipment_lower" && row[visible] == "NO" && row[expression].find("lower") != std::string::npos;
+                }), "MySQL invisible functional index metadata was lost.");
+            }
+            const auto notes = std::ranges::find(catalog.relations, "lane`notes", &MySqlWorkspace::Relation::name);
+            require(notes != catalog.relations.end() && mysql.foreignKeys(*notes, nullptr).rows == std::vector<std::vector<std::string>>{
+                {"lane_lookup", "1", "zone", "cowboy_fixture", "lanes", "zone", "CASCADE", "RESTRICT"},
+                {"lane_lookup", "2", "code", "cowboy_fixture", "lanes", "code", "CASCADE", "RESTRICT"}},
+                "Foreign-key metadata lost table scope, key order, or referential actions.");
+            const auto structure = mysql.structure(*relation, nullptr);
+            const auto first = mysql.browse(*relation, 0, nullptr), second = mysql.browse(*relation, 1, nullptr);
+            require(structure.rows.size() == 4 && structure.rows[3][5].find("GENERATED") != std::string::npos,
+                "MySQL generated column metadata failed.");
+            require(first.rows.size() == 100 && first.truncated && first.isNull(0, 1) &&
+                first.rows[0][2] == "X'FF0009' · 3 bytes" && !second.truncated && second.rows.size() == 21 && second.rows[0][0] == "101",
+                "MySQL or MariaDB paging and typed values failed.");
+            const auto result = mysql.query("WITH sample AS (SELECT id,note FROM outbound WHERE id=2) SELECT id AS value,note AS value FROM sample",
+                false, nullptr);
+            const auto plan = mysql.query("SELECT * FROM shipments WHERE id=9", true, nullptr);
+            require(result.rows.size() == 1 && result.rows[0][1] == "Shipment 2" && result.columns[0] == result.columns[1] &&
+                plan.rows.size() == 1 && plan.rows[0][0].find("query_block") != std::string::npos,
+                "MySQL read-only SQL or JSON plans failed.");
+            const auto requireDigestError = [&](std::string_view expectedError) {
+                try { mysql.statementDigests(nullptr); }
+                catch (const std::runtime_error& error) {
+                    if (std::string_view(error.what()).find(expectedError) != std::string_view::npos) return;
+                    throw;
+                }
+                throw std::runtime_error("An unavailable Performance Schema returned statement digests.");
+            };
+            if (const auto digestAddress = g_getenv("DBCOWBOY_TEST_MYSQL_DIGEST_URI")) {
+                const auto digests = MySqlWorkspace(digestAddress).statementDigests(nullptr);
+                require(digests.columns == std::vector<std::string>{"Normalized statement", "Calls", "Total ms", "Average ms",
+                        "Rows examined", "Errors", "Last seen"} &&
+                    std::ranges::any_of(digests.rows, [](const auto& row) {
+                        return row[0].find("shipments") != std::string::npos && row[0].find("note") != std::string::npos &&
+                            row[0].find('?') != std::string::npos && row[0].find("42") == std::string::npos && std::stoull(row[1]) > 0;
+                    }) && std::ranges::none_of(digests.rows, [](const auto& row) {
+                        return row[0].find("outside_digest_probe") != std::string::npos;
+                    }), "Statement digests lost normalization, timing metadata, or schema isolation.");
+                requireDigestError("cannot read statement digests");
+            } else if (g_strcmp0(g_getenv("DBCOWBOY_TEST_MYSQL_DIGEST_DISABLED"), "1") == 0) {
+                requireDigestError("Performance Schema is disabled");
+            }
+            std::cout << expected << " schema browsing, paging, generated columns, read-only SQL and query plans passed.\n";
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+}

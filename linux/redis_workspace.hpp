@@ -1,5 +1,7 @@
 #pragma once
 
+#include "engine_uri.hpp"
+
 #include <gio/gio.h>
 #include <hiredis/hiredis.h>
 
@@ -247,6 +249,16 @@ public:
             database = std::to_string(index);
         }
     }
+
+    // Saved connections (docs/engine-connections.md): split with this class's own URI parser.
+    static SplitAddress splitPassword(const std::string& address) {
+        const RedisWorkspace parsed(address);
+        return EngineUri::split(address);
+    }
+    static std::string withPassword(const std::string& address, const std::string& password) {
+        return EngineUri::withPassword(address, password);
+    }
+    static bool signsIn(const std::string& address) { return EngineUri::signsIn(address); }
 
     std::string identity() const {
         return (host.find(':') != std::string::npos ? "[" + host + "]" : host) + ":" + std::to_string(port) + " · DB " + database;

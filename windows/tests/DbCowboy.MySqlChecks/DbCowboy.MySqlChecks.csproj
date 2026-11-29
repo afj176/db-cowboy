@@ -9,5 +9,6 @@
   <ItemGroup>
     <PackageReference Include="MySqlConnector" Version="2.6.2" />
     <Compile Include="../../src/DbCowboy/MySqlWorkspace.cs" Link="MySqlWorkspace.cs" />
+    <Compile Include="../../src/DbCowboy/EngineAddress.cs" Link="EngineAddress.cs" />
   </ItemGroup>
 </Project>

@@ -329,14 +329,10 @@ private struct Workspace: View {
     @State private var chartAfterLibrary: ChartRequest?
     @State private var showRelationshipDiagram = false
     @State private var showCommands = false
-    @State private var showMongo = false
-    @State private var showRedis = false
+    @State private var activeEngine: EngineKind?
+    @ObservedObject private var engineLibrary = EngineConnectionLibrary.shared
     @State private var mongoWorkspace = MongoView.WorkspaceState()
     @State private var redisWorkspace = RedisView.WorkspaceState()
-    @State private var showSqlite = false
-    @State private var showMySql = false
-    @State private var showArango = false
-    @State private var showCql = false
     @State private var sqliteWorkspace = SqliteView.WorkspaceState()
     @State private var mySqlWorkspace = MySqlView.WorkspaceState()
     @State private var arangoWorkspace = ArangoView.WorkspaceState()
@@ -428,10 +424,36 @@ private struct Workspace: View {
         _appearance = appearance
         self.startupCheck = startupCheck
         store = startupCheck?.store ?? WorkspaceStore()
+        EngineConnectionLibrary.shared.use(store)
+    }
+
+    /// Engine workspaces are main-window routes under the Survey Office header, not sheets.
+    private func openEngine(_ engine: EngineKind) {
+        showingHome = true
+        activeEngine = engine
+    }
+
+    @ViewBuilder
+    private func engineWorkspace(_ engine: EngineKind) -> some View {
+        let close: () -> Void = {
+            activeEngine = nil
+            showingHome = true
+        }
+        switch engine {
+        case .mongodb: MongoView(state: $mongoWorkspace, startup: startupCheck?.mongo, close: close)
+        case .redis: RedisView(state: $redisWorkspace, startup: startupCheck?.redis, close: close)
+        case .sqlite: SqliteView(state: $sqliteWorkspace, startup: startupCheck?.sqlite, close: close)
+        case .mysql: MySqlView(state: $mySqlWorkspace, startup: startupCheck?.mySql, close: close)
+        case .arango: ArangoView(state: $arangoWorkspace, startup: startupCheck?.arango, close: close)
+        case .cql: CqlView(state: $cqlWorkspace, startup: startupCheck?.cql, close: close)
+        }
     }
 
     var body: some View {
         attachDialogs(layout)
+            .onChange(of: showingHome) { home in
+                if !home { activeEngine = nil }
+            }
             .onChange(of: NativeAppearanceSample(choice: appearance, scheme: colorScheme)) { sample in
                 startupCheck?.appearanceSample = sample
             }
@@ -503,27 +525,27 @@ private struct Workspace: View {
             check.finish("SQL completion did not close.")
         }
         showingHome = true
-        let sheets: [(String, Binding<Bool>, EngineStartupProbe?)] = [
-            ("MongoDB", $showMongo, check.mongo), ("Redis", $showRedis, check.redis), ("SQLite", $showSqlite, check.sqlite),
-            ("MySQL and MariaDB", $showMySql, check.mySql), ("ArangoDB", $showArango, check.arango),
-            ("Cassandra and ScyllaDB", $showCql, check.cql)
+        let engines: [(String, EngineKind, EngineStartupProbe?)] = [
+            ("MongoDB", .mongodb, check.mongo), ("Redis", .redis, check.redis), ("SQLite", .sqlite, check.sqlite),
+            ("MySQL and MariaDB", .mysql, check.mySql), ("ArangoDB", .arango, check.arango),
+            ("Cassandra and ScyllaDB", .cql, check.cql)
         ]
-        for (name, presented, probe) in sheets {
-            presented.wrappedValue = true
-            guard await waitForStartup({ (window.attachedSheet?.contentView?.bounds.width ?? 0) > 0 }) else {
-                check.finish("The \(name) sheet did not attach to the workspace.")
+        for (name, engine, probe) in engines {
+            openEngine(engine)
+            guard await waitForStartup({ activeEngine == engine && showingHome && window.attachedSheet == nil }) else {
+                check.finish("The \(name) workspace did not open in the main window.")
             }
             if let probe {
                 for _ in 0..<800 {
                     if Task.isCancelled || probe.outcome != nil { break }
                     try? await Task.sleep(nanoseconds: 50_000_000)
                 }
-                guard let outcome = probe.outcome else { check.finish("The \(name) sheet fixture timed out.") }
-                if case .failure(let error) = outcome { check.finish("\(name) sheet: \(error.localizedDescription)") }
+                guard let outcome = probe.outcome else { check.finish("The \(name) workspace fixture timed out.") }
+                if case .failure(let error) = outcome { check.finish("\(name) workspace: \(error.localizedDescription)") }
             }
-            presented.wrappedValue = false
-            guard await waitForStartup({ window.attachedSheet == nil }) else {
-                check.finish("The \(name) sheet did not close.")
+            activeEngine = nil
+            guard await waitForStartup({ activeEngine == nil && window.attachedSheet == nil }) else {
+                check.finish("The \(name) workspace did not close.")
             }
         }
         if let endpoint = check.postgres {
@@ -792,9 +814,16 @@ private struct Workspace: View {
                         .accessibilityHidden(true)
                 }
                 Text("DB Cowboy").font(.headline)
-                Button(showingHome ? "Workbench" : "Home") { showingHome.toggle() }
+                Button(activeEngine != nil ? "Survey Office" : showingHome ? "Workbench" : "Home") {
+                    if activeEngine != nil {
+                        activeEngine = nil
+                        showingHome = true
+                    } else {
+                        showingHome.toggle()
+                    }
+                }
                     .keyboardShortcut("1", modifiers: .command)
-                if !showingHome {
+                if !showingHome && activeEngine == nil {
                     Button {
                         showObjectExplorer.toggle()
                     } label: {
@@ -832,6 +861,26 @@ private struct Workspace: View {
                     Image(systemName: "circle.lefthalf.filled")
                 }.accessibilityLabel("Appearance").help("Appearance · \(appearance.title)")
                 // ViewBuilder takes at most 10 children before macOS 14; keep the status labels in one group.
+                if activeEngine == nil { postgresHeaderLabels }
+            }
+            .padding(10).foregroundStyle(highContrast ? Color.primary : Color.white).background(headerBackground)
+
+            if activeEngine == nil { postgresConnectionBar }
+
+            ZStack {
+                workbench.opacity(showingHome || activeEngine != nil ? 0 : 1)
+                    .allowsHitTesting(!showingHome && activeEngine == nil)
+                    .accessibilityHidden(showingHome || activeEngine != nil).disabled(showingHome || activeEngine != nil)
+                if showingHome && activeEngine == nil { home }
+                if let engine = activeEngine { engineWorkspace(engine) }
+            }
+
+            statusStrip
+        }
+        .modifier(SurveyWorkspaceStyle(appearance: appearance))
+    }
+
+    private var postgresHeaderLabels: some View {
                 Group {
                     if activeProduction { Label("Production", systemImage: "exclamationmark.triangle.fill") }
                     if !endpoint.isEmpty { Text(endpoint).lineLimit(1) }
@@ -845,9 +894,9 @@ private struct Workspace: View {
                         Label("Read-only", systemImage: "lock")
                     }
                 }
-            }
-            .padding(10).foregroundStyle(highContrast ? Color.primary : Color.white).background(headerBackground)
+    }
 
+    private var postgresConnectionBar: some View {
             HStack {
                 Picker("Connection", selection: $selectedProfile) {
                     Text("New connection").tag(UUID?.none)
@@ -890,16 +939,6 @@ private struct Workspace: View {
                     .disabled(connection == nil)
             }
             .disabled(busy).padding(12)
-
-            ZStack {
-                workbench.opacity(showingHome ? 0 : 1)
-                    .allowsHitTesting(!showingHome).accessibilityHidden(showingHome).disabled(showingHome)
-                if showingHome { home }
-            }
-
-            statusStrip
-        }
-        .modifier(SurveyWorkspaceStyle(appearance: appearance))
     }
 
     private var statusStrip: some View {
@@ -1172,22 +1211,22 @@ private struct Workspace: View {
                     Text("Other databases").font(.headline)
                 }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), alignment: .leading)], alignment: .leading) {
-                    Button { showMongo = true } label: {
+                    Button { openEngine(.mongodb) } label: {
                         Label("Open MongoDB", systemImage: "doc.text.magnifyingglass")
                     }
-                    Button { showRedis = true } label: {
+                    Button { openEngine(.redis) } label: {
                         Label("Open Redis", systemImage: "key")
                     }
-                    Button { showSqlite = true } label: {
+                    Button { openEngine(.sqlite) } label: {
                         Label("Open SQLite file", systemImage: "folder")
                     }
-                    Button { showMySql = true } label: {
+                    Button { openEngine(.mysql) } label: {
                         Label("Open MySQL or MariaDB", systemImage: "tablecells")
                     }
-                    Button { showArango = true } label: {
+                    Button { openEngine(.arango) } label: {
                         Label("Open ArangoDB", systemImage: "point.topleft.down.curvedto.point.bottomright.up")
                     }
-                    Button { showCql = true } label: {
+                    Button { openEngine(.cql) } label: {
                         Label("Open Cassandra or ScyllaDB", systemImage: "tablecells")
                     }
                 }
@@ -1329,10 +1368,13 @@ private struct Workspace: View {
     private var homeRecent: some View {
         let recent = profiles.filter { $0.lastConnected != nil }
             .sorted { ($0.lastConnected ?? .distantPast) > ($1.lastConnected ?? .distantPast) }
+        let engineRecent = engineLibrary.recent(limit: 4)
         return HStack(alignment: .top, spacing: 24) {
             VStack(alignment: .leading, spacing: 9) {
                 Text("Recent connections").font(.headline)
-                if recent.isEmpty { Text("Opened connections will appear here.").foregroundStyle(.secondary) }
+                if recent.isEmpty && engineRecent.isEmpty {
+                    Text("Opened connections will appear here.").foregroundStyle(.secondary)
+                }
                 ForEach(recent.prefix(4)) { profile in
                     Button { prepareSavedConnection(profile) } label: {
                         VStack(alignment: .leading, spacing: 3) {
@@ -1340,6 +1382,17 @@ private struct Workspace: View {
                             Text(profile.endpoint).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
                     }.disabled(!pending.isEmpty)
+                }
+                ForEach(engineRecent) { saved in
+                    Button {
+                        engineLibrary.pending[saved.engine] = saved.id
+                        openEngine(saved.engine)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(saved.name)
+                            Text("\(saved.engine.title) · \(saved.address)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
+                    }
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
             VStack(alignment: .leading, spacing: 9) {
@@ -1380,30 +1433,6 @@ private struct Workspace: View {
                 selectedCommand = item
                 showCommands = false
             }
-        }
-        .sheet(isPresented: $showMongo) {
-            MongoView(state: $mongoWorkspace, startup: startupCheck?.mongo)
-                .modifier(SurveyWorkspaceStyle(appearance: appearance))
-        }
-        .sheet(isPresented: $showRedis) {
-            RedisView(state: $redisWorkspace, startup: startupCheck?.redis)
-                .modifier(SurveyWorkspaceStyle(appearance: appearance))
-        }
-        .sheet(isPresented: $showSqlite) {
-            SqliteView(state: $sqliteWorkspace, startup: startupCheck?.sqlite)
-                .modifier(SurveyWorkspaceStyle(appearance: appearance))
-        }
-        .sheet(isPresented: $showMySql) {
-            MySqlView(state: $mySqlWorkspace, startup: startupCheck?.mySql)
-                .modifier(SurveyWorkspaceStyle(appearance: appearance))
-        }
-        .sheet(isPresented: $showArango) {
-            ArangoView(state: $arangoWorkspace, startup: startupCheck?.arango)
-                .modifier(SurveyWorkspaceStyle(appearance: appearance))
-        }
-        .sheet(isPresented: $showCql) {
-            CqlView(state: $cqlWorkspace, startup: startupCheck?.cql)
-                .modifier(SurveyWorkspaceStyle(appearance: appearance))
         }
         .sheet(isPresented: $showConnections, onDismiss: finishConnectionLibrary) {
             ConnectionLibrary(profiles: profiles, active: connectedProfile?.id,
@@ -1610,14 +1639,14 @@ private struct Workspace: View {
         let connected = connection != nil
         let availableToSwitch = pending.isEmpty
         let draft = !tabs[activeTab].sql.isEmpty
-        add("Home", "Survey Office") { showingHome = true }
+        add("Home", "Survey Office") { activeEngine = nil; showingHome = true }
         add("Open workbench", "Tables and queries") { showingHome = false }
-        add("Open MongoDB", "Collections and read-only queries") { showMongo = true }
-        add("Open Redis", "Keys and read-only inspection") { showRedis = true }
-        add("Open SQLite file", "Tables, views and read-only queries") { showSqlite = true }
-        add("Open MySQL or MariaDB", "Tables, views and read-only queries") { showMySql = true }
-        add("Open ArangoDB", "Documents, edges and named graphs") { showArango = true }
-        add("Open Cassandra or ScyllaDB", "CQL tables, keys and TTL") { showCql = true }
+        add("Open MongoDB", "Collections and read-only queries") { openEngine(.mongodb) }
+        add("Open Redis", "Keys and read-only inspection") { openEngine(.redis) }
+        add("Open SQLite file", "Tables, views and read-only queries") { openEngine(.sqlite) }
+        add("Open MySQL or MariaDB", "Tables, views and read-only queries") { openEngine(.mysql) }
+        add("Open ArangoDB", "Documents, edges and named graphs") { openEngine(.arango) }
+        add("Open Cassandra or ScyllaDB", "CQL tables, keys and TTL") { openEngine(.cql) }
         add("New SQL tab", "Query") { showingHome = false; addTab(); editorFocusRequest += 1 }
         add("New connection", "Connections", when: profileStoreReady) { connectionEditor = ConnectionEditorRequest() }
         add("Connection library", "Connections", when: profileStoreReady) { showConnections = true }
@@ -1811,9 +1840,10 @@ private struct Workspace: View {
         if open {
             let reusable = priorAddress == selection.address && sameRoute && remember ? original : nil
             let connectionPassword = password.isEmpty ? sessionProfilePasswords.password(for: selection, address: selection.address, route: selection.ssh) : password
+            let route = try await SshHostKeyTrust.verify(selection.ssh)
             prepared = try await Task.detached {
                 try Self.prepareConnection(selection.address, password: connectionPassword, reusable: reusable,
-                                           ssh: selection.ssh, sshSecret: sshSecret, profile: original)
+                                           ssh: route, sshSecret: sshSecret, profile: original)
             }.value
             candidate.ssh = prepared?.transport.settings
             candidate.lastConnected = Date()
@@ -1856,6 +1886,7 @@ private struct Workspace: View {
     private func testFromConnectionEditor(_ candidate: SavedConnection, original: SavedConnection?,
                                           password: String, sshSecret: String) async throws -> (String, SshSettings?) {
         let entered = password.isEmpty ? sessionProfilePasswords.password(for: candidate, address: candidate.address, route: candidate.ssh) : password
+        let route = try await SshHostKeyTrust.verify(candidate.ssh)
         let worker = Task.detached {
             try Task.checkCancellation()
             let prior = try original.map { try Database.savedAddress($0.address) }
@@ -1863,7 +1894,7 @@ private struct Workspace: View {
             let reusable = prior == candidate.address && sameRoute && candidate.rememberPassword == true ? original : nil
             let credential = try Self.connectionCredential(for: candidate.address, entered: entered, profile: reusable)
             try Task.checkCancellation()
-            let transport = try Self.transport(for: candidate.address, config: candidate.ssh, entered: sshSecret, profile: original)
+            let transport = try Self.transport(for: candidate.address, config: route, entered: sshSecret, profile: original)
             let report = try Database.probeConnection(transport.address, password: credential)
             return withExtendedLifetime(transport) { (report + (transport.tunnel == nil ? "" : " · SSH"), transport.settings) }
         }
@@ -2585,9 +2616,10 @@ private struct Workspace: View {
         status = "Connecting to PostgreSQL…"
         Task { @MainActor in
             do {
+                let route = try await SshHostKeyTrust.verify(config)
                 let prepared = try await Task.detached {
                     try Self.prepareConnection(candidate, password: entered, reusable: reusable,
-                                               ssh: config, sshSecret: sshSecret, profile: profile)
+                                               ssh: route, sshSecret: sshSecret, profile: profile)
                 }.value
                 finishConnecting(candidate, profile: profile, prepared: prepared)
             } catch {
@@ -2675,9 +2707,10 @@ private struct Workspace: View {
         Task { @MainActor in
             defer { busy = false }
             do {
+                let route = try await SshHostKeyTrust.verify(config)
                 let (response, settings) = try await Task.detached {
                     let credential = try Self.credential(for: candidate, entered: entered, profile: reusable)
-                    let transport = try Self.transport(for: candidate, config: config, entered: sshSecret, profile: profile)
+                    let transport = try Self.transport(for: candidate, config: route, entered: sshSecret, profile: profile)
                     let response = try Database.read(transport.address, sql: "SELECT current_user", password: credential)
                     return withExtendedLifetime(transport) { (response, transport.settings) }
                 }.value

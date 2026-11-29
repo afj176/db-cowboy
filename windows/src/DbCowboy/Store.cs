@@ -113,9 +113,11 @@ public static class Store
         if (unreadable.Contains(file)) throw new InvalidOperationException($"{file} could not be read when DB Cowboy started, so it is left unchanged until the next start.");
         Directory.CreateDirectory(Root); var path = Path.Combine(Root, file); var temp = path + ".tmp"; File.WriteAllText(temp, JsonSerializer.Serialize(value, new JsonSerializerOptions { WriteIndented = true })); File.Move(temp, path, true);
     }
+    // Secrets are protected for this Windows account (DPAPI). PostgreSQL profiles were saved without entropy and keep
+    // reading that way; newer secrets pass their own entropy, so a blob only opens for the purpose it was made for.
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    public static string Protect(string text) => Convert.ToBase64String(ProtectedData.Protect(Encoding.UTF8.GetBytes(text), null, DataProtectionScope.CurrentUser));
+    public static string Protect(string text, byte[]? entropy = null) => Convert.ToBase64String(ProtectedData.Protect(Encoding.UTF8.GetBytes(text), entropy, DataProtectionScope.CurrentUser));
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    public static string Unprotect(string text) => string.IsNullOrEmpty(text) ? "" : Encoding.UTF8.GetString(ProtectedData.Unprotect(Convert.FromBase64String(text), null, DataProtectionScope.CurrentUser));
+    public static string Unprotect(string text, byte[]? entropy = null) => string.IsNullOrEmpty(text) ? "" : Encoding.UTF8.GetString(ProtectedData.Unprotect(Convert.FromBase64String(text), entropy, DataProtectionScope.CurrentUser));
 }
 

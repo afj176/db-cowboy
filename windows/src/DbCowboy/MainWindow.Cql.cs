@@ -180,14 +180,24 @@ public sealed partial class MainWindow
 
         endpoint.PasswordChanged += (_, _) => UpdateControls();
         editor.TextChanged += (_, _) => UpdateControls();
-        connect.Click += async (_, _) => await Work("Opening CQL connection…", async token =>
+        SavedConnectionBar saved = null!;
+        saved = SavedConnections("cql", () => endpoint.Password, async full =>
         {
-            var nextSession = new CqlWorkspace(endpoint.Password.Trim());
+            endpoint.Password = full; var before = cqlSession;
+            await ConnectCql();
+            return cqlSession is not null && !ReferenceEquals(before, cqlSession);
+        }, CqlWorkspace.SplitPassword, () => cqlSession?.Identity);
+        connect.Click += async (_, _) => await ConnectCql();
+        Task ConnectCql() => Work("Opening CQL connection…", async token =>
+        {
+            var full = endpoint.Password.Trim();
+            var nextSession = new CqlWorkspace(full);
             var catalogue = await nextSession.Discover(token);
             token.ThrowIfCancellationRequested();
             cqlSession = nextSession;
             endpoint.Password = "";
             editor.Text = "";
+            saved.Connected(full);
             ShowCatalog(catalogue);
         });
         disconnect.Click += (_, _) =>
@@ -200,6 +210,7 @@ public sealed partial class MainWindow
             identity.Text = "Disconnected";
             ClearResults();
             notice.Text = "Enter a Cassandra or ScyllaDB connection URI.";
+            saved.Disconnected();
             UpdateTitleConnection();
             UpdateControls();
         };
@@ -241,7 +252,7 @@ public sealed partial class MainWindow
         return new ScrollViewer
         {
             Content = Stack(PageHeader(Display("Cassandra and ScyllaDB", 30), identity, Pill("Read-only", Tone.Good)),
-                Surface(Row(endpoint, connect, disconnect), 12), notice, workspace)
+                Surface(ScrollTools(Row(saved.Picker, endpoint, connect, disconnect, saved.Save, saved.Remove, saved.Badge)), 12), notice, workspace)
         };
     }
 }

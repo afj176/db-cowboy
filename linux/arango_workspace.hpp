@@ -1,5 +1,7 @@
 #pragma once
 
+#include "engine_uri.hpp"
+
 #include <curl/curl.h>
 #include <gio/gio.h>
 #include <json-glib/json-glib.h>
@@ -157,6 +159,17 @@ public:
     }
 
     const std::string& name() const { return identity; }
+
+    // Saved connections (docs/engine-connections.md): split with this class's own URI parser.
+    static SplitAddress splitPassword(const std::string& address) {
+        const ArangoWorkspace parsed(address);
+        return EngineUri::split(address);
+    }
+    static std::string withPassword(const std::string& address, const std::string& password) {
+        return EngineUri::withPassword(address, password);
+    }
+    static bool signsIn(const std::string& address) { return EngineUri::signsIn(address); }
+
 
     std::vector<Collection> collections(GCancellable* cancel) const {
         const auto response = request("_api/collection?excludeSystem=true", "GET", "", cancel);

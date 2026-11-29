@@ -81,6 +81,13 @@ internal sealed class RedisWorkspace : IDisposable
             number, user, password, uri.Scheme == "rediss");
     }
 
+    /// <summary>The address to save, checked by <see cref="Parse"/>, and the password it carried.</summary>
+    internal static (string Address, string Password) SplitPassword(string address)
+    {
+        address = address.Trim();
+        return (EngineAddress.WithoutPassword(address), Parse(address).Password ?? "");
+    }
+
     public static async Task<RedisWorkspace> Connect(string address, CancellationToken token)
     {
         var target = Parse(address);

@@ -25,7 +25,7 @@ struct SshConfiguration: View {
     private var valid: Bool {
         SshTunnel.addressToken(draft.host) && SshTunnel.addressToken(draft.user) &&
             Int(port).map { (1...65535).contains($0) } == true &&
-            (draft.keyFile.isEmpty || draft.keyFile.hasPrefix("/"))
+            (draft.keyFile.isEmpty || (draft.keyFile.hasPrefix("/") && !draft.keyFile.contains("%")))
     }
 
     var body: some View {
@@ -52,7 +52,7 @@ struct SshConfiguration: View {
                 Toggle("Reset recorded SSH host key on reconnect", isOn: trustReset)
                     .disabled(prior?.host != draft.host || prior?.port != Int(port))
             } else {
-                Text("The first successful connection records the server key.").font(.caption).foregroundStyle(.secondary)
+                Text("The first connection asks you to verify the server key, then records it.").font(.caption).foregroundStyle(.secondary)
             }
             HStack {
                 Button("Use direct connection") { apply(nil, ""); dismiss() }
@@ -111,5 +111,35 @@ struct SshConfiguration: View {
     private func clearSecretForRoute() {
         if !secret.isEmpty { needsSecretForRoute = true }
         secret = ""
+    }
+}
+
+/// Pins a bastion's host key before any credential is sent: recorded key → unchanged; the user's own
+/// known_hosts → trusted silently; otherwise the user confirms the scanned fingerprint.
+@MainActor
+enum SshHostKeyTrust {
+    static func verify(_ route: SshSettings?) async throws -> SshSettings? {
+        guard var settings = route, settings.hostKey.isEmpty else { return route }
+        let current = settings
+        let key: SshHostKey
+        do {
+            key = try await Task.detached { try SshTunnel.resolveHostKey(current) }.value
+        } catch {
+            throw ConnectionProbeFailure(stage: .ssh, details: error.localizedDescription)
+        }
+        if !key.known {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Verify the SSH server"
+            alert.informativeText = "DB Cowboy has not connected to \(current.user)@\(current.host):\(current.port) before. " +
+                "Check that this fingerprint matches the server's before you trust it.\n\n\(key.fingerprint)"
+            alert.addButton(withTitle: "Trust and connect")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else {
+                throw ConnectionProbeFailure(stage: .ssh, details: "The SSH server's host key was not trusted. Nothing was recorded.")
+            }
+        }
+        settings.hostKey = key.line
+        return settings
     }
 }

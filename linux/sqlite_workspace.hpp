@@ -1,5 +1,7 @@
 #pragma once
 
+#include "engine_uri.hpp"
+
 #include "database.hpp"
 
 #include <gio/gio.h>
@@ -138,6 +140,14 @@ public:
     }
 
     std::string name() const { return path.filename().string(); }
+
+    // Saved connections store the file path; SQLite files carry no password.
+    static SplitAddress splitPassword(const std::string& file) {
+        if (file.empty() || file.find('\0') != std::string::npos) throw std::invalid_argument("Choose a SQLite database file.");
+        return {std::filesystem::absolute(file).string(), {}};
+    }
+    static std::string withPassword(const std::string& file, const std::string&) { return file; }
+    static bool signsIn(const std::string&) { return false; }
 
     bool protectsExportDestination(const std::filesystem::path& destination) const {
         std::error_code error;

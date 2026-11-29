@@ -7,5 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../src/DbCowboy/ArangoWorkspace.cs" Link="ArangoWorkspace.cs" />
+    <Compile Include="../../src/DbCowboy/EngineAddress.cs" Link="EngineAddress.cs" />
   </ItemGroup>
 </Project>

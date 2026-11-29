@@ -1,5 +1,6 @@
 #pragma once
 
+#include "engine_page.hpp"
 #include "workspace_shortcut.hpp"
 
 #include "arango_workspace.hpp"
@@ -8,7 +9,7 @@
 #include <functional>
 #include <optional>
 
-class ArangoView {
+class ArangoView : public EnginePage {
     struct Work { std::function<void(GCancellable*)> perform; std::function<void()> show; std::string error; };
     GtkWindow* window;
     GApplication* app;
@@ -84,10 +85,10 @@ class ArangoView {
         controls();
         set(notice, message);
         g_application_hold(app);
-        auto task = g_task_new(window, operation.get(), +[](GObject*, GAsyncResult* output, gpointer context) {
+        auto task = g_task_new(pageRoot, operation.get(), +[](GObject*, GAsyncResult* output, gpointer context) {
             auto view = static_cast<ArangoView*>(context);
             const auto work = static_cast<Work*>(g_task_get_task_data(G_TASK(output)));
-            const bool visible = gtk_widget_get_visible(GTK_WIDGET(view->window));
+            const bool visible = view->pageShown;
             if (visible) {
                 if (g_cancellable_is_cancelled(view->operation.get())) set(view->notice, "ArangoDB operation stopped.");
                 else if (!work->error.empty()) set(view->notice, work->error);
@@ -141,16 +142,18 @@ class ArangoView {
     void open() {
         struct Connected { std::shared_ptr<const ArangoWorkspace> session; std::vector<ArangoWorkspace::Collection> entries; };
         auto result = std::make_shared<Connected>();
-        work("Opening ArangoDB…", [result, address = text(address)](GCancellable* cancel) {
-            result->session = std::make_shared<const ArangoWorkspace>(address);
+        const auto endpoint = text(address);
+        work("Opening ArangoDB…", [result, endpoint](GCancellable* cancel) {
+            result->session = std::make_shared<const ArangoWorkspace>(endpoint);
             result->entries = result->session->collections(cancel);
-        }, [this, result] {
+        }, [this, result, endpoint] {
             session = std::move(result->session);
             gtk_editable_set_text(GTK_EDITABLE(address), "");
             set(identity, session->name());
             clear(graphs);
             graphEntries.clear();
             showCollections(std::move(result->entries));
+            announceConnected(endpoint, session->name());
         });
     }
 
@@ -417,9 +420,26 @@ public:
         return emptyMarked && !gtk_widget_get_visible(previousRead);
     }
 
-    ArangoView(GtkWindow* window, GApplication* app) : window(window), app(app) {}
+    ArangoView(GtkWindow* window, GApplication* app, EngineConnectionLibrary* library = nullptr)
+        : EnginePage(library), window(window), app(app) {}
+
+    // Leaving the page keeps the session, as closing the old window did; a running read is stopped first.
+    bool requestClose() {
+        if (!operation) {
+            gtk_editable_set_text(GTK_EDITABLE(address), "");
+            return true;
+        }
+        g_cancellable_cancel(operation.get());
+        return false;
+    }
+
+    void connectAddress(const std::string& value) {
+        if (operation) return;
+        gtk_editable_set_text(GTK_EDITABLE(address), value.c_str());
+        open();
+    }
+
     void show() {
-        gtk_window_set_icon_name(window, "com.dbcowboy.App");
         auto layout = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
         for (auto side : {gtk_widget_set_margin_top, gtk_widget_set_margin_bottom, gtk_widget_set_margin_start, gtk_widget_set_margin_end})
             side(layout, 16);
@@ -447,10 +467,14 @@ public:
             view->showCollections({});
             set(view->identity, "Disconnected");
             set(view->notice, "Enter an ArangoDB connection URI.");
+            view->announceDisconnected();
             view->controls();
         }));
         cancel = button(connection, "Cancel", G_CALLBACK(+[](ArangoView* view) { g_cancellable_cancel(view->operation.get()); }));
         gtk_box_append(GTK_BOX(layout), connection);
+        attachSavedConnections("arango", {ArangoWorkspace::splitPassword, ArangoWorkspace::withPassword, ArangoWorkspace::signsIn},
+            [this](const std::string& value) { connectAddress(value); },
+            [this] { return text(address); }, connection, header);
         notice = caption("Enter an ArangoDB connection URI.");
         gtk_label_set_ellipsize(GTK_LABEL(notice), PANGO_ELLIPSIZE_NONE);
         gtk_label_set_wrap(GTK_LABEL(notice), true);
@@ -459,7 +483,11 @@ public:
         gtk_paned_set_position(GTK_PANED(split), 240);
         gtk_widget_set_vexpand(split, true);
         auto explorer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-        gtk_box_append(GTK_BOX(explorer), caption("Collections"));
+        {
+            auto section = caption("Collections");
+            gtk_widget_add_css_class(section, "survey-caps");
+            gtk_box_append(GTK_BOX(explorer), section);
+        }
         refresh = button(explorer, "Refresh collections", G_CALLBACK(+[](ArangoView* view) {
             if (!view->session) return;
             auto result = std::make_shared<std::vector<ArangoWorkspace::Collection>>();
@@ -553,18 +581,8 @@ public:
             auto view = static_cast<ArangoView*>(data);
             view->openCollection(row);
         }), this);
-        g_signal_connect(window, "close-request", G_CALLBACK(+[](GtkWindow*, gpointer data) -> gboolean {
-            auto view = static_cast<ArangoView*>(data);
-            if (!view->operation) {
-                gtk_editable_set_text(GTK_EDITABLE(view->address), "");
-                return false;
-            }
-            g_cancellable_cancel(view->operation.get());
-            return true;
-        }), this);
-        gtk_window_set_child(window, layout);
-        bindWorkspaceShortcuts(window, browse, cancel);
+        pageRoot = layout;
+        bindWorkspaceShortcuts(layout, browse, cancel);
         controls();
-        gtk_window_present(window);
     }
 };

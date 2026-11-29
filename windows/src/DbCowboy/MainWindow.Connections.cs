@@ -39,6 +39,15 @@ public sealed partial class MainWindow
         }
         finally { activeConfirmation = null; dialogOpen = false; }
     }
+    /// <summary>Asks before trusting an SSH server's key for the first time. Nothing has been sent to it yet.</summary>
+    Task<bool> TrustHostKey(SshHostKeyUnknownException unknown)
+    {
+        var fingerprint = Text(unknown.KeyType + " " + unknown.Fingerprint, 13);
+        fingerprint.FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Cascadia Mono, Consolas"); fingerprint.IsTextSelectionEnabled = true; fingerprint.TextWrapping = TextWrapping.Wrap;
+        var body = Muted($"DB Cowboy has not connected to {unknown.Target} before. Check that this fingerprint matches the server's before you trust it.", 13);
+        body.TextWrapping = TextWrapping.Wrap; body.MaxWidth = 520;
+        return Confirm("Verify the SSH server", Stack(body, Surface(fingerprint, 12, 8)), "Trust and connect");
+    }
     async Task Work(Func<CancellationToken, Task> action, bool vectorReadOnly = false, string? cancelledMessage = null)
     {
         if (operation != null) { status.Text = "An operation is running. Cancel it before starting another."; return; }
@@ -79,12 +88,15 @@ public sealed partial class MainWindow
         string password=credential.Value.Password;connectingProfile=p.Id;RefreshConnectionChrome();
         try{await Work(async ct=>
         {
-            PreparedConnection prepared;
-            try{prepared=await PreparedConnection.Open(p,password,ct);}
+            PreparedConnection? opened=null;
+            // A bastion new to this connection stops before sign-in; once the user trusts its key, connect again requiring it.
+            while(opened==null)try{opened=await PreparedConnection.Open(p,password,ct);}
+            catch(SshHostKeyUnknownException unknown){if(!await TrustHostKey(unknown)){connectionErrors.Remove(p.Id);throw new OperationCanceledException("The SSH server's host key was not trusted.");}p=p with{SshHostKey=unknown.Fingerprint};}
             catch(OperationCanceledException){connectionErrors.Remove(p.Id);throw;}
             catch(Npgsql.PostgresException ex)when(ex.SqlState is "28P01" or "28000"){passwords.Remove(p.Id);requestPassword.Add(p.Id);connectionErrors[p.Id]="Authentication failed · try again to enter a new password";throw;}
             catch(SshHostKeyChangedException){connectionErrors[p.Id]="The SSH server's host key changed · edit the connection to review it";throw;}
             catch{connectionErrors[p.Id]=db==null?"Could not connect · check saved details":"Could not connect · "+db.Profile.Name+" remains active";throw;}
+            var prepared=opened;
             SaveWorkspace();var previous=db;db=prepared.Database;activeSessionKey=ConnectionProfiles.SessionKey(p,password);passwords[p.Id]=password;requestPassword.Remove(p.Id);connectionErrors.Remove(p.Id);
             relations=prepared.Relations;completionCatalog=prepared.Completions;foreignKeys=prepared.ForeignKeys;current=null;keys=[];currentColumns=[];rowEditAccess=default;filter.Text="";
             tableGrid.Clear();columnsGrid.Clear();indexesGrid.Clear();foreignKeysGrid.Clear();ResetVectorExploration();vectorColumn.ItemsSource=prepared.Vectors;vectorColumn.SelectedIndex=prepared.Vectors.Count>0?0:-1;

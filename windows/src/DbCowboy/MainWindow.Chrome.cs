@@ -103,42 +103,42 @@ public sealed partial class MainWindow
         if (currentRoute == MongoRoute)
         {
             titleConnection.Content = mongoSession is { } mongo
-                ? Row(Pill($"MongoDB · {mongo.DatabaseName}", Tone.Good), Pill("Read-only"))
+                ? EngineTitle("mongodb", Pill($"MongoDB · {mongo.DatabaseName}", Tone.Good), Pill("Read-only"))
                 : Pill("MongoDB · Disconnected");
             return;
         }
         if (currentRoute == RedisRoute)
         {
             titleConnection.Content = redisSession is { } redis
-                ? Row(Pill($"Redis · {redis.Target.Identity}", Tone.Good), Pill("Read-only"))
+                ? EngineTitle("redis", Pill($"Redis · {redis.Target.Identity}", Tone.Good), Pill("Read-only"))
                 : Pill("Redis · Disconnected");
             return;
         }
         if (currentRoute == SqliteRoute)
         {
             titleConnection.Content = sqliteSession is { } sqlite
-                ? Row(Pill($"SQLite · {Path.GetFileName(sqlite.FilePath)}", Tone.Good), Pill("Read-only"))
+                ? EngineTitle("sqlite", Pill($"SQLite · {Path.GetFileName(sqlite.FilePath)}", Tone.Good), Pill("Read-only"))
                 : Pill("SQLite · No file open");
             return;
         }
         if (currentRoute == MySqlRoute)
         {
             titleConnection.Content = mySqlSession is { } sql
-                ? Row(Pill($"{mySqlEngine} · {sql.Identity}", Tone.Good), Pill("Read-only"))
+                ? EngineTitle("mysql", Pill($"{mySqlEngine} · {sql.Identity}", Tone.Good), Pill("Read-only"))
                 : Pill("MySQL / MariaDB · Disconnected");
             return;
         }
         if (currentRoute == ArangoRoute)
         {
             titleConnection.Content = arangoSession is { } arango
-                ? Row(Pill($"ArangoDB · {arango.Identity}", Tone.Good), Pill("Read-only"))
+                ? EngineTitle("arango", Pill($"ArangoDB · {arango.Identity}", Tone.Good), Pill("Read-only"))
                 : Pill("ArangoDB · Disconnected");
             return;
         }
         if (currentRoute == CqlRoute)
         {
             titleConnection.Content = cqlSession is { } cql
-                ? Row(Pill($"{cql.Engine} · {cql.Identity}", Tone.Good), Pill("Read-only"))
+                ? EngineTitle("cql", Pill($"{cql.Engine} · {cql.Identity}", Tone.Good), Pill("Read-only"))
                 : Pill("CQL · Disconnected");
             return;
         }

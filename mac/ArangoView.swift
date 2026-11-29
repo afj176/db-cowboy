@@ -20,6 +20,7 @@ struct ArangoView: View {
     @Binding private var status: String
     @Binding private var operation: Task<Void, Never>?
     private let startup: EngineStartupProbe?
+    private let close: (() -> Void)?
 
     struct WorkspaceState {
         var session: ArangoWorkspace?
@@ -38,8 +39,9 @@ struct ArangoView: View {
         var operation: Task<Void, Never>?
     }
 
-    init(state: Binding<WorkspaceState>, startup: EngineStartupProbe? = nil) {
+    init(state: Binding<WorkspaceState>, startup: EngineStartupProbe? = nil, close: (() -> Void)? = nil) {
         self.startup = startup
+        self.close = close
         _session = state.session
         _collections = state.collections
         _graphs = state.graphs
@@ -69,8 +71,10 @@ struct ArangoView: View {
                     Text(session?.identity ?? "Survey Office").foregroundStyle(.secondary)
                 }
                 Spacer()
+                EngineConnectionMenu(engine: .arango, draft: endpoint, connected: session != nil, busy: operation != nil,
+                                     report: { status = $0 }, open: { connect($0) })
                 Label("Read only", systemImage: "lock").font(.callout.weight(.semibold))
-                Button("Done") { operation?.cancel(); dismiss() }
+                Button("Done") { operation?.cancel(); if let close { close() } else { dismiss() } }
                     .keyboardShortcut(operation == nil ? .cancelAction : nil)
             }.padding(16)
             Divider()
@@ -262,6 +266,7 @@ struct ArangoView: View {
             return (next, try await next.collections())
         }) {
             session = $0.0
+            EngineConnectionLibrary.shared.recordConnected(.arango, address: source)
             endpoint = ""
             editingConnection = false
             graphs = []

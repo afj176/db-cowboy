@@ -6,6 +6,7 @@ struct RedisView: View {
     private enum PageMove: Sendable { case first, previous, next }
 
     private let startup: EngineStartupProbe?
+    private let close: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
     @State private var endpoint = ""
     @State private var editingConnection = false
@@ -45,8 +46,9 @@ struct RedisView: View {
         var entryStarts = ["0"]
     }
 
-    init(state: Binding<WorkspaceState>, startup: EngineStartupProbe? = nil) {
+    init(state: Binding<WorkspaceState>, startup: EngineStartupProbe? = nil, close: (() -> Void)? = nil) {
         self.startup = startup
+        self.close = close
         _session = state.session
         _keys = state.keys
         _keyGroups = state.keyGroups
@@ -78,11 +80,13 @@ struct RedisView: View {
                     Text(session?.identity ?? "Survey Office").foregroundStyle(.secondary)
                 }
                 Spacer()
+                EngineConnectionMenu(engine: .redis, draft: endpoint, connected: session != nil, busy: operation != nil,
+                                     report: { status = $0 }, open: { endpoint = $0; connect() })
                 Label("Read only", systemImage: "lock").font(.callout.weight(.semibold))
                     .help("Browse keys and inspect their values and expiration.")
                 Button("Done") {
                     operation?.cancel()
-                    dismiss()
+                    if let close { close() } else { dismiss() }
                 }.keyboardShortcut(operation == nil ? .cancelAction : nil)
             }.padding(16)
             Divider()
@@ -414,6 +418,7 @@ struct RedisView: View {
             return (session, try await session.scan(pattern, cursor: "0", verifyStandalone: true))
         }) {
             session = $0.0
+            EngineConnectionLibrary.shared.recordConnected(.redis, address: address)
             endpoint = ""
             editingConnection = false
             showKeys($0.1, pattern: pattern, starts: ["0"])

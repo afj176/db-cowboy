@@ -287,6 +287,14 @@ struct WorkspaceStore: Sendable {
         try save(library, key: "query-library")
     }
 
+    func engineConnections() throws -> [EngineConnection] {
+        try load([EngineConnection].self, key: "engine-connections") ?? []
+    }
+
+    func saveEngineConnections(_ connections: [EngineConnection]) throws {
+        try save(connections, key: "engine-connections")
+    }
+
     func vectorInvestigations(for id: UUID) throws -> VectorInvestigations {
         try load(VectorInvestigations.self, key: "vectors-\(id.uuidString)") ?? VectorInvestigations()
     }

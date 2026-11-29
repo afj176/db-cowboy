@@ -1,5 +1,6 @@
 #pragma once
 
+#include "engine_page.hpp"
 #include "workspace_shortcut.hpp"
 
 #include "sqlite_workspace.hpp"
@@ -10,7 +11,7 @@
 
 #include <functional>
 
-class SqliteView {
+class SqliteView : public EnginePage {
     struct Operation { std::function<void(GCancellable*)> work; std::function<void()> show; std::string error; };
     GtkWindow* window;
     GApplication* app;
@@ -81,10 +82,10 @@ class SqliteView {
         controls();
         set(status, message);
         g_application_hold(app);
-        auto task = g_task_new(window, operation.get(), +[](GObject*, GAsyncResult* result, gpointer data) {
+        auto task = g_task_new(pageRoot, operation.get(), +[](GObject*, GAsyncResult* result, gpointer data) {
             const auto view = static_cast<SqliteView*>(data);
             const auto state = static_cast<Operation*>(g_task_get_task_data(G_TASK(result)));
-            const bool visible = gtk_widget_get_visible(GTK_WIDGET(view->window));
+            const bool visible = view->pageShown;
             if (visible) {
                 if (g_cancellable_is_cancelled(view->operation.get())) set(view->status, "SQLite operation stopped.");
                 else if (!state->error.empty()) set(view->status, state->error);
@@ -139,11 +140,12 @@ class SqliteView {
         work("Reading SQLite file…", [file, path](GCancellable* cancel) {
             file->workspace = std::make_shared<const SqliteWorkspace>(path);
             file->overview = file->workspace->discover(cancel);
-        }, [this, file] {
+        }, [this, file, path] {
             session = std::move(file->workspace);
             gtk_list_box_unselect_all(GTK_LIST_BOX(relationList));
             gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), "", 0);
             showSchema(std::move(file->overview));
+            announceConnected(path, session->name());
         });
     }
 
@@ -217,34 +219,34 @@ class SqliteView {
         auto dialog = gtk_file_dialog_new();
         gtk_file_dialog_set_title(dialog, "Open SQLite file");
         gtk_file_dialog_open(dialog, window, nullptr, +[](GObject* source, GAsyncResult* result, gpointer data) {
-            auto parent = GTK_WINDOW(data);
-            auto view = static_cast<SqliteView*>(g_object_get_data(G_OBJECT(parent), "sqlite-workspace"));
+            auto host = G_OBJECT(data);
+            auto view = static_cast<SqliteView*>(g_object_get_data(host, "sqlite-workspace"));
             auto file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(source), result, nullptr);
             if (file) {
                 std::unique_ptr<char, decltype(&g_free)> path(g_file_get_path(file), g_free);
-                if (gtk_widget_get_visible(GTK_WIDGET(parent))) {
+                if (view && view->pageShown) {
                     if (path) view->openPath(path.get());
                     else set(view->status, "Choose a SQLite file on this computer.");
                 }
                 g_object_unref(file);
             }
-            g_object_unref(parent);
-        }, g_object_ref(window));
+            g_object_unref(host);
+        }, g_object_ref(pageRoot));
         g_object_unref(dialog);
     }
 
     void exportResults(bool json) {
         if (!session) return;
-        struct Destination { GtkWindow* parent; std::string bytes; std::shared_ptr<const SqliteWorkspace> source; };
+        struct Destination { GObject* parent; std::string bytes; std::shared_ptr<const SqliteWorkspace> source; };
         auto visible = gridOptions.projected(output);
-        auto context = new Destination{GTK_WINDOW(g_object_ref(window)), json ? visible.json() : visible.csv(), session};
+        auto context = new Destination{G_OBJECT(g_object_ref(pageRoot)), json ? visible.json() : visible.csv(), session};
         auto dialog = gtk_file_dialog_new();
         gtk_file_dialog_set_initial_name(dialog, json ? "sqlite-results.json" : "sqlite-results.csv");
         gtk_file_dialog_save(dialog, window, nullptr, +[](GObject* source, GAsyncResult* result, gpointer data) {
             std::unique_ptr<Destination> context(static_cast<Destination*>(data));
-            auto current = static_cast<SqliteView*>(g_object_get_data(G_OBJECT(context->parent), "sqlite-workspace"));
+            auto current = static_cast<SqliteView*>(g_object_get_data(context->parent, "sqlite-workspace"));
             auto file = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(source), result, nullptr);
-            if (file && current && gtk_widget_get_visible(GTK_WIDGET(context->parent))) {
+            if (file && current && current->pageShown) {
                 const std::unique_ptr<char, decltype(&g_free)> path(g_file_get_path(file), g_free);
                 const bool protectedTarget = path && (context->source->protectsExportDestination(path.get()) ||
                     (current->session && current->session != context->source && current->session->protectsExportDestination(path.get())));
@@ -262,7 +264,20 @@ class SqliteView {
     }
 
 public:
-    SqliteView(GtkWindow* window, GApplication* app) : window(window), app(app) {}
+    SqliteView(GtkWindow* window, GApplication* app, EngineConnectionLibrary* library = nullptr)
+        : EnginePage(library), window(window), app(app) {}
+
+    // Leaving the page keeps the open file, as closing the old window did; a running read is stopped first.
+    bool requestClose() {
+        if (!operation) return true;
+        g_cancellable_cancel(operation.get());
+        return false;
+    }
+
+    void connectAddress(const std::string& path) {
+        if (operation) return;
+        openPath(path);
+    }
 
     bool verifyLiveWorkspace(const auto& awaitOperation, const char* path, const char* faultyPath) {
         if (!g_path_is_absolute(path) || !faultyPath || !g_path_is_absolute(faultyPath)) return false;
@@ -375,7 +390,6 @@ public:
     }
 
     void show() {
-        gtk_window_set_icon_name(window, "com.dbcowboy.App");
         auto root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
         for (auto side : {gtk_widget_set_margin_start, gtk_widget_set_margin_end, gtk_widget_set_margin_top, gtk_widget_set_margin_bottom})
             side(root, 16);
@@ -402,6 +416,7 @@ public:
             view->showRows({}, "Results");
             set(view->identity, "No file open");
             set(view->status, "Open a local SQLite database file.");
+            view->announceDisconnected();
             view->controls();
         }));
         refresh = button(connection, "Refresh schema", G_CALLBACK(+[](SqliteView* view) {
@@ -416,6 +431,8 @@ public:
             if (view->operation) g_cancellable_cancel(view->operation.get());
         }));
         gtk_box_append(GTK_BOX(root), connection);
+        attachSavedConnections("sqlite", {SqliteWorkspace::splitPassword, SqliteWorkspace::withPassword, SqliteWorkspace::signsIn},
+            [this](const std::string& path) { connectAddress(path); }, [] { return std::string(); }, connection, header);
         status = label("Open a local SQLite database file.");
         gtk_label_set_wrap(GTK_LABEL(status), true);
         gtk_box_append(GTK_BOX(root), status);
@@ -423,7 +440,11 @@ public:
         gtk_paned_set_position(GTK_PANED(panes), 245);
         gtk_widget_set_vexpand(panes, true);
         auto explorer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-        gtk_box_append(GTK_BOX(explorer), label("Tables and views"));
+        {
+            auto section = label("Tables and views");
+            gtk_widget_add_css_class(section, "survey-caps");
+            gtk_box_append(GTK_BOX(explorer), section);
+        }
         relationList = gtk_list_box_new();
         gtk_box_append(GTK_BOX(explorer), scroll(relationList, true));
         gtk_paned_set_start_child(GTK_PANED(panes), explorer);
@@ -476,15 +497,8 @@ public:
         }), this);
         g_signal_connect_swapped(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), "changed",
             G_CALLBACK(+[](SqliteView* view) { view->controls(); }), this);
-        g_signal_connect(window, "close-request", G_CALLBACK(+[](GtkWindow*, gpointer data) -> gboolean {
-            auto view = static_cast<SqliteView*>(data);
-            if (!view->operation) return false;
-            g_cancellable_cancel(view->operation.get());
-            return true;
-        }), this);
-        gtk_window_set_child(window, root);
-        bindWorkspaceShortcuts(window, runQuery, cancel);
+        pageRoot = root;
+        bindWorkspaceShortcuts(root, runQuery, cancel);
         controls();
-        gtk_window_present(window);
     }
 };

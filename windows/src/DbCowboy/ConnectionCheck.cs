@@ -68,8 +68,15 @@ public static class ConnectionCheck
                 Set("ssh", CheckState.Running);
                 try { tunnel = await SshTunnel.Open(p, ct); hostKey = tunnel.HostKey; }
                 catch (OperationCanceledException) { throw; }
+                catch (SshHostKeyUnknownException e)
+                {
+                    // Not a failure of the server: the user has to confirm the key before anything is sent.
+                    hostKey = e.Fingerprint;
+                    var result = Fail("ssh", $"{e.Target} is new to DB Cowboy", $"DB Cowboy has not connected to {e.Target} before. Check that this fingerprint matches the server's before you trust it.\n{e.KeyType} {e.Fingerprint}", "hostkey", e.ToString());
+                    return result with { Headline = "Verify the SSH server" };
+                }
                 catch (Exception e) { var (detail, advice) = SshProblem(p, e); return Fail("ssh", detail, advice, "ssh", e.ToString()); }
-                Set("ssh", CheckState.Ok, p.SshHostKey.Length == 0 ? "host key recorded for next time" : "host key matches");
+                Set("ssh", CheckState.Ok, p.SshHostKey.Length == 0 ? "host key from your known_hosts · recorded for next time" : "host key matches");
             }
             else
             {
@@ -128,7 +135,7 @@ public static class ConnectionCheck
 
     static (string Detail, string Advice) SshProblem(Profile p, Exception e) => e switch
     {
-        SshHostKeyChangedException => ($"{p.SshHost} presented a different host key than the one recorded.", "If the server was rebuilt this is expected: choose Forget host key and test again. Otherwise stop; something may be intercepting the connection."),
+        SshHostKeyChangedException => ($"{p.SshHost} presented a different host key than the one recorded.", "If the server was rebuilt this is expected: choose Reset recorded host key and test again. Otherwise stop; something may be intercepting the connection."),
         Renci.SshNet.Common.SshAuthenticationException => ($"{p.SshHost} rejected the sign-in for {p.SshUser}.", p.SshKeyFile.Length > 0 ? "Check the SSH user, the private key and its passphrase." : "Check the SSH user and password."),
         SshKeyException { NeedsPassphrase: true } => ("The private key is protected by a passphrase.", "Enter the passphrase in the box beside the key."),
         SshKeyException when p.SshSecret.Length > 0 => ("The passphrase doesn't unlock the private key.", "Check the passphrase. If it is right, the file may not be a private key in OpenSSH or PEM format."),

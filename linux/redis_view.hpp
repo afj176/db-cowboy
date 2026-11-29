@@ -1,5 +1,6 @@
 #pragma once
 
+#include "engine_page.hpp"
 #include "workspace_shortcut.hpp"
 
 #include "redis_workspace.hpp"
@@ -9,7 +10,7 @@
 #include <functional>
 #include <optional>
 
-class RedisView {
+class RedisView : public EnginePage {
     struct Task {
         std::function<void(GCancellable*)> work;
         std::function<void()> show;
@@ -127,10 +128,10 @@ class RedisView {
         controls();
         set(notice, progress);
         g_application_hold(app);
-        auto task = g_task_new(window, operation.get(), +[](GObject*, GAsyncResult* result, gpointer data) {
+        auto task = g_task_new(pageRoot, operation.get(), +[](GObject*, GAsyncResult* result, gpointer data) {
             const auto view = static_cast<RedisView*>(data);
             const auto task = static_cast<Task*>(g_task_get_task_data(G_TASK(result)));
-            if (gtk_widget_get_visible(GTK_WIDGET(view->window))) {
+            if (view->pageShown) {
                 if (g_cancellable_is_cancelled(view->operation.get())) set(view->notice, "Redis operation stopped.");
                 else if (!task->error.empty()) set(view->notice, task->error);
                 else task->show();
@@ -258,15 +259,16 @@ class RedisView {
         struct Connection { std::shared_ptr<const RedisWorkspace> session; RedisWorkspace::KeyPage page; };
         auto result = std::make_shared<Connection>();
         auto endpoint = text(address), pattern = text(keyPattern);
-        run("Opening Redis…", [result, endpoint = std::move(endpoint), pattern](GCancellable* cancel) {
+        run("Opening Redis…", [result, endpoint, pattern](GCancellable* cancel) {
             result->session = std::make_shared<const RedisWorkspace>(endpoint);
             result->page = result->session->scan(pattern, "0", cancel, true);
-        }, [this, result, pattern] {
+        }, [this, result, pattern, endpoint] {
             session = std::move(result->session);
             gtk_editable_set_text(GTK_EDITABLE(address), "");
             set(identity, session->identity());
             activeKeyPattern = pattern;
             showKeys(std::move(result->page));
+            announceConnected(endpoint, session->identity());
         });
     }
 
@@ -418,7 +420,26 @@ public:
         return !gtk_widget_get_visible(valuePreview) && !gtk_widget_get_sensitive(copyValue) && readValue().empty();
     }
 
-    RedisView(GtkWindow* window, GApplication* app) : window(window), app(app) {}
+    RedisView(GtkWindow* window, GApplication* app, EngineConnectionLibrary* library = nullptr)
+        : EnginePage(library), window(window), app(app) {}
+
+    // Leaving the page keeps the session, as closing the old window did; a running read is stopped first.
+    bool requestClose() {
+        if (!operation) {
+            gtk_editable_set_text(GTK_EDITABLE(address), "");
+            return true;
+        }
+        g_cancellable_cancel(operation.get());
+        set(notice, "Stopping the Redis read. Leave again after it finishes.");
+        controls();
+        return false;
+    }
+
+    void connectAddress(const std::string& value) {
+        if (operation) return;
+        gtk_editable_set_text(GTK_EDITABLE(address), value.c_str());
+        open();
+    }
 
     bool verifyLivePatterns(const auto& awaitOperation, const char* fixture) {
         if (!g_regex_match_simple(R"(\Aredis://cowboy_reader:cowboy-redis-fixture@127\.0\.0\.1:[0-9]+/3\z)",
@@ -496,7 +517,6 @@ public:
     }
 
     void show() {
-        gtk_window_set_icon_name(window, "com.dbcowboy.App");
         auto root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
         for (auto side : {gtk_widget_set_margin_start, gtk_widget_set_margin_end, gtk_widget_set_margin_top, gtk_widget_set_margin_bottom})
             side(root, 16);
@@ -525,6 +545,7 @@ public:
             view->showKeys({{}, "0", false});
             set(view->identity, "Disconnected");
             set(view->notice, "Enter a Redis connection URI.");
+            view->announceDisconnected();
             view->controls();
         }));
         cancel = button(connection, "Cancel", G_CALLBACK(+[](RedisView* view) {
@@ -532,6 +553,9 @@ public:
             view->controls();
         }));
         gtk_box_append(GTK_BOX(root), connection);
+        attachSavedConnections("redis", {RedisWorkspace::splitPassword, RedisWorkspace::withPassword, RedisWorkspace::signsIn},
+            [this](const std::string& value) { connectAddress(value); },
+            [this] { return text(address); }, connection, heading);
         notice = label("Enter a Redis connection URI.");
         gtk_label_set_ellipsize(GTK_LABEL(notice), PANGO_ELLIPSIZE_NONE);
         gtk_label_set_wrap(GTK_LABEL(notice), true);
@@ -541,7 +565,11 @@ public:
         gtk_paned_set_position(GTK_PANED(panes), 285);
         gtk_widget_set_vexpand(panes, true);
         auto sidebar = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-        gtk_box_append(GTK_BOX(sidebar), label("Keys"));
+        {
+            auto section = label("Keys");
+            gtk_widget_add_css_class(section, "survey-caps");
+            gtk_box_append(GTK_BOX(sidebar), section);
+        }
         keyPattern = gtk_entry_new();
         gtk_entry_set_placeholder_text(GTK_ENTRY(keyPattern), "Key glob pattern");
         gtk_editable_set_text(GTK_EDITABLE(keyPattern), "*");
@@ -652,20 +680,8 @@ public:
                 static_cast<RedisView*>(data)->controls();
             }), this);
         }
-        g_signal_connect(window, "close-request", G_CALLBACK(+[](GtkWindow*, gpointer data) -> gboolean {
-            auto view = static_cast<RedisView*>(data);
-            if (!view->operation) {
-                gtk_editable_set_text(GTK_EDITABLE(view->address), "");
-                return false;
-            }
-            g_cancellable_cancel(view->operation.get());
-            set(view->notice, "Stopping the Redis read. Close again after it finishes.");
-            view->controls();
-            return true;
-        }), this);
-        gtk_window_set_child(window, root);
-        bindWorkspaceShortcuts(window, scan, cancel);
+        pageRoot = root;
+        bindWorkspaceShortcuts(root, scan, cancel);
         this->controls();
-        gtk_window_present(window);
     }
 };

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "engine_page.hpp"
 #include "workspace_shortcut.hpp"
 #include "sql_language.hpp"
 
@@ -8,7 +9,7 @@
 
 #include <functional>
 
-class CqlView {
+class CqlView : public EnginePage {
     enum class Mode { rows, columns, indexes, query };
     enum class PageMove { first, previous, next };
     struct Job { std::function<void(GCancellable*)> run; std::function<void()> show; std::string error; };
@@ -74,10 +75,10 @@ class CqlView {
         controls();
         message(name);
         g_application_hold(app);
-        auto task = g_task_new(window, operation, +[](GObject*, GAsyncResult* asyncResult, gpointer data) {
+        auto task = g_task_new(pageRoot, operation, +[](GObject*, GAsyncResult* asyncResult, gpointer data) {
             auto view = static_cast<CqlView*>(data);
             auto job = static_cast<Job*>(g_task_get_task_data(G_TASK(asyncResult)));
-            const bool visible = gtk_widget_get_visible(GTK_WIDGET(view->window));
+            const bool visible = view->pageShown;
             if (visible) {
                 if (g_cancellable_is_cancelled(view->operation)) view->message("CQL request cancelled.");
                 else if (!job->error.empty()) view->message(job->error);
@@ -134,16 +135,18 @@ class CqlView {
     void open() {
         struct Opened { std::shared_ptr<const CqlWorkspace> workspace; CqlWorkspace::Catalogue catalogue; };
         auto pending = std::make_shared<Opened>();
-        work("Discovering tables…", [source = input(), pending](GCancellable* cancel) {
+        const auto source = input();
+        work("Discovering tables…", [source, pending](GCancellable* cancel) {
             pending->workspace = std::make_shared<const CqlWorkspace>(source);
             pending->catalogue = pending->workspace->discover(cancel);
-        }, [this, pending] {
+        }, [this, pending, source] {
             session = std::move(pending->workspace);
             gtk_editable_set_text(GTK_EDITABLE(address), "");
             gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), "", 0);
             gtk_drop_down_set_selected(GTK_DROP_DOWN(picker), GTK_INVALID_LIST_POSITION);
             gtk_label_set_text(GTK_LABEL(title), (session->engine + " · " + session->identity()).c_str());
             showCatalogue(std::move(pending->catalogue));
+            announceConnected(source, session->engine + " · " + session->identity());
         });
     }
     void refreshCatalogue() {
@@ -207,16 +210,16 @@ class CqlView {
         });
     }
     void exportResults(bool json) {
-        struct Destination { GtkWindow* parent; std::string contents; };
+        struct Destination { GObject* parent; std::string contents; };
         auto visible = gridOptions.projected(results.rows);
-        auto context = new Destination{GTK_WINDOW(g_object_ref(window)), json ? visible.json() : visible.csv()};
+        auto context = new Destination{G_OBJECT(g_object_ref(pageRoot)), json ? visible.json() : visible.csv()};
         auto dialog = gtk_file_dialog_new();
         gtk_file_dialog_set_initial_name(dialog, json ? "cql-results.json" : "cql-results.csv");
         gtk_file_dialog_save(dialog, window, nullptr, +[](GObject* source, GAsyncResult* result, gpointer data) {
             std::unique_ptr<Destination> context(static_cast<Destination*>(data));
             auto file = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(source), result, nullptr);
-            if (file && gtk_widget_get_visible(GTK_WIDGET(context->parent))) {
-                auto view = static_cast<CqlView*>(g_object_get_data(G_OBJECT(context->parent), "cql-workspace"));
+            auto view = static_cast<CqlView*>(g_object_get_data(context->parent, "cql-workspace"));
+            if (file && view && view->pageShown) {
                 const bool saved = g_file_replace_contents(file, context->contents.data(), context->contents.size(), nullptr, false,
                     G_FILE_CREATE_NONE, nullptr, nullptr, nullptr);
                 view->message(saved ? "Results exported." : "Could not export the results.");
@@ -305,19 +308,35 @@ public:
             table() != "warehouses" || !gtk_widget_get_sensitive(next) || !gtk_widget_get_sensitive(exportCsv) ||
             !g_str_has_prefix(gtk_label_get_text(GTK_LABEL(status)), "Enter a CQL URI")) return false;
         work("Cancelling fixture…", [](GCancellable*) { }, [] { });
-        gtk_window_close(window);
-        if (gtk_widget_get_visible(GTK_WIDGET(window)) || !awaitOperation([this] { return operation != nullptr; })) return false;
-        gtk_window_present(window);
+        if (!requestClose()) return false;
+        pageShown = false;
+        if (!awaitOperation([this] { return operation != nullptr; })) return false;
+        pageShown = true;
+        controls();
         if (!gtk_widget_get_sensitive(refresh) || !gtk_widget_get_sensitive(next)) return false;
         g_signal_emit_by_name(disconnect, "clicked");
         return !gtk_widget_get_sensitive(refresh) && !gtk_widget_get_sensitive(read);
     }
 
-    CqlView(GtkWindow* window, GApplication* app) : window(window), app(app) {
+    // Leaving the page stops a running request and keeps the session, as closing the old window did.
+    bool requestClose() {
+        if (operation) g_cancellable_cancel(operation);
+        gtk_editable_set_text(GTK_EDITABLE(address), "");
+        return true;
+    }
+
+    void connectAddress(const std::string& value) {
+        if (operation) return;
+        gtk_editable_set_text(GTK_EDITABLE(address), value.c_str());
+        open();
+    }
+
+    CqlView(GtkWindow* window, GApplication* app, EngineConnectionLibrary* library = nullptr)
+        : EnginePage(library), window(window), app(app) {
         auto panel = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
         for (auto margin : {gtk_widget_set_margin_top, gtk_widget_set_margin_bottom, gtk_widget_set_margin_start, gtk_widget_set_margin_end})
             margin(panel, 16);
-        gtk_window_set_child(window, panel);
+        pageRoot = panel;
         title = caption("Cassandra and ScyllaDB · Survey Office");
         gtk_widget_add_css_class(title, "title-2");
         gtk_box_append(GTK_BOX(panel), title);
@@ -338,8 +357,11 @@ public:
             self->resetResults();
             gtk_label_set_text(GTK_LABEL(self->title), "Cassandra and ScyllaDB · Survey Office");
             self->message("Enter a CQL connection URI.");
+            self->announceDisconnected();
             self->controls();
         }), this);
+        attachSavedConnections("cql", {CqlWorkspace::splitPassword, CqlWorkspace::withPassword, CqlWorkspace::signsIn},
+            [this](const std::string& value) { connectAddress(value); }, [this] { return input(); }, connection, connection);
         auto tables = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         gtk_box_append(GTK_BOX(panel), tables);
         picker = gtk_drop_down_new(nullptr, nullptr);
@@ -369,7 +391,7 @@ public:
         exportCsv = button(tools, "Export CSV", G_CALLBACK(+[](CqlView* self) { self->exportResults(false); }), this);
         exportJson = button(tools, "Export JSON", G_CALLBACK(+[](CqlView* self) { self->exportResults(true); }), this);
         cancel = button(tools, "Cancel", G_CALLBACK(+[](CqlView* self) { g_cancellable_cancel(self->operation); }), this);
-        bindWorkspaceShortcuts(window, run, cancel);
+        bindWorkspaceShortcuts(panel, run, cancel);
         resultTitle = caption("Results");
         gtk_widget_add_css_class(resultTitle, "heading");
         gtk_box_append(GTK_BOX(panel), resultTitle);
@@ -389,14 +411,9 @@ public:
             }
             self->controls();
         }), this);
-        g_signal_connect_swapped(window, "close-request", G_CALLBACK(+[](CqlView* self) -> gboolean {
-            if (self->operation) g_cancellable_cancel(self->operation);
-            gtk_editable_set_text(GTK_EDITABLE(self->address), "");
-            return false;
-        }), this);
-        g_signal_connect_swapped(window, "show", G_CALLBACK(+[](CqlView* self) { self->controls(); }), this);
+        g_signal_connect_swapped(panel, "map", G_CALLBACK(+[](CqlView* self) { self->controls(); }), this);
         controls();
     }
 
-    void show() const { gtk_window_present(window); }
+    void show() { controls(); }
 };

@@ -233,9 +233,18 @@ public sealed partial class MainWindow
         address.PasswordChanged += (_, _) => UpdateControls();
         keyPattern.TextChanged += (_, _) => UpdateControls();
         fieldPattern.TextChanged += (_, _) => UpdateControls();
-        connectRedis.Click += async (_, _) => await Work("Opening Redis…", async token =>
+        SavedConnectionBar saved = null!;
+        saved = SavedConnections("redis", () => address.Password, async full =>
         {
-            var next = await RedisWorkspace.Connect(address.Password.Trim(), token);
+            address.Password = full; var before = redisSession;
+            await ConnectRedis();
+            return redisSession is not null && !ReferenceEquals(before, redisSession);
+        }, RedisWorkspace.SplitPassword, () => redisSession?.Target.Identity);
+        connectRedis.Click += async (_, _) => await ConnectRedis();
+        Task ConnectRedis() => Work("Opening Redis…", async token =>
+        {
+            var full = address.Password.Trim();
+            var next = await RedisWorkspace.Connect(full, token);
             try
             {
                 var pattern = RedisWorkspace.ScanPattern(keyPattern.Text);
@@ -249,6 +258,7 @@ public sealed partial class MainWindow
                 identity.Text = next.Target.Identity;
                 address.Password = "";
                 ShowKeys(page);
+                saved.Connected(full);
                 UpdateTitleConnection();
             }
             finally
@@ -265,6 +275,7 @@ public sealed partial class MainWindow
             ShowKeys(new RedisWorkspace.ScanPage<byte[]>([], "0", false));
             identity.Text = "Disconnected";
             notice.Text = "Enter a Redis connection URI.";
+            saved.Disconnected();
             UpdateTitleConnection();
             UpdateControls();
         };
@@ -318,7 +329,7 @@ public sealed partial class MainWindow
         return new ScrollViewer
         {
             Content = Stack(PageHeader(Display("Redis", 30), identity, Pill("Read-only", Tone.Good)),
-                Surface(Row(address, connectRedis, disconnectRedis, cancelRedis), 12), notice, workbench)
+                Surface(ScrollTools(Row(saved.Picker, address, connectRedis, disconnectRedis, cancelRedis, saved.Save, saved.Remove, saved.Badge)), 12), notice, workbench)
         };
     }
 }

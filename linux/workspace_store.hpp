@@ -7,7 +7,10 @@
 
 #include <glib.h>
 #include <glib/gstdio.h>
+#include <json-glib/json-glib.h>
 
+#include <algorithm>
+#include <array>
 #include <cerrno>
 #include <map>
 #include <memory>
@@ -67,6 +70,20 @@ struct SavedConnection {
     std::string displayName() const {
         return (favorite ? "★ " : "") + name + (production ? " · Production" : "");
     }
+};
+
+// A saved connection for one of the six non-PostgreSQL engines (docs/engine-connections.md).
+// The address never contains a password; secrets live in the keyring or in memory, keyed by id.
+struct EngineConnection {
+    std::string id, engine, name, address;
+    ProfilePasswordPolicy passwordPolicy = ProfilePasswordPolicy::ask;
+    bool favorite = false, production = false;
+    gint64 lastConnected = 0;  // Microseconds since the Unix epoch; 0 when it never connected.
+
+    bool operator==(const EngineConnection&) const = default;
+
+    static constexpr std::array<const char*, 6> engines{"mongodb", "redis", "sqlite", "mysql", "arango", "cql"};
+    static constexpr std::array<const char*, 3> policies{"ask", "session", "system"};
 };
 
 class SessionProfilePasswords {
@@ -191,15 +208,19 @@ class WorkspaceStore {
         return value;
     }
 
-    void save(GKeyFile* file, const std::string& key) const {
+    // Atomic, durable, owner-only write of one file in the settings directory.
+    void writeSettingsFile(const std::string& name, const char* data, gsize size) const {
         if (g_mkdir_with_parents(directory.c_str(), 0700) != 0)
             throw std::runtime_error(g_strerror(errno));
-        gsize size = 0;
-        String data(g_key_file_to_data(file, &size, nullptr), g_free);
         GError* error = nullptr;
         auto flags = static_cast<GFileSetContentsFlags>(G_FILE_SET_CONTENTS_CONSISTENT | G_FILE_SET_CONTENTS_DURABLE);
-        if (!g_file_set_contents_full((directory + "/" + key + ".ini").c_str(), data.get(),
-                size, flags, 0600, &error)) fail(error);
+        if (!g_file_set_contents_full((directory + "/" + name).c_str(), data, size, flags, 0600, &error)) fail(error);
+    }
+
+    void save(GKeyFile* file, const std::string& key) const {
+        gsize size = 0;
+        String data(g_key_file_to_data(file, &size, nullptr), g_free);
+        writeSettingsFile(key + ".ini", data.get(), size);
     }
 
     static std::string workspaceKey(const std::string& id) {
@@ -624,6 +645,118 @@ public:
         read("snippets", library.snippets);
         read("closed", library.closed);
         return library;
+    }
+
+    static constexpr const char* engineConnectionsFile = "engine-connections.json";
+
+    static std::string engineConnectionsJson(const std::vector<EngineConnection>& connections) {
+        std::unique_ptr<JsonBuilder, decltype(&g_object_unref)> builder(json_builder_new(), g_object_unref);
+        auto b = builder.get();
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "version");
+        json_builder_add_int_value(b, 1);
+        json_builder_set_member_name(b, "connections");
+        json_builder_begin_array(b);
+        for (const auto& item : connections) {
+            json_builder_begin_object(b);
+            auto string = [b](const char* name, const std::string& value) {
+                json_builder_set_member_name(b, name);
+                json_builder_add_string_value(b, value.c_str());
+            };
+            auto boolean = [b](const char* name, bool value) {
+                json_builder_set_member_name(b, name);
+                json_builder_add_boolean_value(b, value);
+            };
+            string("id", item.id);
+            string("engine", item.engine);
+            string("name", item.name);
+            string("address", item.address);
+            string("passwordPolicy", EngineConnection::policies.at(static_cast<size_t>(item.passwordPolicy)));
+            boolean("favorite", item.favorite);
+            boolean("production", item.production);
+            json_builder_set_member_name(b, "lastConnected");
+            std::unique_ptr<GDateTime, decltype(&g_date_time_unref)> time(item.lastConnected > 0 ?
+                g_date_time_new_from_unix_utc(item.lastConnected / G_USEC_PER_SEC) : nullptr, g_date_time_unref);
+            String text(time ? g_date_time_format_iso8601(time.get()) : nullptr, g_free);
+            if (text) json_builder_add_string_value(b, text.get());
+            else json_builder_add_null_value(b);
+            json_builder_end_object(b);
+        }
+        json_builder_end_array(b);
+        json_builder_end_object(b);
+        std::unique_ptr<JsonGenerator, decltype(&g_object_unref)> generator(json_generator_new(), g_object_unref);
+        std::unique_ptr<JsonNode, decltype(&json_node_unref)> root(json_builder_get_root(b), json_node_unref);
+        json_generator_set_root(generator.get(), root.get());
+        json_generator_set_pretty(generator.get(), true);
+        String text(json_generator_to_data(generator.get(), nullptr), g_free);
+        return std::string(text.get()) + "\n";
+    }
+
+    static std::vector<EngineConnection> parseEngineConnections(const std::string& text) {
+        std::unique_ptr<JsonParser, decltype(&g_object_unref)> parser(json_parser_new(), g_object_unref);
+        GError* error = nullptr;
+        if (!json_parser_load_from_data(parser.get(), text.data(), static_cast<gssize>(text.size()), &error)) fail(error);
+        auto root = json_parser_get_root(parser.get());
+        auto object = root && JSON_NODE_HOLDS_OBJECT(root) ? json_node_get_object(root) : nullptr;
+        auto listNode = object ? json_object_get_member(object, "connections") : nullptr;
+        if (!listNode || !JSON_NODE_HOLDS_ARRAY(listNode)) throw std::runtime_error("Invalid saved engine connections file.");
+        auto list = json_node_get_array(listNode);
+        std::vector<EngineConnection> result;
+        for (guint i = 0; i < json_array_get_length(list); ++i) {
+            auto node = json_array_get_element(list, i);
+            if (!JSON_NODE_HOLDS_OBJECT(node)) throw std::runtime_error("Invalid saved engine connection.");
+            auto item = json_node_get_object(node);
+            auto string = [item](const char* name) -> std::string {
+                auto member = json_object_get_member(item, name);
+                if (!member || json_node_get_value_type(member) != G_TYPE_STRING)
+                    throw std::runtime_error(std::string("A saved engine connection is missing ") + name + ".");
+                return json_node_get_string(member);
+            };
+            auto boolean = [item](const char* name) {
+                auto member = json_object_get_member(item, name);
+                return member && json_node_get_value_type(member) == G_TYPE_BOOLEAN && json_node_get_boolean(member);
+            };
+            EngineConnection connection;
+            connection.id = string("id");
+            if (!g_uuid_string_is_valid(connection.id.c_str())) throw std::runtime_error("Invalid engine connection ID.");
+            connection.engine = string("engine");
+            if (std::ranges::find(EngineConnection::engines, connection.engine) == EngineConnection::engines.end())
+                throw std::runtime_error("Unknown engine in saved connections: " + connection.engine);
+            connection.name = string("name");
+            connection.address = string("address");
+            const auto policy = std::ranges::find(EngineConnection::policies, string("passwordPolicy"));
+            if (policy == EngineConnection::policies.end()) throw std::runtime_error("Invalid saved password policy.");
+            connection.passwordPolicy = static_cast<ProfilePasswordPolicy>(policy - EngineConnection::policies.begin());
+            connection.favorite = boolean("favorite");
+            connection.production = boolean("production");
+            if (auto last = json_object_get_member(item, "lastConnected"); last && json_node_get_value_type(last) == G_TYPE_STRING) {
+                std::unique_ptr<GDateTime, decltype(&g_date_time_unref)> time(
+                    g_date_time_new_from_iso8601(json_node_get_string(last), nullptr), g_date_time_unref);
+                if (time) connection.lastConnected = g_date_time_to_unix(time.get()) * G_USEC_PER_SEC;
+            }
+            result.push_back(std::move(connection));
+        }
+        return result;
+    }
+
+    std::vector<EngineConnection> engineConnections() const {
+        gchar* contents = nullptr;
+        gsize size = 0;
+        GError* error = nullptr;
+        if (!g_file_get_contents((directory + "/" + engineConnectionsFile).c_str(), &contents, &size, &error)) {
+            if (g_error_matches(error, G_FILE_ERROR, G_FILE_ERROR_NOENT)) {
+                g_clear_error(&error);
+                return {};
+            }
+            fail(error);
+        }
+        String owned(contents, g_free);
+        return parseEngineConnections(std::string(contents, size));
+    }
+
+    void saveEngineConnections(const std::vector<EngineConnection>& connections) const {
+        const auto text = engineConnectionsJson(connections);
+        writeSettingsFile(engineConnectionsFile, text.data(), text.size());
     }
 
     void saveQueryLibrary(const QueryLibrary& library) const {

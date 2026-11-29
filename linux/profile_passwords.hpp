@@ -9,11 +9,11 @@
 #include <stdexcept>
 #include <string>
 
-class ProfilePasswords {
-    static inline const SecretSchema schema = {
-        "com.dbcowboy.App.postgresql", SECRET_SCHEMA_NONE,
-        {{"profile", SECRET_SCHEMA_ATTRIBUTE_STRING}, {nullptr, SECRET_SCHEMA_ATTRIBUTE_STRING}}
-    };
+// One libsecret schema with a single string attribute that holds the owner's id.
+class KeyringSecrets {
+    const SecretSchema& schema;
+    const char* attribute;
+    const char* itemLabel;
 
     static void check(GError* error) {
         if (!error) return;
@@ -22,25 +22,28 @@ class ProfilePasswords {
     }
 
 public:
-    static std::optional<std::string> read(const std::string& id) {
+    KeyringSecrets(const SecretSchema& schema, const char* attribute, const char* itemLabel)
+        : schema(schema), attribute(attribute), itemLabel(itemLabel) {}
+
+    std::optional<std::string> read(const std::string& id) const {
         GError* error = nullptr;
         std::unique_ptr<char, decltype(&secret_password_free)> value(
-            secret_password_lookup_sync(&schema, nullptr, &error, "profile", id.c_str(), nullptr), secret_password_free);
+            secret_password_lookup_sync(&schema, nullptr, &error, attribute, id.c_str(), nullptr), secret_password_free);
         check(error);
         return value ? std::optional<std::string>(value.get()) : std::nullopt;
     }
 
-    static void write(const std::string& id, const std::string& password) {
+    void write(const std::string& id, const std::string& password) const {
         GError* error = nullptr;
-        bool stored = secret_password_store_sync(&schema, SECRET_COLLECTION_DEFAULT, "DB Cowboy PostgreSQL password",
-            password.c_str(), nullptr, &error, "profile", id.c_str(), nullptr);
+        bool stored = secret_password_store_sync(&schema, SECRET_COLLECTION_DEFAULT, itemLabel,
+            password.c_str(), nullptr, &error, attribute, id.c_str(), nullptr);
         check(error);
         if (!stored) throw std::runtime_error("The desktop keyring did not save the password.");
     }
 
-    static void remove(const std::string& id) {
+    void remove(const std::string& id) const {
         std::unique_ptr<GHashTable, decltype(&g_hash_table_unref)> attributes(
-            secret_attributes_build(&schema, "profile", id.c_str(), nullptr), g_hash_table_unref);
+            secret_attributes_build(&schema, attribute, id.c_str(), nullptr), g_hash_table_unref);
         GError* error = nullptr;
         auto release = [](GList* list) { g_list_free_full(list, g_object_unref); };
         std::unique_ptr<GList, decltype(release)> items(secret_service_search_sync(nullptr, &schema, attributes.get(),
@@ -55,10 +58,38 @@ public:
             if (!removed) throw std::runtime_error("The desktop keyring did not remove the password.");
         }
     }
+};
+
+class ProfilePasswords {
+    static inline const SecretSchema schema = {
+        "com.dbcowboy.App.postgresql", SECRET_SCHEMA_NONE,
+        {{"profile", SECRET_SCHEMA_ATTRIBUTE_STRING}, {nullptr, SECRET_SCHEMA_ATTRIBUTE_STRING}}
+    };
+    static KeyringSecrets secrets() { return {schema, "profile", "DB Cowboy PostgreSQL password"}; }
+
+public:
+    static std::optional<std::string> read(const std::string& id) { return secrets().read(id); }
+    static void write(const std::string& id, const std::string& password) { secrets().write(id, password); }
+    static void remove(const std::string& id) { secrets().remove(id); }
 
     static bool saveProfiles(const WorkspaceStore& store, const std::vector<SavedConnection>& profiles,
                              const std::vector<std::pair<std::string, std::string>>& additions,
                              const std::vector<std::string>& retired) {
         return store.saveProfiles(profiles, additions, retired, write, remove);
     }
+};
+
+// Saved MongoDB, Redis, MySQL/MariaDB, ArangoDB and CQL connections with the "system" password policy,
+// keyed by the saved connection's id.
+class EngineConnectionPasswords {
+    static inline const SecretSchema schema = {
+        "com.dbcowboy.App.engine-connection", SECRET_SCHEMA_NONE,
+        {{"connection", SECRET_SCHEMA_ATTRIBUTE_STRING}, {nullptr, SECRET_SCHEMA_ATTRIBUTE_STRING}}
+    };
+    static KeyringSecrets secrets() { return {schema, "connection", "DB Cowboy saved connection password"}; }
+
+public:
+    static std::optional<std::string> read(const std::string& id) { return secrets().read(id); }
+    static void write(const std::string& id, const std::string& password) { secrets().write(id, password); }
+    static void remove(const std::string& id) { secrets().remove(id); }
 };

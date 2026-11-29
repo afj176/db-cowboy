@@ -1,5 +1,6 @@
 #pragma once
 
+#include "engine_page.hpp"
 #include "workspace_shortcut.hpp"
 
 #include "mongo_workspace.hpp"
@@ -9,7 +10,7 @@
 
 #include <functional>
 
-class MongoView {
+class MongoView : public EnginePage {
     struct Operation {
         std::function<void(GCancellable*)> work;
         std::function<void()> complete;
@@ -133,7 +134,7 @@ class MongoView {
         controls();
         gtk_label_set_text(GTK_LABEL(notice), message);
         g_application_hold(app);
-        auto task = g_task_new(window, operation.get(), +[](GObject*, GAsyncResult* result, gpointer data) {
+        auto task = g_task_new(pageRoot, operation.get(), +[](GObject*, GAsyncResult* result, gpointer data) {
             auto view = static_cast<MongoView*>(data);
             auto state = static_cast<Operation*>(g_task_get_task_data(G_TASK(result)));
             const bool cancelled = g_cancellable_is_cancelled(view->operation.get());
@@ -228,10 +229,10 @@ class MongoView {
         auto result = std::make_shared<Connection>();
         std::string address = gtk_editable_get_text(GTK_EDITABLE(endpoint));
         std::string name = gtk_editable_get_text(GTK_EDITABLE(database));
-        run("Connecting to MongoDB…", [result, address = std::move(address), name = std::move(name)](GCancellable* cancel) {
+        run("Connecting to MongoDB…", [result, address, name = std::move(name)](GCancellable* cancel) {
             result->session = std::make_shared<MongoWorkspace>(address, name);
             result->sources = result->session->refreshCollections(cancel);
-        }, [this, result] {
+        }, [this, result, address] {
             const bool switching = session != nullptr;
             session = result->session;
             gtk_editable_set_text(GTK_EDITABLE(endpoint), "");
@@ -242,6 +243,7 @@ class MongoView {
             if (switching) resetQueryDrafts();
             gtk_label_set_text(GTK_LABEL(notice), sources.empty() ? "No collections or views are visible to this MongoDB role." :
                 "Select a collection or view to preview documents.");
+            announceConnected(address, session->name());
         });
     }
 
@@ -526,7 +528,27 @@ public:
         return queryText() == "[]";
     }
 
-    MongoView(GtkWindow* window, GApplication* application) : window(window), app(application) {}
+    MongoView(GtkWindow* window, GApplication* application, EngineConnectionLibrary* library = nullptr)
+        : EnginePage(library), window(window), app(application) {}
+
+    // Leaving the page keeps the session, as closing the old window did; a running read is stopped first.
+    bool requestClose() {
+        if (!operation) {
+            gtk_editable_set_text(GTK_EDITABLE(endpoint), "");
+            return true;
+        }
+        g_cancellable_cancel(operation.get());
+        gtk_label_set_text(GTK_LABEL(notice), "Stopping MongoDB preview. Leave again when it finishes.");
+        controls();
+        return false;
+    }
+
+    void connectAddress(const std::string& address) {
+        if (operation) return;
+        gtk_editable_set_text(GTK_EDITABLE(endpoint), address.c_str());
+        gtk_editable_set_text(GTK_EDITABLE(database), "");
+        connectToMongo();
+    }
 
     void show() {
         auto root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
@@ -559,10 +581,14 @@ public:
             view->resetQueryDrafts();
             gtk_label_set_text(GTK_LABEL(view->state), "Disconnected · Read-only");
             gtk_label_set_text(GTK_LABEL(view->notice), "Enter a MongoDB connection URI.");
+            view->announceDisconnected();
             view->controls();
         }), this);
         gtk_widget_add_css_class(connect, "suggested-action");
         gtk_box_append(GTK_BOX(root), connection);
+        attachSavedConnections("mongodb", {MongoWorkspace::splitPassword, MongoWorkspace::withPassword, MongoWorkspace::signsIn},
+            [this](const std::string& address) { connectAddress(address); },
+            [this] { return std::string(gtk_editable_get_text(GTK_EDITABLE(endpoint))); }, connection, header);
         notice = label("Enter a MongoDB connection URI.");
         gtk_label_set_wrap(GTK_LABEL(notice), true);
         gtk_box_append(GTK_BOX(root), notice);
@@ -570,7 +596,11 @@ public:
         auto content = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
         gtk_paned_set_position(GTK_PANED(content), 245);
         auto explorer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-        gtk_box_append(GTK_BOX(explorer), label("Collection explorer"));
+        {
+            auto section = label("Collection explorer");
+            gtk_widget_add_css_class(section, "survey-caps");
+            gtk_box_append(GTK_BOX(explorer), section);
+        }
         objectSearch = gtk_search_entry_new();
         g_object_set(objectSearch, "placeholder-text", "Find object…", nullptr);
         gtk_box_append(GTK_BOX(explorer), objectSearch);
@@ -727,20 +757,8 @@ public:
         g_signal_connect_swapped(documents, "row-selected", G_CALLBACK(+[](MongoView* view, GtkListBoxRow*) {
             view->showDetails();
         }), this);
-        g_signal_connect(window, "close-request", G_CALLBACK(+[](GtkWindow*, gpointer data) -> gboolean {
-            auto view = static_cast<MongoView*>(data);
-            if (!view->operation) {
-                gtk_editable_set_text(GTK_EDITABLE(view->endpoint), "");
-                return false;
-            }
-            g_cancellable_cancel(view->operation.get());
-            gtk_label_set_text(GTK_LABEL(view->notice), "Stopping MongoDB preview. Close again when it finishes.");
-            view->controls();
-            return true;
-        }), this);
-        gtk_window_set_child(window, root);
-        bindWorkspaceShortcuts(window, execute, cancel);
+        pageRoot = root;
+        bindWorkspaceShortcuts(root, execute, cancel);
         controls();
-        gtk_window_present(window);
     }
 };

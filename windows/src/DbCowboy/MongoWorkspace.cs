@@ -24,17 +24,28 @@ internal sealed class MongoWorkspace : IDisposable
     public sealed record Source(string Name, bool IsView);
     public string DatabaseName => database.DatabaseNamespace.DatabaseName;
 
-    public MongoWorkspace(string uri, string databaseName)
+    static MongoUrl Parse(string uri)
     {
         if (!uri.StartsWith("mongodb://", StringComparison.OrdinalIgnoreCase) &&
             !uri.StartsWith("mongodb+srv://", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("Enter a mongodb:// or mongodb+srv:// connection URI.");
-        MongoUrl url;
-        try { url = new MongoUrl(uri); }
+        try { return new MongoUrl(uri); }
         catch (Exception error) when (error is ArgumentException or FormatException or MongoConfigurationException)
         {
             throw new ArgumentException("Check the MongoDB URI and connection options.");
         }
+    }
+
+    /// <summary>The address to save, checked by the driver's URI parser, and the password it carried.</summary>
+    internal static (string Address, string Password) SplitPassword(string uri)
+    {
+        uri = uri.Trim();
+        return (EngineAddress.WithoutPassword(uri), Parse(uri).Password ?? "");
+    }
+
+    public MongoWorkspace(string uri, string databaseName)
+    {
+        var url = Parse(uri);
         databaseName = databaseName.Trim();
         if (databaseName.Length == 0) databaseName = url.DatabaseName ?? "";
         if (databaseName.Length == 0) throw new ArgumentException("Choose a database or include one in the URI.");

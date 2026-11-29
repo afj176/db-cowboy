@@ -16,6 +16,7 @@ struct SqliteView: View {
     @Binding private var paging: Bool
     @Binding private var operation: Task<Void, Never>?
     private let startup: EngineStartupProbe?
+    private let close: (() -> Void)?
 
     struct WorkspaceState {
         var session: SqliteWorkspace?
@@ -31,8 +32,9 @@ struct SqliteView: View {
         var operation: Task<Void, Never>?
     }
 
-    init(state: Binding<WorkspaceState>, startup: EngineStartupProbe? = nil) {
+    init(state: Binding<WorkspaceState>, startup: EngineStartupProbe? = nil, close: (() -> Void)? = nil) {
         self.startup = startup
+        self.close = close
         _session = state.session
         _overview = state.overview
         _selected = state.selected
@@ -64,8 +66,10 @@ struct SqliteView: View {
                     }
                 }
                 Spacer()
+                EngineConnectionMenu(engine: .sqlite, draft: "", connected: session != nil, busy: operation != nil,
+                                     report: { status = $0 }, open: { open(URL(fileURLWithPath: $0)) })
                 Label("Read only", systemImage: "lock").font(.callout.weight(.semibold))
-                Button("Done") { operation?.cancel(); dismiss() }
+                Button("Done") { operation?.cancel(); if let close { close() } else { dismiss() } }
                     .keyboardShortcut(operation == nil ? .cancelAction : nil)
             }.padding(16)
             Divider()
@@ -183,6 +187,7 @@ struct SqliteView: View {
             return (next, try next.discover())
         }) {
             session = $0.0
+            EngineConnectionLibrary.shared.recordConnected(.sqlite, address: file.path)
             selected = nil
             sql = ""
             showSchema($0.1)

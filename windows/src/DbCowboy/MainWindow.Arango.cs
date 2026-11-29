@@ -250,9 +250,18 @@ public sealed partial class MainWindow
         address.PasswordChanged += (_, _) => UpdateControls();
         field.TextChanged += (_, _) => UpdateControls();
         filter.TextChanged += (_, _) => UpdateControls();
-        connect.Click += async (_, _) => await Work("Opening ArangoDB…", async token =>
+        SavedConnectionBar saved = null!;
+        saved = SavedConnections("arango", () => address.Password, async full =>
         {
-            var session = new ArangoWorkspace(address.Password.Trim());
+            address.Password = full; var before = arangoSession;
+            await ConnectArango();
+            return arangoSession is not null && !ReferenceEquals(before, arangoSession);
+        }, ArangoWorkspace.SplitPassword, () => arangoSession?.Identity);
+        connect.Click += async (_, _) => await ConnectArango();
+        Task ConnectArango() => Work("Opening ArangoDB…", async token =>
+        {
+            var full = address.Password.Trim();
+            var session = new ArangoWorkspace(full);
             var items = await session.Collections(token);
             token.ThrowIfCancellationRequested();
             arangoSession = session;
@@ -260,6 +269,7 @@ public sealed partial class MainWindow
             identity.Text = session.Identity;
             graphs.ItemsSource = null;
             SetCollections(items);
+            saved.Connected(full);
             UpdateTitleConnection();
         });
         disconnect.Click += (_, _) =>
@@ -270,6 +280,7 @@ public sealed partial class MainWindow
             graphs.ItemsSource = null;
             identity.Text = "Disconnected";
             statusLine.Text = "Enter an ArangoDB connection URI.";
+            saved.Disconnected();
             UpdateTitleConnection();
             UpdateControls();
         };
@@ -340,7 +351,7 @@ public sealed partial class MainWindow
         return new ScrollViewer
         {
             Content = Stack(PageHeader(Display("ArangoDB", 30), identity, Pill("Read-only", Tone.Good)),
-                Surface(Row(address, connect, disconnect, cancel), 12), statusLine, workbench)
+                Surface(ScrollTools(Row(saved.Picker, address, connect, disconnect, cancel, saved.Save, saved.Remove, saved.Badge)), 12), statusLine, workbench)
         };
     }
 }

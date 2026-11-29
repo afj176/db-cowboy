@@ -41,6 +41,13 @@ internal sealed class CqlWorkspace
             !uri.IsLoopback || uri.Query == "?tls=verify-full", uri.Scheme == "scylla" ? "ScyllaDB" : "Cassandra");
     }
 
+    /// <summary>The address to save, checked by <see cref="Parse"/>, and the password it carried.</summary>
+    internal static (string Address, string Password) SplitPassword(string address)
+    {
+        address = address.Trim();
+        return (EngineAddress.WithoutPassword(address), Parse(address).Password);
+    }
+
     async Task<T> Read<T>(Func<ISession, Task<T>> operation, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();

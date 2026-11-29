@@ -51,6 +51,22 @@ Require(groups.Select(group => group.Label).SequenceEqual(["shipment:*", "0xFF:*
     "Grouping must retain raw keys and separate byte-distinct prefixes with the same displayed name.");
 
 var fixture = Environment.GetEnvironmentVariable("DBCOWBOY_TEST_REDIS_URI");
+// Saved connections: the address keeps everything but the password, and the password goes back in unchanged.
+foreach (var (full, saved, secret) in new[]
+{
+    ("redis://:secret@127.0.0.1:6379/0", "redis://127.0.0.1:6379/0", "secret"),
+    ("rediss://cowboy:p%40ss%3Aw%2Frd@cache.example.org:6380/2", "rediss://cowboy@cache.example.org:6380/2", "p@ss:w/rd"),
+    ("redis://127.0.0.1", "redis://127.0.0.1", "")
+})
+{
+    var (address, password) = RedisWorkspace.SplitPassword(full);
+    Require(address == saved && password == secret &&
+        RedisWorkspace.Parse(EngineAddress.WithPassword(address, password)) == RedisWorkspace.Parse(full),
+        $"A saved Redis address must drop only the password: {address}");
+}
+Require(RedisWorkspace.Parse(RedisWorkspace.SplitPassword("redis://:secret@127.0.0.1/1").Address).Password is null,
+    "A saved Redis address without a user must parse with no password.");
+
 if (fixture is null)
 {
     Require(args.Contains("--parser-only"), "Set DBCOWBOY_TEST_REDIS_URI or pass --parser-only.");

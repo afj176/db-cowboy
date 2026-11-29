@@ -24,6 +24,19 @@ foreach (var sql in new[] { "INSERT INTO shipments (depot,sequence) VALUES ('a',
 }
 
 var address = Environment.GetEnvironmentVariable("DBCOWBOY_TEST_CQL_URI");
+// Saved connections: the address keeps everything but the password, and the password goes back in unchanged.
+foreach (var (full, saved, secret) in new[]
+{
+    ("scylla://cowboy:p%40ss%3Aw%2Frd@db.example.org:9142/fleet?tls=verify-full", "scylla://cowboy@db.example.org:9142/fleet?tls=verify-full", "p@ss:w/rd"),
+    ("cassandra://127.0.0.1/fleet", "cassandra://127.0.0.1/fleet", "")
+})
+{
+    var (stored, password) = CqlWorkspace.SplitPassword(full);
+    Require(stored == saved && password == secret && CqlWorkspace.Parse(stored).Password == "" &&
+        CqlWorkspace.Parse(EngineAddress.WithPassword(stored, password)) == CqlWorkspace.Parse(full),
+        $"A saved CQL address must drop only the password: {stored}");
+}
+
 if (address is null)
 {
     Require(args.Contains("--parser-only"), "Set DBCOWBOY_TEST_CQL_URI or pass --parser-only.");

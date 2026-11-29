@@ -1,4 +1,6 @@
 #pragma once
+
+#include "engine_uri.hpp"
 #include "system_ca.hpp"
 
 #include "database.hpp"
@@ -191,6 +193,16 @@ public:
         tls = !local || option == "tls=verify-full";
         engine = scheme == "scylla" ? "ScyllaDB" : "Cassandra";
     }
+
+    // Saved connections (docs/engine-connections.md): split with this class's own URI parser.
+    static SplitAddress splitPassword(const std::string& address) {
+        const CqlWorkspace parsed(address);
+        return EngineUri::split(address);
+    }
+    static std::string withPassword(const std::string& address, const std::string& password) {
+        return EngineUri::withPassword(address, password);
+    }
+    static bool signsIn(const std::string& address) { return EngineUri::signsIn(address); }
 
     static void validate(std::string_view query) {
         const auto invalid = [] { throw std::runtime_error("Run one read-only CQL SELECT statement."); };

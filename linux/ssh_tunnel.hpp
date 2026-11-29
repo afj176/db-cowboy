@@ -162,16 +162,19 @@ class SshTunnel {
         if (secret.size() > 4000 || secret.find_first_of("\r\n") != std::string::npos || secret.find('\0') != std::string::npos)
             throw std::runtime_error("The SSH secret must be a single line.");
         if (settings.keyFile.empty() && secret.empty()) throw std::runtime_error("Enter an SSH password or select a private key.");
-        if (settings.hostKey.size() > 4096 || (!settings.hostKey.empty() &&
-            (!settings.hostKey.starts_with("dbcowboy ") || settings.hostKey.find_first_of("\r\n") != std::string::npos ||
-             settings.hostKey.find('\0') != std::string::npos)))
+        // The host key is settled before this point (ssh_host_keys.hpp): from the profile, from the user's
+        // ~/.ssh/known_hosts, or from the user's confirmation. OpenSSH never decides trust on its own.
+        if (settings.hostKey.empty())
+            throw std::runtime_error("Verify the SSH server's host key before connecting.");
+        if (settings.hostKey.size() > 4096 || !settings.hostKey.starts_with("dbcowboy ") ||
+            settings.hostKey.find_first_of("\r\n") != std::string::npos || settings.hostKey.find('\0') != std::string::npos)
             throw std::runtime_error("The recorded SSH host key is invalid. Review the saved tunnel settings.");
         char pattern[] = "/tmp/dbcowboy-ssh-XXXXXX";
         auto path = mkdtemp(pattern);
         if (!path) throw std::runtime_error("Could not create a private SSH session directory.");
         directory = path;
         const auto known = directory / "known_hosts", log = directory / "ssh.log", control = directory / "control";
-        writeFile(known, settings.hostKey.empty() ? "" : settings.hostKey + "\n");
+        writeFile(known, settings.hostKey + "\n");
 
         auto askpass = secret.empty() ? std::filesystem::path{} : directory / "askpass";
         auto fifo = directory / "secret";
@@ -190,12 +193,11 @@ class SshTunnel {
 
         const std::vector<std::string> base = {"-F", "/dev/null", "-S", control.string(), "-p", std::to_string(settings.port), "-l", settings.user};
         auto args = base;
-        auto trust = settings.hostKey.empty() ? "StrictHostKeyChecking=accept-new" : "StrictHostKeyChecking=yes";
         args.insert(args.end(), {"-N", "-M", "-T", "-o", "ControlPersist=no", "-o", "ExitOnForwardFailure=yes",
             "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=20", "-o", "ServerAliveCountMax=2",
             "-o", "ForwardAgent=no", "-o", "UpdateHostKeys=no", "-o", "HashKnownHosts=no", "-o", "CheckHostIP=no",
             "-o", "HostKeyAlias=dbcowboy", "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UserKnownHostsFile=" + known.string(),
-            "-o", trust, "-o", "NumberOfPasswordPrompts=1", "-o", secret.empty() ? "BatchMode=yes" : "BatchMode=no"});
+            "-o", "StrictHostKeyChecking=yes", "-o", "NumberOfPasswordPrompts=1", "-o", secret.empty() ? "BatchMode=yes" : "BatchMode=no"});
         if (settings.keyFile.empty()) {
             args.insert(args.end(), {"-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password,keyboard-interactive"});
         } else {

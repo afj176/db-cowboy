@@ -143,9 +143,24 @@ public sealed partial class MainWindow
         void RenderRecent()
         {
             recentConnections.Children.Clear();
-            foreach (var profile in profiles.Where(p => p.LastConnected != null).OrderByDescending(p => p.LastConnected).Take(4))
-                recentConnections.Children.Add(RowButton(profile.Name + (profile.Production ? "  ·  production" : ""), $"{profile.Endpoint} · last opened {profile.LastConnected!.Value.LocalDateTime:g}", async () => await ConnectProfile(profile), "Connect to " + profile.Name));
-            if (recentConnections.Children.Count == 0) recentConnections.Children.Add(Muted(profiles.Count == 0 ? "No saved connections yet." : "Connections you open will appear here.", 13));
+            // PostgreSQL profiles and the other engines' saved connections, most recent first, each labelled with its engine.
+            var recentPostgres = profiles.Where(p => p.LastConnected != null).Select(profile => (At: profile.LastConnected!.Value,
+                Row: RowButton(profile.Name + (profile.Production ? "  ·  production" : ""), $"PostgreSQL · {profile.Endpoint} · last opened {profile.LastConnected!.Value.LocalDateTime:g}", async () => await ConnectProfile(profile), "Connect to " + profile.Name)));
+            var recentEngines = EngineConnections.Recent(engineConnections).Select(saved => (At: saved.LastConnected!.Value,
+                Row: RowButton(saved.Name + (saved.Production ? "  ·  production" : ""), $"{EngineConnections.Label(saved.Engine)} · {saved.Address} · last opened {saved.LastConnected!.Value.LocalDateTime:g}", async () =>
+                {
+                    Navigate(EngineRoute(saved.Engine));
+                    if (openEngineConnection.TryGetValue(saved.Engine, out var open)) await open(saved);
+                }, $"Open {saved.Name} in {EngineConnections.Label(saved.Engine)}")));
+            foreach (var (_, row) in recentPostgres.Concat(recentEngines).OrderByDescending(item => item.At).Take(6))
+                recentConnections.Children.Add(row);
+            if (recentConnections.Children.Count == 0)
+            {
+                bool none = profiles.Count == 0 && engineConnections.Count == 0;
+                var empty = Row(Mascot(none ? "07-empty-search" : "02-choose-engine", 44), Muted(none ? "No saved connections yet." : "Connections you open will appear here.", 13));
+                ((FrameworkElement)empty.Children[1]).VerticalAlignment = VerticalAlignment.Center;
+                recentConnections.Children.Add(empty);
+            }
             recentQueries.Children.Clear();
             var profileId = db?.Profile.Id;
             foreach (var entry in history.Where(entry => entry.MatchesScope(profileId)).OrderByDescending(q => q.At).Take(5))

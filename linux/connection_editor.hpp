@@ -360,7 +360,7 @@ public:
         sshKey = entry("Absolute private key path (optional)", initialSsh.keyFile);
         sshSecret = field("SSH password or passphrase", gtk_password_entry_new());
         sshRemember = check("Remember SSH secret in desktop keyring", initialSsh.rememberSecret);
-        sshTrust = check("Reset recorded SSH host key", false);
+        sshTrust = check("Reset recorded host key", false);
         gtk_widget_set_sensitive(sshTrust, !initialSsh.hostKey.empty());
         form = gtk_grid_new();
         gtk_grid_set_row_spacing(GTK_GRID(form), 7);

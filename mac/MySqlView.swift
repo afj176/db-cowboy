@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 struct MySqlView: View {
     private let startup: EngineStartupProbe?
+    private let close: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
     @State private var endpoint = ""
     @State private var editingConnection = false
@@ -39,8 +40,9 @@ struct MySqlView: View {
         var operation: Task<Void, Never>?
     }
 
-    init(state: Binding<WorkspaceState>, startup: EngineStartupProbe? = nil) {
+    init(state: Binding<WorkspaceState>, startup: EngineStartupProbe? = nil, close: (() -> Void)? = nil) {
         self.startup = startup
+        self.close = close
         _session = state.session
         _overview = state.overview
         _selected = state.selected
@@ -70,8 +72,10 @@ struct MySqlView: View {
                     Text(session?.identity ?? "Survey Office").foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer()
+                EngineConnectionMenu(engine: .mysql, draft: endpoint, connected: session != nil, busy: operation != nil,
+                                     report: { status = $0 }, open: { endpoint = $0; connect() })
                 Label("Read only", systemImage: "lock").font(.callout.weight(.semibold))
-                Button("Done") { operation?.cancel(); dismiss() }
+                Button("Done") { operation?.cancel(); if let close { close() } else { dismiss() } }
                     .keyboardShortcut(operation == nil ? .cancelAction : nil)
             }.padding(16)
             Divider()
@@ -215,6 +219,7 @@ struct MySqlView: View {
             return (session, try session.discover())
         }) { result in
             session = result.0
+            EngineConnectionLibrary.shared.recordConnected(.mysql, address: address)
             endpoint = ""
             editingConnection = false
             sql = ""

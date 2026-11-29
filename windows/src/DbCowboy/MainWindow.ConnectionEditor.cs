@@ -141,9 +141,9 @@ public sealed partial class MainWindow
         var sshSecretRow = new Grid { ColumnSpacing = 8 };
         sshSecretRow.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); sshSecretRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); sshSecretRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         sshSecretRow.Children.Add(sshPassword); Grid.SetColumn(sshKeyButton, 1); sshSecretRow.Children.Add(sshKeyButton); Grid.SetColumn(sshKeyClear, 2); sshSecretRow.Children.Add(sshKeyClear);
-        string hostKey = p.SshHostKey, hostKeyHost = p.SshHost; int hostKeyPort = p.SshPort;
+        string hostKey = p.SshHostKey, hostKeyHost = p.SshHost; int hostKeyPort = p.SshPort; bool connectAfterTrust = false;
         var hostKeyNote = Muted("", 12); hostKeyNote.IsTextSelectionEnabled = true;
-        var forgetHostKey = new HyperlinkButton { Content = "Forget host key", Padding = new Thickness(0), FontSize = 12 };
+        var forgetHostKey = new HyperlinkButton { Content = "Reset recorded host key", Padding = new Thickness(0), FontSize = 12 };
         var sshNote = Muted("The database host and port above are looked up from the SSH server. The SSH password or passphrase is saved for this Windows account.", 12);
 
         // ---- Rows and groups ---------------------------------------------------------------------------
@@ -325,7 +325,7 @@ public sealed partial class MainWindow
             sshKeyClear.Visibility = sshKeyFile.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
             ((TextBlock)((Grid)sshSecretFormRow).Children[0]).Text = sshKeyFile.Length > 0 ? "Passphrase" : "Password";
             string recorded = Draft().SshHostKey;
-            hostKeyNote.Text = recorded.Length > 0 ? "Host key " + recorded : "The server's host key is recorded on the first connection.";
+            hostKeyNote.Text = recorded.Length > 0 ? "Host key " + recorded : "On the first connection you confirm the server's host key, unless your known_hosts already lists it.";
             forgetHostKey.Visibility = recorded.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         }
 
@@ -391,9 +391,23 @@ public sealed partial class MainWindow
                 case "host": hostError(failed?.Detail); host.Focus(FocusState.Programmatic); break;
                 case "port": hostError(failed?.Detail); port.Focus(FocusState.Programmatic); break;
                 case "ssh":
-                    if (result.Raw.Contains(nameof(SshHostKeyChangedException))) fixes.Children.Add(Button("Forget host key", (_, _) => { hostKey = ""; Changed(); }));
+                    if (result.Raw.Contains(nameof(SshHostKeyChangedException))) fixes.Children.Add(Button("Reset recorded host key", (_, _) => { hostKey = ""; Changed(); }));
                     else sshHost.Focus(FocusState.Programmatic);
                     break;
+                case "hostkey":
+                    // The handshake stopped before anything was sent. Only a confirmed key is recorded, and then the
+                    // same check runs again with that key required.
+                    var fingerprint = Muted(result.Advice[(result.Advice.LastIndexOf('\n') + 1)..], 13);
+                    fingerprint.FontFamily = new FontFamily("Consolas"); fingerprint.IsTextSelectionEnabled = true;
+                    advice.Text = result.Advice[..result.Advice.LastIndexOf('\n')];
+                    fixes.Children.Add(fingerprint);
+                    fixes.Children.Add(Button("Trust and connect", async (_, _) =>
+                    {
+                        hostKey = result.HostKey; hostKeyHost = sshHost.Text.Trim(); hostKeyPort = PortOf(sshPort, 22); RefreshSsh();
+                        if (await RunCheck() && connectAfterTrust) { outcome = EditorOutcome.Connect; dialog.Hide(); }
+                    }, true));
+                    fixes.Children.Add(Button("Cancel", (_, _) => Changed()));
+                    return;
             }
             fixes.Children.Add(Button("Copy diagnostic summary", (_, _) => CopyDiagnostic(result.DiagnosticSummary, "Diagnostic summary copied")));
             fixes.Children.Add(Button("Copy technical details", (_, _) =>
@@ -426,7 +440,7 @@ public sealed partial class MainWindow
             {
                 var result = await ConnectionCheck.Run(candidate, password.Password, RenderSteps, checking.Token);
                 // Trust on first use: a key seen now is kept with the connection when it is saved.
-                if (result.HostKey.Length > 0 && candidate.SshHostKey.Length == 0) { hostKey = result.HostKey; hostKeyHost = candidate.SshHost; hostKeyPort = candidate.SshPort; RefreshSsh(); }
+                if (result.HostKey.Length > 0 && candidate.SshHostKey.Length == 0 && result.Fix != "hostkey") { hostKey = result.HostKey; hostKeyHost = candidate.SshHost; hostKeyPort = candidate.SshPort; RefreshSsh(); }
                 ShowResult(result);
                 return result.Ok;
             }
@@ -445,8 +459,8 @@ public sealed partial class MainWindow
         // ---- Wiring ------------------------------------------------------------------------------------
         copyUrl.Click += (_, _) => CopyUrl();
         saveButton = Button(isNew ? "Save" : "Save changes", (_, _) => { if (!Validate()) return; outcome = EditorOutcome.Save; dialog.Hide(); });
-        testButton = Button("Test", async (_, _) => await RunCheck());
-        connectButton = Button("Connect", async (_, _) => { if (await RunCheck()) { outcome = EditorOutcome.Connect; dialog.Hide(); } }, true);
+        testButton = Button("Test", async (_, _) => { connectAfterTrust = false; await RunCheck(); });
+        connectButton = Button("Connect", async (_, _) => { connectAfterTrust = true; if (await RunCheck()) { outcome = EditorOutcome.Connect; dialog.Hide(); } }, true);
         ToolTipService.SetToolTip(saveButton, "Save without connecting"); ToolTipService.SetToolTip(testButton, "Check the connection without saving"); ToolTipService.SetToolTip(connectButton, "Check, save and open this connection");
 
         for (int i = 0; i < artTiles.Length; i++)

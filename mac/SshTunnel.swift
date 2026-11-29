@@ -19,6 +19,12 @@ struct SshSettings: Codable, Equatable, Sendable {
     }
 }
 
+struct SshHostKey: Sendable {
+    let line: String
+    let fingerprint: String
+    let known: Bool
+}
+
 final class SshTunnel: @unchecked Sendable {
     private final class Child {
         private var pid: pid_t = -1
@@ -156,8 +162,9 @@ final class SshTunnel: @unchecked Sendable {
               (1...65535).contains(settings.port), (1...65535).contains(targetPort) else {
             throw DatabaseError(message: "Enter a valid SSH host, SSH user, and TCP database endpoint.")
         }
-        guard !settings.keyFile.utf8.contains(0), settings.keyFile.isEmpty || settings.keyFile.hasPrefix("/") else {
-            throw DatabaseError(message: "Enter an absolute path to the SSH private key.")
+        guard !settings.keyFile.utf8.contains(0), !settings.keyFile.contains("%"),
+              settings.keyFile.isEmpty || settings.keyFile.hasPrefix("/") else {
+            throw DatabaseError(message: "Enter an absolute path to the SSH private key without % characters.")
         }
         guard secret.utf8.count <= 4000, !secret.utf8.contains(where: { [0, 10, 13].contains($0) }) else {
             throw DatabaseError(message: "The SSH secret must be a single line.")
@@ -165,8 +172,11 @@ final class SshTunnel: @unchecked Sendable {
         guard !settings.keyFile.isEmpty || !secret.isEmpty else {
             throw DatabaseError(message: "Enter an SSH password or select a private key.")
         }
-        guard settings.hostKey.utf8.count <= 4096, settings.hostKey.isEmpty ||
-              (settings.hostKey.hasPrefix("dbcowboy ") && !settings.hostKey.utf8.contains(where: { [0, 10, 13].contains($0) })) else {
+        guard !settings.hostKey.isEmpty else {
+            throw DatabaseError(message: "Verify the SSH server's host key before connecting.")
+        }
+        guard settings.hostKey.utf8.count <= 4096, settings.hostKey.hasPrefix("dbcowboy "),
+              !settings.hostKey.utf8.contains(where: { [0, 10, 13].contains($0) }) else {
             throw DatabaseError(message: "The recorded SSH host key is invalid.")
         }
         let known = directory + "/known_hosts", control = directory + "/control", log = directory + "/ssh.log"
@@ -182,7 +192,7 @@ final class SshTunnel: @unchecked Sendable {
             if writer >= 0 { close(writer) }
         }
         if !secret.isEmpty {
-            let helper = "#!/bin/sh\nIFS= read -r answer < \"$DBCOWBOY_SSH_FIFO\" || exit 1\nprintf '%s\\n' \"$answer\"\n"
+            let helper = "#!/bin/sh\nIFS= read -r answer < \"$DBCOWBOY_SSH_FIFO\" || exit 1\nrm -f \"$DBCOWBOY_SSH_FIFO\"\nprintf '%s\\n' \"$answer\"\n"
             guard files.createFile(atPath: askpass, contents: Data(helper.utf8), attributes: [.posixPermissions: 0o700]),
                   mkfifo(fifo, 0o600) == 0 else {
                 throw DatabaseError(message: "Could not prepare the private SSH password prompt.")
@@ -200,7 +210,7 @@ final class SshTunnel: @unchecked Sendable {
             "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=20", "-o", "ServerAliveCountMax=2",
             "-o", "ForwardAgent=no", "-o", "UpdateHostKeys=no", "-o", "HashKnownHosts=no", "-o", "CheckHostIP=no",
             "-o", "HostKeyAlias=dbcowboy", "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UserKnownHostsFile=\(known)",
-            "-o", settings.hostKey.isEmpty ? "StrictHostKeyChecking=accept-new" : "StrictHostKeyChecking=yes",
+            "-o", "StrictHostKeyChecking=yes",
             "-o", "NumberOfPasswordPrompts=1", "-o", secret.isEmpty ? "BatchMode=yes" : "BatchMode=no"]
         if settings.keyFile.isEmpty {
             args += ["-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password,keyboard-interactive"]
@@ -219,7 +229,7 @@ final class SshTunnel: @unchecked Sendable {
         }
         if !secret.isEmpty {
             try files.removeItem(atPath: askpass)
-            try files.removeItem(atPath: fifo)
+            try? files.removeItem(atPath: fifo)
         }
         recordedKey = readFile(known, limit: 4097).split(separator: "\n").first.map(String.init) ?? ""
         guard recordedKey.hasPrefix("dbcowboy ") else {
@@ -236,6 +246,77 @@ final class SshTunnel: @unchecked Sendable {
             if !request.running() && request.succeeded { port = candidate; return }
         }
         throw DatabaseError(message: "OpenSSH could not start a PostgreSQL loopback forward. " + readFile(log, limit: 4096))
+    }
+
+    /// Finds the key to pin for a bastion without authenticating: the user's own known_hosts first,
+    /// then ssh-keyscan. `known` is true when the key came from known_hosts and needs no confirmation.
+    static func resolveHostKey(_ settings: SshSettings) throws -> SshHostKey {
+        guard addressToken(settings.host), (1...65535).contains(settings.port) else {
+            throw DatabaseError(message: "Enter a valid SSH host and port.")
+        }
+        let name = settings.port == 22 ? settings.host : "[\(settings.host)]:\(settings.port)"
+        let userKnown = NSHomeDirectory() + "/.ssh/known_hosts"
+        if FileManager.default.fileExists(atPath: userKnown) {
+            let found = runTool("/usr/bin/ssh-keygen", ["-F", name, "-f", userKnown])
+            if found.status == 0, !found.output.contains("@revoked"), let key = preferredKey(found.output) {
+                return SshHostKey(line: "dbcowboy \(key.type) \(key.key)", fingerprint: "", known: true)
+            }
+        }
+        let scanned = runTool("/usr/bin/ssh-keyscan",
+                              ["-T", "8", "-p", String(settings.port), "-t", "ed25519,ecdsa,rsa", settings.host])
+        guard let key = preferredKey(scanned.output) else {
+            throw DatabaseError(message: "Could not read the SSH server's host key from \(settings.host):\(settings.port).")
+        }
+        let listed = runTool("/usr/bin/ssh-keygen", ["-l", "-E", "sha256", "-f", "-"], input: "\(key.type) \(key.key)\n")
+        let fields = listed.output.split(whereSeparator: { $0 == " " || $0 == "\n" }).map(String.init)
+        guard listed.status == 0, let fingerprint = fields.first(where: { $0.hasPrefix("SHA256:") }) else {
+            throw DatabaseError(message: "Could not compute the SSH server's host key fingerprint.")
+        }
+        let kind = fields.last.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "()")) } ?? key.type
+        return SshHostKey(line: "dbcowboy \(key.type) \(key.key)", fingerprint: "\(kind) \(fingerprint)", known: false)
+    }
+
+    private static func preferredKey(_ output: String) -> (type: String, key: String)? {
+        let typeCharacters = Array("abcdefghijklmnopqrstuvwxyz0123456789@.-".utf8)
+        let keyCharacters = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=".utf8)
+        func rank(_ type: String) -> Int {
+            if type == "ssh-ed25519" { return 0 }
+            if type.hasPrefix("ecdsa-sha2-") { return 1 }
+            if type == "ssh-rsa" { return 2 }
+            return 3
+        }
+        var best: (type: String, key: String)?
+        for line in output.split(separator: "\n") {
+            let fields = line.split(separator: " ").map(String.init)
+            guard fields.count >= 3, !fields[0].hasPrefix("#"), !fields[0].hasPrefix("@"),
+                  !fields[1].isEmpty, fields[1].utf8.allSatisfy({ typeCharacters.contains($0) }),
+                  !fields[2].isEmpty, fields[2].utf8.count <= 3000,
+                  fields[2].utf8.allSatisfy({ keyCharacters.contains($0) }) else { continue }
+            if let current = best, rank(current.type) <= rank(fields[1]) { continue }
+            best = (type: fields[1], key: fields[2])
+        }
+        return best
+    }
+
+    private static func runTool(_ path: String, _ arguments: [String], input: String? = nil) -> (status: Int32, output: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = arguments
+        var environment = ProcessInfo.processInfo.environment
+        environment["LC_ALL"] = "C"
+        process.environment = environment
+        let output = Pipe(), feed = Pipe()
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        if input == nil { process.standardInput = FileHandle.nullDevice } else { process.standardInput = feed }
+        do { try process.run() } catch { return (-1, "") }
+        if let input {
+            feed.fileHandleForWriting.write(Data(input.utf8))
+            try? feed.fileHandleForWriting.close()
+        }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus, String(decoding: data.prefix(65536), as: UTF8.self))
     }
 
     private func openFIFO(_ path: String, mode: Int32) -> Int32 {
@@ -267,6 +348,7 @@ final class SshTunnel: @unchecked Sendable {
             }
         }
         var settings = SshSettings(host: "127.0.0.1", user: user, port: port)
+        settings.hostKey = try resolveHostKey(settings).line
         let initial = try open(settings, secret: secret, target: "127.0.0.1", targetPort: targetPort)
         try verify(initial)
         settings.hostKey = initial.recordedKey

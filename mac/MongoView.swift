@@ -3,6 +3,7 @@ import SwiftUI
 
 struct MongoView: View {
     private let startup: EngineStartupProbe?
+    private let close: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
     @State private var address = ""
     @State private var editingConnection = false
@@ -66,8 +67,9 @@ struct MongoView: View {
         var status = ""
     }
 
-    init(state: Binding<WorkspaceState>, startup: EngineStartupProbe? = nil) {
+    init(state: Binding<WorkspaceState>, startup: EngineStartupProbe? = nil, close: (() -> Void)? = nil) {
         self.startup = startup
+        self.close = close
         _database = state.database
         _session = state.session
         _collections = state.collections
@@ -103,11 +105,13 @@ struct MongoView: View {
                     Text(session?.database ?? "Survey Office").foregroundStyle(.secondary)
                 }
                 Spacer()
+                EngineConnectionMenu(engine: .mongodb, draft: address, connected: session != nil, busy: operation != nil,
+                                     report: { status = $0 }, open: { address = $0; connect() })
                 Label("Read only", systemImage: "lock").font(.callout.weight(.semibold))
                     .help("This workspace permits browsing, find filters, and read-only aggregation.")
                 Button("Done") {
                     operation?.cancel()
-                    dismiss()
+                    if let close { close() } else { dismiss() }
                 }.keyboardShortcut(operation == nil ? .cancelAction : nil)
             }.padding(16)
             Divider()
@@ -389,6 +393,7 @@ struct MongoView: View {
         }) { result in
             let switching = session != nil
             session = result.0
+            EngineConnectionLibrary.shared.recordConnected(.mongodb, address: uri)
             address = ""
             database = ""
             editingConnection = false

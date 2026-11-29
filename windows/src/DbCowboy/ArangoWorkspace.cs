@@ -51,6 +51,15 @@ internal sealed class ArangoWorkspace
             $"/_db/{Uri.EscapeDataString(database)}/").Uri;
     }
 
+    /// <summary>The address to save, checked by the workspace's own URI rules, and the password it carried.</summary>
+    internal static (string Address, string Password) SplitPassword(string address)
+    {
+        address = address.Trim();
+        _ = new ArangoWorkspace(address);
+        var userInfo = new Uri(address).UserInfo.Split(':', 2);
+        return (EngineAddress.WithoutPassword(address), userInfo.Length == 2 ? Uri.UnescapeDataString(userInfo[1]) : "");
+    }
+
     public async Task<IReadOnlyList<Collection>> Collections(CancellationToken token)
     {
         var result = await Request(HttpMethod.Get, "_api/collection?excludeSystem=true", null, token).ConfigureAwait(false);

@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct CqlView: View {
     private enum PageMove { case first, previous, next }
     private let startup: EngineStartupProbe?
+    private let close: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
     @State private var address = ""
@@ -39,8 +40,9 @@ struct CqlView: View {
         var operation: Task<Void, Never>?
     }
 
-    init(state: Binding<WorkspaceState>, startup: EngineStartupProbe? = nil) {
+    init(state: Binding<WorkspaceState>, startup: EngineStartupProbe? = nil, close: (() -> Void)? = nil) {
         self.startup = startup
+        self.close = close
         _session = state.session
         _tables = state.tables
         _selection = state.selection
@@ -68,8 +70,10 @@ struct CqlView: View {
                     Text(session?.identity ?? "Survey Office").foregroundStyle(.secondary)
                 }
                 Spacer()
+                EngineConnectionMenu(engine: .cql, draft: address, connected: session != nil, busy: operation != nil,
+                                     report: { status = $0 }, open: { address = $0; connect() })
                 Label("Read only", systemImage: "lock").font(.callout.weight(.semibold))
-                Button("Done") { operation?.cancel(); dismiss() }
+                Button("Done") { operation?.cancel(); if let close { close() } else { dismiss() } }
                     .keyboardShortcut(operation == nil ? .cancelAction : nil)
             }.padding(16)
             Divider()
@@ -189,6 +193,7 @@ struct CqlView: View {
             return (workspace, try workspace.discover())
         } show: { opened in
             session = opened.0
+            EngineConnectionLibrary.shared.recordConnected(.cql, address: source)
             address = ""
             editingConnection = false
             query = ""
