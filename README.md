@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="mascots/01-welcome.png" width="150" alt="Rowdy, the DB Cowboy mascot, tipping his copper hat">
+<img src="docs/images/rowdy.png" width="150" alt="Rowdy, the DB Cowboy mascot, tipping his copper hat">
 
 # DB Cowboy
 
@@ -146,10 +146,10 @@ and `MAC_NOTARY_ISSUER`. Without them the release still ships macOS with an ad h
 
 ## Rowdy
 
-Rowdy is the database in the copper hat. His poses and the app icon (`rowdy-review.png`) live in
-[`mascots/`](mascots/), and all three editions and the Windows installer build from those files. Rowdy shows up where
-it helps: welcoming you, connecting, and when a search comes back empty. Please keep him as drawn, without
-recolouring or redrawing him.
+Rowdy is the database in the copper hat. He shows up where it helps: welcoming you, connecting, and when a search
+comes back empty. Each edition keeps the poses it uses with its own files (`windows/src/DbCowboy/Assets/Rowdy`,
+`windows/packaging/art`, `mac/Resources`, `linux/assets`), and CI checks that the shared ones stay identical. Please
+keep him as drawn, without recolouring or redrawing him.
 
 ## License
 

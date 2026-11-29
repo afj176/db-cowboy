@@ -35,6 +35,25 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - run: python3 -B .github/fixtures/check-build-version.py
+      # Each edition carries its own copy of the shared art, font and extension guide; keep them identical.
+      - name: Check shared files match across editions
+        run: |
+          set -euo pipefail
+          win=windows/src/DbCowboy
+          for pose in 01-welcome 03-connect 07-empty-search; do
+            cmp "$win/Assets/Rowdy/$pose.png" "mac/Resources/Rowdy/$pose.png"
+            cmp "$win/Assets/Rowdy/$pose.png" "linux/assets/$pose.png"
+          done
+          cmp "$win/Assets/Rowdy/rowdy-review.png" mac/Resources/rowdy-review.png
+          cmp "$win/Assets/Rowdy/rowdy-review.png" linux/assets/rowdy-review.png
+          cmp "$win/Assets/Rowdy/01-welcome.png" windows/packaging/art/01-welcome.png
+          cmp "$win/Assets/Rowdy/rowdy-review.png" windows/packaging/art/rowdy-review.png
+          for file in Manrope.ttf LICENSE-Manrope.txt; do
+            cmp "$win/Assets/$file" "mac/Resources/$file"
+            cmp "$win/Assets/$file" "linux/assets/$file"
+          done
+          cmp "$win/Data/postgresql-extensions.json" mac/Resources/postgresql-extensions.json
+          cmp "$win/Data/postgresql-extensions.json" linux/assets/postgresql-extensions.json
       - id: resolve
         env:
           REQUESTED_VERSION: ${{ inputs.version }}
@@ -130,8 +149,8 @@ jobs:
           test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$VERSION"
           test "$(plutil -extract CFBundleIconFile raw "$app/Contents/Info.plist")" = Rowdy
           test -s "$app/Contents/Resources/Rowdy.icns"
-          cmp mascots/rowdy-review.png "$app/Contents/Resources/Rowdy.png"
-          for pose in mascots/0[1-7]-*.png mascots/10-offline.png; do
+          cmp mac/Resources/rowdy-review.png "$app/Contents/Resources/Rowdy.png"
+          for pose in mac/Resources/Rowdy/*.png; do
             cmp "$pose" "$app/Contents/Resources/Rowdy/${pose##*/}"
           done
           notices="$app/Contents/Resources/ThirdParty"
@@ -474,9 +493,9 @@ jobs:
           dpkg-deb --contents linux/artifacts/DbCowboy-linux-amd64.deb
           # Every Rowdy pose the Linux edition bundles must match the source art byte for byte.
           for pose in $(grep -o '[0-9][0-9]-[a-z-]*\.png' linux/rowdy.gresource.xml); do
-            gresource extract "$packaged/usr/bin/dbcowboy" "/com/dbcowboy/App/Rowdy/$pose" | cmp "mascots/$pose" -
+            gresource extract "$packaged/usr/bin/dbcowboy" "/com/dbcowboy/App/Rowdy/$pose" | cmp "linux/assets/$pose" -
           done
-          gresource extract "$packaged/usr/bin/dbcowboy" /com/dbcowboy/App/Rowdy/rowdy-review.png | cmp mascots/rowdy-review.png -
+          gresource extract "$packaged/usr/bin/dbcowboy" /com/dbcowboy/App/Rowdy/rowdy-review.png | cmp linux/assets/rowdy-review.png -
       - name: Verify installed Linux package
         run: |
           set -euo pipefail

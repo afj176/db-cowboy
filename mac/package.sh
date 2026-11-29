@@ -43,16 +43,16 @@ swiftc -swift-version 5 -O -parse-as-library \
     "$root/mac/ExtensionWorkbench.swift" "$root/mac/ExtensionDiagnosticsView.swift" "$root/mac/SshConfiguration.swift" "$root/mac/EngineConnections.swift" "$root/mac/EngineChrome.swift" "$root/mac/NewConnection.swift" "$root/mac/DBCowboy.swift" \
     -o "$contents/MacOS/DbCowboy"
 
-cp "$root/mascots/rowdy-review.png" "$contents/Resources/Rowdy.png"
+cp "$root/mac/Resources/rowdy-review.png" "$contents/Resources/Rowdy.png"
 mkdir "$contents/Resources/Rowdy"
-for pose in 01-welcome 03-connect 04-find-object 05-vector-exploration 06-review-changes 07-empty-search 10-offline; do
-    cp "$root/mascots/$pose.png" "$contents/Resources/Rowdy/"
+for pose in 01-welcome 03-connect 07-empty-search; do
+    cp "$root/mac/Resources/Rowdy/$pose.png" "$contents/Resources/Rowdy/"
 done
-cp "$root/data/postgresql-extensions.json" "$contents/Resources/postgresql-extensions.json"
+cp "$root/mac/Resources/postgresql-extensions.json" "$contents/Resources/postgresql-extensions.json"
 # Manrope (SIL Open Font License), registered at launch by TrailFonts; the system font is the fallback.
-cp "$root/windows/src/DbCowboy/Assets/Manrope.ttf" "$contents/Resources/Manrope.ttf"
+cp "$root/mac/Resources/Manrope.ttf" "$contents/Resources/Manrope.ttf"
 mkdir -p "$contents/Resources/ThirdParty/Manrope"
-cp "$root/windows/src/DbCowboy/Assets/LICENSE-Manrope.txt" "$contents/Resources/ThirdParty/Manrope/OFL.txt"
+cp "$root/mac/Resources/LICENSE-Manrope.txt" "$contents/Resources/ThirdParty/Manrope/OFL.txt"
 
 cp "$root/LICENSE" "$contents/Resources/LICENSE.txt"
 postgres_notices="$contents/Resources/ThirdParty/PostgreSQL"

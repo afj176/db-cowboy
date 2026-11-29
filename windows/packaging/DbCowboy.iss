@@ -19,8 +19,8 @@ DisableWelcomePage=no
 DisableFinishedPage=no
 WizardStyle=modern
 SetupIconFile=..\src\DbCowboy\Assets\DbCowboy.ico
-WizardImageFile=..\..\mascots\01-welcome.png
-WizardSmallImageFile=..\..\designs\rowdy-review.png
+WizardImageFile=art\01-welcome.png
+WizardSmallImageFile=art\rowdy-review.png
 OutputDir={#OutputPath}
 OutputBaseFilename=DbCowboy-{#AppVersion}-Setup-x64
 Compression=lzma2/fast
@@ -30,12 +30,12 @@ RestartApplications=no
 UninstallDisplayIcon={app}\DbCowboy.exe
 [Messages]
 WelcomeLabel1=Welcome to DB Cowboy.
-WelcomeLabel2=Set up DB Cowboy to explore your databases from Survey Office. Use the PostgreSQL workbench or open a read-only workspace for another supported engine.%n%nRowdy will see you inside.
+WelcomeLabel2=DB Cowboy opens PostgreSQL, MongoDB, Redis, SQLite, MySQL, ArangoDB and Cassandra in one workspace. New connections start read-only.%n%nRowdy will see you inside.
 FinishedHeadingLabel=You're ready to explore.
 FinishedLabel=DB Cowboy is installed. Open DB Cowboy from the Windows Start menu to begin.
 [Files]
-Source: "..\..\mascots\08-installing.png"; Flags: dontcopy
-Source: "..\..\mascots\09-setup-complete.png"; Flags: dontcopy
+Source: "art\08-installing.png"; Flags: dontcopy
+Source: "art\09-setup-complete.png"; Flags: dontcopy
 ; Connections, queries and history belong to the user's profile, never to an installer payload.
 ; Unanchored filename exclusions also protect nested folders (Inno Excludes). The profile entries mirror
 ; scripts/Assert-ReleasePayload.ps1, which already rejects a payload that contains any of these.

@@ -2,6 +2,6 @@
 <ItemGroup>
   <Compile Include="../../src/DbCowboy/Db.Extensions.cs" Link="Db.Extensions.cs"/>
   <Compile Include="../../src/DbCowboy/PgExtensions.cs" Link="PgExtensions.cs"/>
-  <EmbeddedResource Include="../../../data/postgresql-extensions.json" LogicalName="DbCowboy.PostgreSqlExtensions"/>
+  <EmbeddedResource Include="../../src/DbCowboy/Data/postgresql-extensions.json" LogicalName="DbCowboy.PostgreSqlExtensions"/>
 </ItemGroup>
 </Project>

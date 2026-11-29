@@ -263,7 +263,7 @@ struct Workspace {
 }
 
 namespace {
-// Manrope (the Trail Map design · Tokens; SIL Open Font License, shared with the Windows edition) ships inside the binary.
+// Manrope (the Trail Map design · Tokens; SIL Open Font License) ships inside the binary.
 // Fontconfig reads fonts from files, so it is written once to the user's cache and added as an application font;
 // when that is not possible the system UI font is used.
 void registerBundledFonts() {

@@ -42,7 +42,7 @@ with zipfile.ZipFile(zip_path) as archive:
     for pose in POSES:
         member = f'Assets/Rowdy/{pose}.png'
         assert member in names, f'missing Rowdy pose: {pose}'
-        assert archive.read(names[member]) == (root.parent / 'mascots' / f'{pose}.png').read_bytes(), f'Rowdy pose differs: {pose}'
+        assert archive.read(names[member]) == (root / 'src' / 'DbCowboy' / 'Assets' / 'Rowdy' / f'{pose}.png').read_bytes(), f'Rowdy pose differs: {pose}'
 
 checked = []
 for artifact in [zip_path, root / 'artifacts' / f'DbCowboy-{version}-Setup-x64.exe']:

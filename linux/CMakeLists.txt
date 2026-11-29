@@ -37,21 +37,19 @@ pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl>=7.85)
 find_package(Threads REQUIRED)
 include(GNUInstallDirs)
 
-set(extension_guide "${CMAKE_CURRENT_SOURCE_DIR}/../data/postgresql-extensions.json")
+set(extension_guide "${CMAKE_CURRENT_SOURCE_DIR}/assets/postgresql-extensions.json")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${extension_guide}")
 file(READ "${extension_guide}" EXTENSION_GUIDE_JSON)
 configure_file(extension_guide_data.hpp.in extension_guide_data.hpp @ONLY)
 find_program(GLIB_COMPILE_RESOURCES glib-compile-resources REQUIRED)
 set(rowdy_manifest "${CMAKE_CURRENT_SOURCE_DIR}/rowdy.gresource.xml")
-set(rowdy_assets "${CMAKE_CURRENT_SOURCE_DIR}/../mascots")
+set(rowdy_assets "${CMAKE_CURRENT_SOURCE_DIR}/assets")
 set(rowdy_resource "${CMAKE_CURRENT_BINARY_DIR}/rowdy-resources.c")
 file(GLOB rowdy_sources CONFIGURE_DEPENDS "${rowdy_assets}/*.png")
-# Manrope (SIL Open Font License 1.1) is shared with the Windows edition; the app registers it at startup.
-set(font_assets "${CMAKE_CURRENT_SOURCE_DIR}/../windows/src/DbCowboy/Assets")
-list(APPEND rowdy_sources "${font_assets}/Manrope.ttf" "${font_assets}/LICENSE-Manrope.txt")
+# Manrope (SIL Open Font License 1.1), registered at startup.
+list(APPEND rowdy_sources "${rowdy_assets}/Manrope.ttf" "${rowdy_assets}/LICENSE-Manrope.txt")
 add_custom_command(OUTPUT "${rowdy_resource}"
     COMMAND "${GLIB_COMPILE_RESOURCES}" "${rowdy_manifest}" --sourcedir "${rowdy_assets}"
-        --sourcedir "${font_assets}"
         --generate-source --target "${rowdy_resource}"
     DEPENDS "${rowdy_manifest}" ${rowdy_sources}
     VERBATIM)
@@ -68,7 +66,7 @@ install(FILES com.dbcowboy.App.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/appl
 
 add_executable(dbcowboy-package-icon EXCLUDE_FROM_ALL package_icon.c)
 target_link_libraries(dbcowboy-package-icon PRIVATE PkgConfig::PIXBUF)
-set(rowdy_icon "${CMAKE_CURRENT_SOURCE_DIR}/../mascots/rowdy-review.png")
+set(rowdy_icon "${rowdy_assets}/rowdy-review.png")
 foreach(size IN ITEMS 48 128 256 512)
     set(launcher_icon "${CMAKE_CURRENT_BINARY_DIR}/launcher-icons/${size}.png")
     add_custom_command(OUTPUT "${launcher_icon}"
@@ -84,7 +82,7 @@ add_custom_target(dbcowboy-launcher-icons DEPENDS ${launcher_icons})
 add_dependencies(dbcowboy dbcowboy-launcher-icons)
 
 install(FILES ../LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/dbcowboy RENAME copyright)
-install(FILES "${font_assets}/LICENSE-Manrope.txt" DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/dbcowboy/manrope)
+install(FILES "${rowdy_assets}/LICENSE-Manrope.txt" DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/dbcowboy/manrope)
 install(FILES "${cql_driver_SOURCE_DIR}/LICENSE.txt"
     DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/dbcowboy/cql-driver)
 
