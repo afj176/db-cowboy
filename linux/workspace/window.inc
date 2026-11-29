@@ -33,7 +33,8 @@
         queryTabs.clear();
         displayed = {};
         nextTab = 1;
-        window = gtk_application_window_new(app);
+        // An AdwApplicationWindow so libadwaita dialogs (saved connections, SSH host keys) open inside it.
+        window = adw_application_window_new(app);
         g_signal_connect(window, "close-request", G_CALLBACK(+[](GtkWindow* mainWindow, gpointer data) -> gboolean {
             auto self = static_cast<Workspace*>(data);
             if (!self->pending.empty()) {
@@ -52,7 +53,10 @@
 
         auto header = gtk_header_bar_new();
         gtk_widget_add_css_class(header, "survey-header");
-        gtk_window_set_titlebar(GTK_WINDOW(window), header);
+        auto frame = adw_toolbar_view_new();
+        adw_toolbar_view_set_top_bar_style(ADW_TOOLBAR_VIEW(frame), ADW_TOOLBAR_FLAT);
+        adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(frame), header);
+        adw_application_window_set_content(ADW_APPLICATION_WINDOW(window), frame);
         // Survey Office title bar: Rowdy and the name on the left, command search in the middle, scope on the right.
         auto identity = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
         gtk_box_append(GTK_BOX(identity), rowdyArt("rowdy-review", 32));
@@ -149,7 +153,7 @@
 
         auto root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
         gtk_widget_add_css_class(root, "survey");
-        gtk_window_set_child(GTK_WINDOW(window), root);
+        adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(frame), root);
         auto connection = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         pad(connection, 12);
         gtk_box_append(GTK_BOX(root), connection);

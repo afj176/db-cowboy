@@ -25,7 +25,7 @@ class RedisView : public EnginePage {
     GtkWidget* copyValue{};
     GtkWidget *commandPanel{}, *commandText{};
     GtkWidget *valuePreview{}, *valueText{};
-    GtkWidget *inspectorTabs{}, *inspectorStack{}, *keyMetadata{}, *keyExpiration{};
+    GtkWidget *inspectorTabs{}, *inspectorStack{}, *keyMetadata{}, *keyExpiration{}, *writeActions{};
     GtkStackPage* entriesPage{};
     std::unique_ptr<GCancellable, decltype(&g_object_unref)> operation{nullptr, g_object_unref};
     std::shared_ptr<const RedisWorkspace> session;
@@ -110,6 +110,7 @@ class RedisView : public EnginePage {
         gtk_widget_set_visible(previousFields, showCommand && !matchesFieldPattern());
         gtk_widget_set_visible(commandPanel, showCommand);
         gtk_widget_set_visible(inspectorTabs, selected && !inspection.type.empty());
+        gtk_widget_set_visible(writeActions, selected);
         if (showCommand) {
             const auto& key = page.keys[selectedIndex];
             const auto pattern = text(fieldPattern);
@@ -588,7 +589,11 @@ public:
 
         auto inspector = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
         gtk_widget_set_margin_start(inspector, 12);
-        gtk_box_append(GTK_BOX(inspector), label("Key inspector"));
+        {
+            auto heading = label("Key inspector");
+            gtk_widget_add_css_class(heading, "survey-caps");
+            gtk_box_append(GTK_BOX(inspector), heading);
+        }
         details = label("Select a key to inspect its type, TTL and value.");
         gtk_box_append(GTK_BOX(inspector), details);
         auto controls = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
@@ -603,9 +608,8 @@ public:
         gtk_box_append(GTK_BOX(inspector), controls);
         inspectorTabs = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
         inspectorStack = gtk_stack_new();
-        auto switcher = gtk_stack_switcher_new();
-        gtk_stack_switcher_set_stack(GTK_STACK_SWITCHER(switcher), GTK_STACK(inspectorStack));
-        gtk_widget_set_halign(switcher, GTK_ALIGN_START);
+        // Entries / Key details / TTL as a tab strip (designs/redis.html).
+        auto switcher = stackTabs(inspectorStack);
         gtk_widget_set_vexpand(inspectorStack, true);
         gtk_box_append(GTK_BOX(inspectorTabs), switcher);
         gtk_box_append(GTK_BOX(inspectorTabs), inspectorStack);
@@ -666,12 +670,13 @@ public:
         keyMetadata = label();
         gtk_label_set_selectable(GTK_LABEL(keyMetadata), true);
         gtk_box_append(GTK_BOX(metadata), keyMetadata);
-        gtk_box_append(GTK_BOX(metadata), label("Write actions are disabled for this read-only session."));
         gtk_stack_add_titled(GTK_STACK(inspectorStack), metadata, "details", "Key details");
         keyExpiration = label();
         gtk_label_set_selectable(GTK_LABEL(keyExpiration), true);
         gtk_widget_set_valign(keyExpiration, GTK_ALIGN_START);
         gtk_stack_add_titled(GTK_STACK(inspectorStack), keyExpiration, "ttl", "TTL");
+        writeActions = lockedWriteActions({"Set field", "Delete field", "Change TTL", "Delete key"});
+        gtk_box_append(GTK_BOX(inspector), writeActions);
         gtk_paned_set_end_child(GTK_PANED(panes), inspector);
         gtk_box_append(GTK_BOX(root), panes);
 

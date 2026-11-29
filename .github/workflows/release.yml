@@ -82,6 +82,8 @@ jobs:
     runs-on: macos-15
     permissions:
       contents: read
+    outputs:
+      notarized: ${{ steps.signing.outputs.notarize }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -91,7 +93,21 @@ jobs:
         with:
           name: mac
           path: mac-build
+      # Notarize when the Apple credentials are configured. Without them the release still ships every
+      # platform: the macOS files are the ad hoc signed CI build, and the release notes say so.
+      - id: signing
+        env:
+          MAC_SIGNING_CERTIFICATE: ${{ secrets.MAC_SIGNING_CERTIFICATE }}
+          MAC_NOTARY_KEY: ${{ secrets.MAC_NOTARY_KEY }}
+        run: |
+          if [[ -n "$MAC_SIGNING_CERTIFICATE" && -n "$MAC_NOTARY_KEY" ]]; then
+            echo "notarize=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "notarize=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Apple signing secrets are not configured. Publishing the ad hoc signed macOS build."
+          fi
       - name: Sign and notarize the macOS release
+        if: steps.signing.outputs.notarize == 'true'
         timeout-minutes: 60
         env:
           MAC_SIGNING_CERTIFICATE: ${{ secrets.MAC_SIGNING_CERTIFICATE }}
@@ -100,7 +116,13 @@ jobs:
           MAC_NOTARY_KEY_ID: ${{ secrets.MAC_NOTARY_KEY_ID }}
           MAC_NOTARY_ISSUER: ${{ secrets.MAC_NOTARY_ISSUER }}
         run: bash mac/sign-release.sh mac-build/DbCowboy-mac-arm64.zip "$RUNNER_TEMP/dbcowboy-signed"
+      - name: Use the ad hoc signed build
+        if: steps.signing.outputs.notarize != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/dbcowboy-signed"
+          cp mac-build/DbCowboy-mac-arm64.dmg mac-build/DbCowboy-mac-arm64.zip "$RUNNER_TEMP/dbcowboy-signed/"
       - name: Verify notarized artifacts and launch the hardened app
+        if: steps.signing.outputs.notarize == 'true'
         env:
           VERSION: ${{ needs.version.outputs.value }}
         run: |
@@ -159,4 +181,5 @@ jobs:
           VERSION: ${{ needs.version.outputs.value }}
           SOURCE: ${{ needs.version.outputs.source }}
           TAG_EXISTED: ${{ needs.version.outputs.tag_exists }}
+          MAC_NOTARIZED: ${{ needs.mac-distribution.outputs.notarized }}
         run: bash .github/publish-release.sh release

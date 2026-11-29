@@ -126,7 +126,7 @@ public sealed partial class MainWindow
                 panel.Children.Add(Text("Your saved connections could not be read. The notice at the bottom of the window says where the file and its copy are.", 15));
             else if (profiles.Count == 0)
             {
-                panel.Children.Add(Text("Add your first Postgres connection to start working with SQL, tables and vectors.", 15));
+                panel.Children.Add(Text("Connect to PostgreSQL for SQL, tables and vectors, or pick any workspace below to open MongoDB, Redis, SQLite, MySQL, ArangoDB or Cassandra.", 15));
                 panel.Children.Add(Row(Button("New connection", NewConnectionClick, true)));
             }
             else

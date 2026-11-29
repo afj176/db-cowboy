@@ -49,62 +49,82 @@ struct SqliteView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                if let icon = Bundle.main.url(forResource: "Rowdy", withExtension: "png"),
-                   let image = NSImage(contentsOf: icon) {
-                    Image(nsImage: image).resizable().scaledToFit().frame(width: 40, height: 40)
-                        .accessibilityHidden(true)
-                }
-                VStack(alignment: .leading) {
-                    Text("SQLite").font(.title2.bold())
-                    if let session, let overview {
-                        Text("\(session.file.lastPathComponent) · SQLite \(overview.version) · \(overview.journal.uppercased())")
-                            .foregroundStyle(.secondary).lineLimit(1)
-                    } else {
-                        Text("Survey Office").foregroundStyle(.secondary)
-                    }
-                }
-                Spacer()
-                EngineConnectionMenu(engine: .sqlite, draft: "", connected: session != nil, busy: operation != nil,
-                                     report: { status = $0 }, open: { open(URL(fileURLWithPath: $0)) })
-                Label("Read only", systemImage: "lock").font(.callout.weight(.semibold))
-                Button("Done") { operation?.cancel(); if let close { close() } else { dismiss() } }
-                    .keyboardShortcut(operation == nil ? .cancelAction : nil)
-            }.padding(16)
-            Divider()
-            HStack {
-                Button("Open SQLite file…", action: openFile).buttonStyle(.borderedProminent)
-                if let session {
-                    Button("Close file", action: disconnect)
-                    Button("Check file integrity") { checkIntegrity(session) }
-                }
-                Spacer()
-            }.disabled(operation != nil).padding(12)
-            Divider()
+        Group {
             if let session {
                 HSplitView {
-                    explorer(session).frame(minWidth: 184, idealWidth: 220)
-                    workbench(session).frame(minWidth: 500)
-                }.disabled(operation != nil)
-            } else {
-                Text("No file open").font(.headline).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            Divider()
-            HStack {
-                if operation != nil { ProgressView().controlSize(.small) }
-                Text(status).foregroundStyle(.secondary).textSelection(.enabled)
-                Spacer()
-                if operation != nil {
-                    Button("Cancel") { operation?.cancel() }.keyboardShortcut(.cancelAction)
+                    explorer(session).frame(minWidth: 184, idealWidth: 222, maxWidth: 340).disabled(operation != nil)
+                    VStack(alignment: .leading, spacing: 0) {
+                        pageHeader
+                        fileActions
+                        workbench(session).disabled(operation != nil)
+                        statusLine
+                    }.frame(minWidth: 600)
                 }
-            }.padding(12)
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    pageHeader
+                    fileActions
+                    VStack(spacing: 12) {
+                        RowdyArt(pose: "03-connect", size: 96)
+                        Text("No file open").font(.headline).foregroundStyle(.secondary)
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    statusLine
+                }
+            }
         }.frame(minWidth: 840, minHeight: 630)
             .onDisappear { operation?.cancel() }
             .task { @MainActor in
                 if let startup { await startup.run { try await verifyStartup(startup) } }
             }
+    }
+
+    private var pageHeader: some View {
+        EnginePageHeader(engine: "SQLite", path: selected == nil ? [] : [session?.file.lastPathComponent ?? ""],
+                         title: selected ?? session?.file.lastPathComponent ?? "SQLite",
+                         badge: headerBadge,
+                         closeShortcut: operation == nil, close: leave) {
+            EngineConnectionMenu(engine: .sqlite, draft: "", connected: session != nil, busy: operation != nil,
+                                 report: { status = $0 }, open: { open(URL(fileURLWithPath: $0)) })
+            Label("Read-only", systemImage: "lock").font(.callout.weight(.semibold))
+        }
+    }
+
+    private var headerBadge: String? {
+        if let relation { return relation.kind.capitalized }
+        return session == nil ? nil : "Database file"
+    }
+
+    private var fileActions: some View {
+        HStack(spacing: 8) {
+            Button("Open SQLite file…", action: openFile).buttonStyle(.borderedProminent)
+            if let session {
+                Group {
+                    Button("Close file", action: disconnect)
+                    Button("Check file integrity") { checkIntegrity(session) }
+                }.buttonStyle(.surveyTool)
+            }
+            Spacer()
+            if let session, let overview {
+                Text("\(session.file.lastPathComponent) · SQLite \(overview.version) · \(overview.journal.uppercased())")
+                    .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }.disabled(operation != nil).padding(.horizontal, 26).padding(.vertical, 8)
+    }
+
+    private var statusLine: some View {
+        HStack {
+            if operation != nil { ProgressView().controlSize(.small) }
+            Text(status).textSelection(.enabled)
+            Spacer()
+            if operation != nil {
+                Button("Cancel") { operation?.cancel() }.keyboardShortcut(.cancelAction)
+            }
+        }.engineNote()
+    }
+
+    private func leave() {
+        operation?.cancel()
+        if let close { close() } else { dismiss() }
     }
 
     private var relation: SqliteWorkspace.Object? { overview?.objects.first { $0.id == selected } }
@@ -114,18 +134,18 @@ struct SqliteView: View {
     private func explorer(_ session: SqliteWorkspace) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Tables and views").font(.headline)
+                EngineSectionCaption("Tables and views")
                 Spacer()
                 Button { refresh(session) } label: { Image(systemName: "arrow.clockwise") }
-                    .help("Refresh schema").accessibilityLabel("Refresh schema")
-            }
+                    .buttonStyle(.borderless).help("Refresh schema").accessibilityLabel("Refresh schema")
+            }.padding(.top, 10)
             List(overview?.objects ?? [], selection: Binding(get: { selected }, set: { select($0, in: session) })) { object in
                 VStack(alignment: .leading) {
-                    Text(object.name).lineLimit(1)
+                    Text(object.name).fontWeight(object.id == selected ? .semibold : .regular).lineLimit(1)
                     Text(object.kind.capitalized).font(.caption).foregroundStyle(.secondary)
                 }.tag(object.id)
-            }
-        }.padding(12)
+            }.scrollContentBackground(.hidden)
+        }.padding(14).engineSidebar()
     }
 
     private func select(_ id: String?, in session: SqliteWorkspace) {
@@ -138,6 +158,20 @@ struct SqliteView: View {
     }
 
     private func workbench(_ session: SqliteWorkspace) -> some View {
+        HStack(spacing: 0) {
+            workbenchContent(session).padding(.horizontal, 26).padding(.vertical, 8)
+            if let relation {
+                EngineInspector(relation.kind == "view" ? "View inspector" : "Table inspector", title: relation.name, facts: [
+                    EngineFact("Kind", relation.kind.capitalized),
+                    EngineFact("Columns in this read", output.columns.count.formatted()),
+                    EngineFact("Rows in this read", output.rows.count.formatted() + (output.truncated ? "+" : "")),
+                    EngineFact("Journal mode", overview?.journal.uppercased() ?? "Unknown")
+                ], writeActions: ["Insert row", "Update row", "Delete row"])
+            }
+        }
+    }
+
+    private func workbenchContent(_ session: SqliteWorkspace) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Button("Rows") { browse(session, target: 0) }
@@ -149,14 +183,14 @@ struct SqliteView: View {
                     metadata("Foreign keys", empty: "No foreign keys defined for this table.", units: "column mappings") { try session.foreignKeys($0) }
                 }.disabled(relation?.kind != "table")
                 Button("Copy definition", action: copyDefinition)
-            }.disabled(relation == nil)
-            Text("SQLite query").font(.headline)
+            }.buttonStyle(.surveyTool).disabled(relation == nil)
+            EngineSectionCaption("SQLite query").padding(.top, 6)
             TextEditor(text: $sql).font(.system(.body, design: .monospaced)).frame(height: 80)
                 .border(Color.secondary.opacity(0.25)).accessibilityLabel("SQLite query")
             HStack {
                 Button("Run") { query(session, explain: false) }.keyboardShortcut(.return, modifiers: .command)
                 Button("Explain plan") { query(session, explain: true) }
-            }.disabled(sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }.buttonStyle(.surveyTool).disabled(sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Divider()
             HStack {
                 Text(heading).font(.headline)
@@ -169,7 +203,7 @@ struct SqliteView: View {
                 }.disabled(output.rows.isEmpty)
             }
             SqlResultTable(output: output, options: $gridOptions)
-        }.padding(12)
+        }
     }
 
     private func openFile() {

@@ -59,73 +59,29 @@ struct CqlView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                if let path = Bundle.main.url(forResource: "Rowdy", withExtension: "png"),
-                   let image = NSImage(contentsOf: path) {
-                    Image(nsImage: image).resizable().scaledToFit().frame(width: 40, height: 40).accessibilityHidden(true)
+        Group {
+            if let session {
+                HSplitView {
+                    tableList(session).frame(minWidth: 175, idealWidth: 222, maxWidth: 340).disabled(operation != nil)
+                    VStack(alignment: .leading, spacing: 0) {
+                        pageHeader
+                        DisclosureGroup("Use another URI", isExpanded: $editingConnection) {
+                            connectionForm(switching: true).padding(.top, 8)
+                        }.padding(.horizontal, 26).padding(.vertical, 6).disabled(operation != nil)
+                        workspace(session).disabled(operation != nil)
+                        statusLine
+                    }.frame(minWidth: 600)
                 }
-                VStack(alignment: .leading) {
-                    Text(session?.engine ?? "Cassandra and ScyllaDB").font(.title2.bold())
-                    Text(session?.identity ?? "Survey Office").foregroundStyle(.secondary)
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    pageHeader
+                    VStack(spacing: 18) {
+                        RowdyArt(pose: "03-connect", size: 96)
+                        connectionForm(switching: false).frame(maxWidth: 480).disabled(operation != nil)
+                    }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    statusLine
                 }
-                Spacer()
-                EngineConnectionMenu(engine: .cql, draft: address, connected: session != nil, busy: operation != nil,
-                                     report: { status = $0 }, open: { address = $0; connect() })
-                Label("Read only", systemImage: "lock").font(.callout.weight(.semibold))
-                Button("Done") { operation?.cancel(); if let close { close() } else { dismiss() } }
-                    .keyboardShortcut(operation == nil ? .cancelAction : nil)
-            }.padding(16)
-            Divider()
-            Group {
-                if let session {
-                    DisclosureGroup("Use another URI", isExpanded: $editingConnection) {
-                        connectionForm(switching: true).padding(.top, 8)
-                    }.padding(12)
-                    HSplitView {
-                        VStack(alignment: .leading) {
-                            HStack {
-                                Text("Tables").font(.headline)
-                                Spacer()
-                                Button { refresh(session) } label: { Image(systemName: "arrow.clockwise") }
-                                    .accessibilityLabel("Refresh schema")
-                                    .help("Refresh schema")
-                            }
-                            List(tables, selection: $selection) { table in
-                                VStack(alignment: .leading) {
-                                    Text(table.name)
-                                    Text(table.ttl == "0" ? "No default TTL" : "TTL \(table.ttl) s")
-                                        .font(.caption).foregroundStyle(.secondary)
-                                    Text("GC grace \(table.graceSeconds) s").font(.caption).foregroundStyle(.secondary)
-                                }.tag(table.id)
-                            }
-                            Button("Disconnect") {
-                                self.session = nil
-                                address = ""
-                                editingConnection = false
-                                tables = []
-                                selection = nil
-                                query = ""
-                                resetResults()
-                                status = "Enter a CQL connection URI, including its keyspace."
-                            }
-                        }.padding(12).frame(minWidth: 175, idealWidth: 220)
-                        workspace(session).frame(minWidth: 480)
-                    }
-                } else {
-                    connectionForm(switching: false)
-                        .frame(maxWidth: 480).padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            }.disabled(operation != nil)
-            Divider()
-            HStack {
-                if operation != nil { ProgressView().controlSize(.small) }
-                Text(status).foregroundStyle(.secondary).textSelection(.enabled)
-                Spacer()
-                if operation != nil {
-                    Button("Cancel") { operation?.cancel() }.keyboardShortcut(.cancelAction)
-                }
-            }.padding(12)
+            }
         }.frame(minWidth: 810, minHeight: 560)
             .onDisappear { operation?.cancel() }
             .task { @MainActor in
@@ -139,20 +95,104 @@ struct CqlView: View {
             }
     }
 
+    /// The database or keyspace named at the end of the connection identity.
+    private var sessionName: String? {
+        guard let identity = session?.identity else { return nil }
+        return identity.split(separator: "/").last.map(String.init) ?? identity
+    }
+
+    private var pageHeader: some View {
+        EnginePageHeader(engine: (session?.engine ?? "Cassandra and ScyllaDB"), path: selection == nil ? [] : [sessionName ?? ""],
+                         title: selection ?? sessionName ?? (session?.engine ?? "Cassandra and ScyllaDB"),
+                         badge: headerBadge, closeShortcut: operation == nil, close: leave) {
+            EngineConnectionMenu(engine: .cql, draft: address, connected: session != nil, busy: operation != nil,
+                                 report: { status = $0 }, open: { address = $0; connect() })
+            Label("Read-only", systemImage: "lock").font(.callout.weight(.semibold))
+        }
+    }
+
+    private var statusLine: some View {
+        HStack {
+            if operation != nil { ProgressView().controlSize(.small) }
+            Text(status).textSelection(.enabled)
+            Spacer()
+            if operation != nil {
+                Button("Cancel") { operation?.cancel() }.keyboardShortcut(.cancelAction)
+            }
+        }.engineNote()
+    }
+
+    private func leave() {
+        operation?.cancel()
+        if let close { close() } else { dismiss() }
+    }
+
+    private var headerBadge: String? {
+        if selection != nil { return "Table" }
+        return session == nil ? nil : "Keyspace"
+    }
+
+    private var selectedTable: CqlWorkspace.Table? { tables.first { $0.id == selection } }
+
+    private func tableList(_ session: CqlWorkspace) -> some View {
+        VStack(alignment: .leading) {
+            HStack {
+                EngineSectionCaption("Tables")
+                Spacer()
+                Button { refresh(session) } label: { Image(systemName: "arrow.clockwise") }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Refresh schema")
+                    .help("Refresh schema")
+            }.padding(.top, 10)
+            List(tables, selection: $selection) { table in
+                VStack(alignment: .leading) {
+                    Text(table.name).fontWeight(table.id == selection ? .semibold : .regular)
+                    Text(table.ttl == "0" ? "No default TTL" : "TTL \(table.ttl) s")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text("GC grace \(table.graceSeconds) s").font(.caption).foregroundStyle(.secondary)
+                }.tag(table.id)
+            }.scrollContentBackground(.hidden)
+            Button("Disconnect") {
+                self.session = nil
+                address = ""
+                editingConnection = false
+                tables = []
+                selection = nil
+                query = ""
+                resetResults()
+                status = "Enter a CQL connection URI, including its keyspace."
+            }
+        }.padding(14).engineSidebar()
+    }
+
     private func workspace(_ session: CqlWorkspace) -> some View {
+        HStack(spacing: 0) {
+            queryPane(session).padding(.horizontal, 26).padding(.vertical, 8)
+            if let table = selectedTable {
+                EngineInspector("Table inspector", title: table.name, facts: [
+                    EngineFact("Default TTL", table.ttl == "0" ? "None" : "\(table.ttl) s"),
+                    EngineFact("GC grace", "\(table.graceSeconds) s"),
+                    EngineFact("Rows in this read", result.rows.rows.count.formatted())
+                ], writeActions: ["Insert row", "Update row", "Delete row"])
+            }
+        }
+    }
+
+    private func queryPane(_ session: CqlWorkspace) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text(selection ?? "CQL query").font(.headline)
-                Spacer()
                 Button("Browse rows") { fetch(session, .rows) }.disabled(selection == nil)
                 Button("Columns and keys") { fetch(session, .columns) }.disabled(selection == nil)
                 Button("Indexes") { fetch(session, .indexes) }.disabled(selection == nil)
-            }
+                Spacer()
+            }.buttonStyle(.surveyTool)
+            EngineSectionCaption("CQL query").padding(.top, 6)
             TextEditor(text: $query).font(.system(.body, design: .monospaced)).frame(height: 90)
                 .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(.secondary.opacity(0.3)))
                 .accessibilityLabel("Read-only CQL query")
             HStack {
-                Button("Run SELECT") { fetch(session, .query) }.keyboardShortcut(.return, modifiers: .command)
+                Button("Run SELECT") { fetch(session, .query) }.buttonStyle(.surveyTool)
+                    .keyboardShortcut(.return, modifiers: .command)
                     .disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 Button("Previous page") { fetch(session, activeMode, move: .previous) }
                     .disabled(!canGoPrevious)
@@ -173,7 +213,7 @@ struct CqlView: View {
                     .font(.headline).lineLimit(1)
             }
             SqlResultTable(output: result.rows, options: $gridOptions)
-        }.padding(12)
+        }
     }
 
     private func connectionForm(switching: Bool) -> some View {

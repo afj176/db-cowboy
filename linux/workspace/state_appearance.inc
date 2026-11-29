@@ -108,6 +108,14 @@
             .survey-status { min-height: 34px; }
             .engine-crumbs { padding: 6px 12px 0 8px; font-size: 13px; }
             .production-badge { font-size: 12px; font-weight: 700; padding: 2px 8px; border-radius: 4px; border: 1px solid currentColor; }
+            .mode-tabs { border-bottom: 1px solid alpha(currentColor, 0.25); margin-bottom: 4px; }
+            .write-actions-title { font-weight: 700; }
+            .write-actions-note { font-size: 12px; }
+            .write-actions button { font-size: 13px; font-weight: 400; padding: 3px 8px; min-height: 0; border-radius: 4px; }
+            .home-cards flowboxchild { padding: 0; }
+            .home-card { padding: 14px 16px; border-radius: 6px; }
+            .home-card-name { font-size: 15px; font-weight: 700; }
+            .home-card-detail { font-size: 12px; font-weight: 400; }
         )css";
         if (!adw_style_manager_get_high_contrast(styles)) {
             const auto palette = appearance == WorkspaceAppearance::system
@@ -148,6 +156,14 @@
                 .survey-status { background: @survey_status; border-top: 1px solid @survey_line; }
                 .engine-crumbs { color: @survey_caps; }
                 .production-badge { color: @accent_bg_color; }
+                .mode-tabs { border-bottom-color: @survey_line; }
+                .home-card { background: @view_bg_color; color: @survey_ink; border: 1px solid @survey_line; box-shadow: none; }
+                .home-card:hover { background: @survey_selected; }
+                .home-card-detail { color: @survey_caps; }
+            )css";
+            css += colors.dark ? ".write-actions-note { color: @survey_caps; }\n" : R"css(
+                .write-actions-note { color: #53695a; }
+                .write-actions button:disabled { background: #eceee7; color: #758078; border: 1px solid #d5dad2; box-shadow: none; }
             )css";
         }
         gtk_css_provider_load_from_string(appearanceCSS.get(), css.c_str());

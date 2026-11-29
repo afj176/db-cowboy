@@ -60,46 +60,29 @@ struct MySqlView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                if let url = Bundle.main.url(forResource: "Rowdy", withExtension: "png"),
-                   let image = NSImage(contentsOf: url) {
-                    Image(nsImage: image).resizable().scaledToFit().frame(width: 40, height: 40)
-                        .accessibilityHidden(true)
-                }
-                VStack(alignment: .leading) {
-                    Text(overview?.engine ?? "MySQL and MariaDB").font(.title2.bold())
-                    Text(session?.identity ?? "Survey Office").foregroundStyle(.secondary).lineLimit(1)
-                }
-                Spacer()
-                EngineConnectionMenu(engine: .mysql, draft: endpoint, connected: session != nil, busy: operation != nil,
-                                     report: { status = $0 }, open: { endpoint = $0; connect() })
-                Label("Read only", systemImage: "lock").font(.callout.weight(.semibold))
-                Button("Done") { operation?.cancel(); if let close { close() } else { dismiss() } }
-                    .keyboardShortcut(operation == nil ? .cancelAction : nil)
-            }.padding(16)
-            Divider()
+        Group {
             if let session {
-                DisclosureGroup("Use another URI", isExpanded: $editingConnection) {
-                    connectionForm(switching: true).padding(.top, 8)
-                }.padding(12).disabled(operation != nil)
                 HSplitView {
-                    explorer(session).frame(minWidth: 190, idealWidth: 220)
-                    workbench(session).frame(minWidth: 485)
-                }.disabled(operation != nil)
-            } else {
-                connectionForm(switching: false).frame(maxWidth: 480).padding(24)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            Divider()
-            HStack {
-                if operation != nil { ProgressView().controlSize(.small) }
-                Text(status).foregroundStyle(.secondary).textSelection(.enabled)
-                Spacer()
-                if operation != nil {
-                    Button("Cancel") { operation?.cancel() }.keyboardShortcut(.cancelAction)
+                    explorer(session).frame(minWidth: 190, idealWidth: 222, maxWidth: 340).disabled(operation != nil)
+                    VStack(alignment: .leading, spacing: 0) {
+                        pageHeader
+                        DisclosureGroup("Use another URI", isExpanded: $editingConnection) {
+                            connectionForm(switching: true).padding(.top, 8)
+                        }.padding(.horizontal, 26).padding(.vertical, 6).disabled(operation != nil)
+                        workbench(session).disabled(operation != nil)
+                        statusLine
+                    }.frame(minWidth: 600)
                 }
-            }.padding(12)
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    pageHeader
+                    VStack(spacing: 18) {
+                        RowdyArt(pose: "03-connect", size: 96)
+                        connectionForm(switching: false).frame(maxWidth: 480).disabled(operation != nil)
+                    }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    statusLine
+                }
+            }
         }.frame(minWidth: 830, minHeight: 610)
             .onDisappear { operation?.cancel() }
             .task { @MainActor in
@@ -107,28 +90,73 @@ struct MySqlView: View {
             }
     }
 
+    /// The database or keyspace named at the end of the connection identity.
+    private var sessionName: String? {
+        guard let identity = session?.identity else { return nil }
+        return identity.split(separator: "/").last.map(String.init) ?? identity
+    }
+
+    private var pageHeader: some View {
+        EnginePageHeader(engine: (overview?.engine ?? "MySQL and MariaDB"), path: selected == nil ? [] : [sessionName ?? ""],
+                         title: selected ?? sessionName ?? (overview?.engine ?? "MySQL and MariaDB"),
+                         badge: headerBadge, closeShortcut: operation == nil, close: leave) {
+            EngineConnectionMenu(engine: .mysql, draft: endpoint, connected: session != nil, busy: operation != nil,
+                                 report: { status = $0 }, open: { endpoint = $0; connect() })
+            Label("Read-only", systemImage: "lock").font(.callout.weight(.semibold))
+        }
+    }
+
+    private var statusLine: some View {
+        HStack {
+            if operation != nil { ProgressView().controlSize(.small) }
+            Text(status).textSelection(.enabled)
+            Spacer()
+            if operation != nil {
+                Button("Cancel") { operation?.cancel() }.keyboardShortcut(.cancelAction)
+            }
+        }.engineNote()
+    }
+
+    private func leave() {
+        operation?.cancel()
+        if let close { close() } else { dismiss() }
+    }
+
     private var relation: MySqlWorkspace.Relation? { overview?.relations.first { $0.id == selected } }
+
+    private var headerBadge: String? {
+        guard let relation else { return session == nil ? nil : "Database" }
+        return Self.kindTitle(relation.kind)
+    }
+
+    private static func kindTitle(_ kind: String) -> String {
+        switch kind {
+        case "BASE TABLE": return "Table"
+        case "SYSTEM VERSIONED": return "Versioned table"
+        default: return kind.capitalized
+        }
+    }
     private var canGoPrevious: Bool { paging && page > 0 }
     private var canGoNext: Bool { paging && output.truncated }
 
     private func explorer(_ session: MySqlWorkspace) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Tables and views").font(.headline)
+                EngineSectionCaption("Tables and views")
                 Spacer()
                 Button { refresh(session) } label: { Image(systemName: "arrow.clockwise") }
-                    .help("Refresh schema").accessibilityLabel("Refresh schema")
-            }
+                    .buttonStyle(.borderless).help("Refresh schema").accessibilityLabel("Refresh schema")
+            }.padding(.top, 10)
             List(overview?.relations ?? [], selection: Binding(
                 get: { selected }, set: { selectRelation($0, session: session) }
             )) { item in
                 VStack(alignment: .leading) {
-                    Text(item.name).lineLimit(1)
+                    Text(item.name).fontWeight(item.id == selected ? .semibold : .regular).lineLimit(1)
                     Text(item.engine.isEmpty ? item.kind.capitalized : item.engine).font(.caption).foregroundStyle(.secondary)
                 }.tag(item.id)
-            }
+            }.scrollContentBackground(.hidden)
             Button("Disconnect", action: disconnect)
-        }.padding(12)
+        }.padding(14).engineSidebar()
     }
 
     private func selectRelation(_ value: String?, session: MySqlWorkspace) {
@@ -141,6 +169,20 @@ struct MySqlView: View {
     }
 
     private func workbench(_ session: MySqlWorkspace) -> some View {
+        HStack(spacing: 0) {
+            workbenchContent(session).padding(.horizontal, 26).padding(.vertical, 8)
+            if let relation {
+                EngineInspector(relation.kind == "VIEW" ? "View inspector" : "Table inspector", title: relation.name, facts: [
+                    EngineFact("Kind", Self.kindTitle(relation.kind)),
+                    EngineFact("Storage engine", relation.engine.isEmpty ? "None" : relation.engine),
+                    EngineFact("Columns in this read", output.columns.count.formatted()),
+                    EngineFact("Rows in this read", output.rows.count.formatted() + (output.truncated ? "+" : ""))
+                ], writeActions: ["Insert row", "Update row", "Delete row"])
+            }
+        }
+    }
+
+    private func workbenchContent(_ session: MySqlWorkspace) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Button("Rows") { readTable(session, target: 0, structure: false) }
@@ -150,8 +192,8 @@ struct MySqlView: View {
                 if let relation, relation.hasVersionHistory {
                     Button("Version history") { history(session, relation: relation) }
                 }
-            }.disabled(relation == nil)
-            Text("SQL query").font(.headline)
+            }.buttonStyle(.surveyTool).disabled(relation == nil)
+            EngineSectionCaption("SQL query").padding(.top, 6)
             TextEditor(text: $sql).font(.system(.body, design: .monospaced)).frame(height: 80)
                 .border(Color.secondary.opacity(0.25)).accessibilityLabel("SQL query")
             HStack {
@@ -160,7 +202,7 @@ struct MySqlView: View {
                     Button("Explain plan") { query(session, plan: true) }
                 }.disabled(sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 Button("Statement digests") { digests(session) }
-            }
+            }.buttonStyle(.surveyTool)
             Divider()
             HStack {
                 Text(heading).font(.headline)
@@ -175,7 +217,7 @@ struct MySqlView: View {
             }
             SqlResultTable(output: output, options: $gridOptions)
             if let historySnapshot { comparison(historySnapshot) }
-        }.padding(12)
+        }
     }
 
     private func comparison(_ history: MySqlWorkspace.History) -> some View {

@@ -861,7 +861,11 @@ private struct Workspace: View {
                     Image(systemName: "circle.lefthalf.filled")
                 }.accessibilityLabel("Appearance").help("Appearance · \(appearance.title)")
                 // ViewBuilder takes at most 10 children before macOS 14; keep the status labels in one group.
-                if activeEngine == nil { postgresHeaderLabels }
+                if activeEngine == nil {
+                    postgresHeaderLabels
+                } else {
+                    Label(routeStatus.identity, systemImage: "lock").lineLimit(1)
+                }
             }
             .padding(10).foregroundStyle(highContrast ? Color.primary : Color.white).background(headerBackground)
 
@@ -941,14 +945,57 @@ private struct Workspace: View {
             .disabled(busy).padding(12)
     }
 
+    /// Survey Office status bar: the Postgres connection, or the open engine page's identity.
+    private var routeStatus: (connected: Bool, connection: String, identity: String) {
+        guard let engine = activeEngine else {
+            let access = allowRowEdits ? "Row edits enabled" : readOnlySQL ? "Read-only" : "SQL writes require review"
+            let profile = connectedProfile.map { " / \($0.displayName)" } ?? ""
+            return (connection != nil, connection == nil ? "Not connected" : "Connected · \(endpoint)",
+                    "PostgreSQL\(profile) · \(access)")
+        }
+        var title = engine.title
+        let address: String?
+        let name: String?
+        switch engine {
+        case .mongodb:
+            address = mongoWorkspace.session?.database
+            name = mongoWorkspace.session?.database
+        case .redis:
+            address = redisWorkspace.session?.identity
+            name = redisWorkspace.session?.databaseName
+        case .sqlite:
+            address = sqliteWorkspace.session.map { ($0.file.path as NSString).abbreviatingWithTildeInPath }
+            name = sqliteWorkspace.session?.file.lastPathComponent
+        case .mysql:
+            address = mySqlWorkspace.session?.identity
+            name = address.flatMap { $0.split(separator: "/").last.map(String.init) }
+            if let product = mySqlWorkspace.overview?.engine { title = product }
+        case .arango:
+            address = arangoWorkspace.session?.identity
+            name = address.flatMap { $0.split(separator: "/").last.map(String.init) }
+        case .cql:
+            address = cqlWorkspace.session?.identity
+            name = address.flatMap { $0.split(separator: "/").last.map(String.init) }
+            if let product = cqlWorkspace.session?.engine { title = product }
+        }
+        var identity = title
+        if let name { identity += " / " + name }
+        identity += " · Read-only"
+        let summary: String = address.map { "Connected · " + $0 } ?? "Not connected"
+        return (address != nil, summary, identity)
+    }
+
     private var statusStrip: some View {
-        HStack {
-            Button("Session log") { showingSessionLog.toggle() }
-                .popover(isPresented: $showingSessionLog, arrowEdge: .bottom) {
-                    WorkspaceSessionLog(events: sessionEvents)
-                }
+        let route = routeStatus
+        return SurveyStatusBar(connected: route.connected, connection: route.connection, identity: route.identity) {
+            if activeEngine == nil {
+                Button("Session log") { showingSessionLog.toggle() }
+                    .popover(isPresented: $showingSessionLog, arrowEdge: .bottom) {
+                        WorkspaceSessionLog(events: sessionEvents)
+                    }
+            }
             if busy { ProgressView().controlSize(.small) }
-            Text(status).textSelection(.enabled)
+            if activeEngine == nil { Text(status).textSelection(.enabled).lineLimit(1) }
             Spacer()
             if let operationStarted {
                 TimelineView(.periodic(from: .now, by: 1)) { _ in
@@ -961,7 +1008,7 @@ private struct Workspace: View {
                 Button(cancelTitle(sqlCancellation.kind), action: cancelSQL)
                     .keyboardShortcut(.cancelAction).disabled(cancellingSQL)
             }
-        }.padding(10).background(.regularMaterial)
+        }.controlSize(.small)
     }
 
     private func operationTime(_ label: String, elapsed: Duration) -> some View {

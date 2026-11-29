@@ -50,8 +50,12 @@ check_draft() {
 
 check_tag
 if ! details=$(release_details); then
+  notes=()
+  if [[ "${MAC_NOTARIZED:-true}" != true ]]; then
+    notes=(--notes "The macOS build in this release is not notarized. After moving DB Cowboy to Applications, Control-click it and choose Open the first time.")
+  fi
   gh release create "$tag" --repo "$GITHUB_REPOSITORY" --title "DB Cowboy $VERSION" \
-    --draft --generate-notes --target "$SOURCE"
+    --draft --generate-notes "${notes[@]}" --target "$SOURCE"
   details=$(release_details)
 fi
 check_tag

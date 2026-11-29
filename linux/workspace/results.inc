@@ -292,10 +292,17 @@
     void showInspector(size_t row) {
         while (auto child = gtk_widget_get_first_child(inspector))
             gtk_box_remove(GTK_BOX(inspector), child);
-        gtk_box_append(GTK_BOX(inspector), label("Row inspector"));
-        gtk_box_append(GTK_BOX(inspector), label(writeEnabled() ? "Row changes require review" : "Write actions are disabled"));
+        auto heading = label("Row inspector");
+        gtk_widget_add_css_class(heading, "survey-caps");
+        gtk_box_append(GTK_BOX(inspector), heading);
+        // With row edits on, the stage controls above are the real write actions; otherwise show what is locked.
+        if (writeEnabled()) gtk_box_append(GTK_BOX(inspector), label("Row changes require review"));
+        const auto locked = [this] {
+            if (!writeEnabled()) gtk_box_append(GTK_BOX(inspector), lockedWriteActions({"Insert row", "Edit row", "Delete row"}));
+        };
         if (row >= displayed.rows.size()) {
             gtk_box_append(GTK_BOX(inspector), label("Select a row to inspect its values."));
+            locked();
             return;
         }
         auto copy = actionButton(inspector, "Copy row as JSON", [this] { copySelectedRow(); });
@@ -317,6 +324,7 @@
             gtk_box_append(GTK_BOX(inspector), value);
             gtk_box_append(GTK_BOX(inspector), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
         }
+        locked();
     }
 
     RelationSection selectedTableSection() const {

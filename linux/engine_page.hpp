@@ -4,6 +4,7 @@
 // main window's stack instead of in a window of its own.
 
 #include "engine_connections.hpp"
+#include "ui_helpers.hpp"
 
 #include <gtk/gtk.h>
 

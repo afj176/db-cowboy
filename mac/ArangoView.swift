@@ -59,46 +59,29 @@ struct ArangoView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                if let path = Bundle.main.url(forResource: "Rowdy", withExtension: "png"),
-                   let image = NSImage(contentsOf: path) {
-                    Image(nsImage: image).resizable().scaledToFit().frame(width: 40, height: 40)
-                        .accessibilityHidden(true)
-                }
-                VStack(alignment: .leading) {
-                    Text("ArangoDB").font(.title2.bold())
-                    Text(session?.identity ?? "Survey Office").foregroundStyle(.secondary)
-                }
-                Spacer()
-                EngineConnectionMenu(engine: .arango, draft: endpoint, connected: session != nil, busy: operation != nil,
-                                     report: { status = $0 }, open: { connect($0) })
-                Label("Read only", systemImage: "lock").font(.callout.weight(.semibold))
-                Button("Done") { operation?.cancel(); if let close { close() } else { dismiss() } }
-                    .keyboardShortcut(operation == nil ? .cancelAction : nil)
-            }.padding(16)
-            Divider()
+        Group {
             if let session {
-                DisclosureGroup("Use another URI", isExpanded: $editingConnection) {
-                    connectionForm(switching: true).padding(.top, 8)
-                }.padding(12).disabled(operation != nil)
                 HSplitView {
-                    explorer(session).frame(minWidth: 180, idealWidth: 225)
-                    inspector(session).frame(minWidth: 480)
-                }.disabled(operation != nil)
-            } else {
-                connectionForm(switching: false).frame(maxWidth: 480).padding(24)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            Divider()
-            HStack {
-                if operation != nil { ProgressView().controlSize(.small) }
-                Text(status).foregroundStyle(.secondary).textSelection(.enabled)
-                Spacer()
-                if operation != nil {
-                    Button("Cancel") { operation?.cancel() }.keyboardShortcut(.cancelAction)
+                    explorer(session).frame(minWidth: 180, idealWidth: 222, maxWidth: 340).disabled(operation != nil)
+                    VStack(alignment: .leading, spacing: 0) {
+                        pageHeader
+                        DisclosureGroup("Use another URI", isExpanded: $editingConnection) {
+                            connectionForm(switching: true).padding(.top, 8)
+                        }.padding(.horizontal, 26).padding(.vertical, 6).disabled(operation != nil)
+                        inspector(session).disabled(operation != nil)
+                        statusLine
+                    }.frame(minWidth: 600)
                 }
-            }.padding(12)
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    pageHeader
+                    VStack(spacing: 18) {
+                        RowdyArt(pose: "03-connect", size: 96)
+                        connectionForm(switching: false).frame(maxWidth: 480).disabled(operation != nil)
+                    }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    statusLine
+                }
+            }
         }.frame(minWidth: 810, minHeight: 600)
             .onDisappear { operation?.cancel() }
             .task { @MainActor in
@@ -106,8 +89,46 @@ struct ArangoView: View {
             }
     }
 
+    /// The database or keyspace named at the end of the connection identity.
+    private var sessionName: String? {
+        guard let identity = session?.identity else { return nil }
+        return identity.split(separator: "/").last.map(String.init) ?? identity
+    }
+
+    private var pageHeader: some View {
+        EnginePageHeader(engine: "ArangoDB", path: (selectedCollection ?? selectedGraph) == nil ? [] : [sessionName ?? ""],
+                         title: (selectedCollection ?? selectedGraph) ?? sessionName ?? "ArangoDB",
+                         badge: headerBadge, closeShortcut: operation == nil, close: leave) {
+            EngineConnectionMenu(engine: .arango, draft: endpoint, connected: session != nil, busy: operation != nil,
+                                 report: { status = $0 }, open: { connect($0) })
+            Label("Read-only", systemImage: "lock").font(.callout.weight(.semibold))
+        }
+    }
+
+    private var statusLine: some View {
+        HStack {
+            if operation != nil { ProgressView().controlSize(.small) }
+            Text(status).textSelection(.enabled)
+            Spacer()
+            if operation != nil {
+                Button("Cancel") { operation?.cancel() }.keyboardShortcut(.cancelAction)
+            }
+        }.engineNote()
+    }
+
+    private func leave() {
+        operation?.cancel()
+        if let close { close() } else { dismiss() }
+    }
+
     private var collection: ArangoWorkspace.Collection? { collections.first { $0.id == selectedCollection } }
     private var graph: ArangoWorkspace.Graph? { graphs.first { $0.id == selectedGraph } }
+
+    private var headerBadge: String? {
+        if let collection { return collection.edge ? "Edge collection" : "Collection" }
+        if graph != nil { return "Named graph" }
+        return session == nil ? nil : "Database"
+    }
     private var document: ArangoWorkspace.Document? { preview.documents.first { $0.id == selectedDocument } }
     private var matchesFilter: Bool { activeField == field && activeValue == value }
     private var showingPreviousRead: Bool { activeField != nil && !matchesFilter }
@@ -115,36 +136,56 @@ struct ArangoView: View {
     private func explorer(_ session: ArangoWorkspace) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Collections").font(.headline)
+                EngineSectionCaption("Collections")
                 Spacer()
                 Button { loadCollections(session) } label: { Image(systemName: "arrow.clockwise") }
-                    .help("Refresh collections").accessibilityLabel("Refresh collections")
-            }
+                    .buttonStyle(.borderless).help("Refresh collections").accessibilityLabel("Refresh collections")
+            }.padding(.top, 10)
             List(collections, selection: Binding(get: { selectedCollection }, set: { selectCollection($0, in: session) })) { item in
                 Label(item.name, systemImage: item.edge ? "point.topleft.down.curvedto.point.bottomright.up" : "doc")
                     .tag(item.id).help(item.edge ? "Edge collection" : "Document collection")
-            }
+            }.scrollContentBackground(.hidden)
             HStack {
-                Text("Graphs").font(.headline)
+                EngineSectionCaption("Graphs")
                 Spacer()
-                Button("Load graphs") { loadGraphs(session) }
+                Button("Load graphs") { loadGraphs(session) }.controlSize(.small)
             }
             List(graphs, selection: $selectedGraph) { graph in Text(graph.name).tag(graph.id) }
+                .scrollContentBackground(.hidden)
             Button("Disconnect", action: disconnect)
-        }.padding(12)
+        }.padding(14).engineSidebar()
             .onChange(of: selectedGraph) { selected in
                 if selected != nil { selectCollection(nil, in: session) }
             }
     }
 
     private func inspector(_ session: ArangoWorkspace) -> some View {
+        HStack(spacing: 0) {
+            browser(session).padding(.horizontal, 26).padding(.vertical, 8)
+            if let collection {
+                EngineInspector("Document inspector", title: document?.title ?? collection.name, facts: [
+                    EngineFact("Kind", collection.edge ? "Edge collection" : "Document collection"),
+                    EngineFact("Documents on this page", preview.documents.count.formatted()),
+                    EngineFact("Page", (page + 1).formatted() + (preview.more ? " · more available" : ""))
+                ], writeActions: ["Insert document", "Edit document", "Delete document"])
+            } else if let graph {
+                EngineInspector("Graph inspector", title: graph.name, facts: [
+                    EngineFact("Edge definitions", graph.edges.count.formatted()),
+                    EngineFact("Orphan collections", graph.orphanCollections.count.formatted())
+                ], writeActions: ["Edit graph", "Delete graph"])
+            }
+        }
+    }
+
+    private func browser(_ session: ArangoWorkspace) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             if let collection {
-                Text("\(collection.name) · \(collection.edge ? "Edges" : "Documents")").font(.headline)
+                EngineSectionCaption(collection.edge ? "Edges" : "Documents")
                 HStack {
                     TextField("Filter field", text: $field, prompt: Text("state"))
                     TextField("JSON value", text: $value, prompt: Text("\"received\""))
-                    Button("Browse") { browse(session, page: 0) }.keyboardShortcut(.return, modifiers: .command)
+                    Button("Browse") { browse(session, page: 0) }.buttonStyle(.surveyTool)
+                        .keyboardShortcut(.return, modifiers: .command)
                 }
                 HStack {
                     Text("Page \(page + 1)").foregroundStyle(.secondary)
@@ -172,7 +213,7 @@ struct ArangoView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }.frame(maxHeight: 225)
             } else if let graph {
-                Text("\(graph.name) · Named graph").font(.headline)
+                EngineSectionCaption("Named graph")
                 List {
                     ForEach(graph.edges) { edge in
                         Section("Edge collection") {
@@ -191,10 +232,12 @@ struct ArangoView: View {
                     }
                 }
             } else {
-                Text("Select a collection or a named graph.").foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 10) {
+                    RowdyArt(pose: "04-find-object", size: 72)
+                    Text("Select a collection or a named graph.").foregroundStyle(.secondary)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-        }.padding(12)
+        }
     }
 
     private func graphCollections(_ role: String, names: [String], in session: ArangoWorkspace) -> some View {

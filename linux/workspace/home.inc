@@ -29,15 +29,8 @@
         gtk_widget_set_visible(homeFactsLabel, false);
         gtk_box_append(GTK_BOX(body), homeFactsLabel);
 
+        // PostgreSQL tools and connection management; the workspaces themselves are the cards below.
         homeRoutes = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 7);
-        actionButton(homeRoutes, "Open SQL", [this] {
-            switchHome(false);
-            if (auto editor = activeEditor()) gtk_widget_grab_focus(editor);
-        });
-        homeTables = actionButton(homeRoutes, "Browse tables", [this] {
-            switchHome(false);
-            gtk_widget_grab_focus(explorerSearch);
-        });
         actionButton(homeRoutes, "Extensions", [this] { openExtensions(); });
         homeExtensionMenu = extensionMenu(homeRoutes);
         actionButton(homeRoutes, "Activity", [this] { showActivity(false); });
@@ -46,18 +39,64 @@
         gtk_widget_add_css_class(homeNew, "suggested-action");
         gtk_box_append(GTK_BOX(body), homeRoutes);
         auto enginesHeading = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        gtk_widget_set_margin_top(enginesHeading, 6);
         gtk_box_append(GTK_BOX(enginesHeading), rowdyArt("02-choose-engine", 40));
-        auto enginesTitle = label("Other databases");
+        auto enginesTitle = label("Workspaces");
         gtk_widget_add_css_class(enginesTitle, "survey-caps");
         gtk_box_append(GTK_BOX(enginesHeading), enginesTitle);
         gtk_box_append(GTK_BOX(body), enginesHeading);
-        auto engines = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 7);
-        actionButton(engines, "MongoDB", [this] { openMongoWorkspace(); });
-        actionButton(engines, "Redis", [this] { openRedisWorkspace(); });
-        actionButton(engines, "SQLite", [this] { openSqliteWorkspace(); });
-        actionButton(engines, "MySQL and MariaDB", [this] { openMySqlWorkspace(); });
-        actionButton(engines, "ArangoDB", [this] { openArangoWorkspace(); });
-        actionButton(engines, "Cassandra and ScyllaDB", [this] { openCqlWorkspace(); });
+        // One card per workspace, PostgreSQL first, as the Windows edition's Survey Office: a name and one line.
+        auto engines = gtk_flow_box_new();
+        gtk_widget_add_css_class(engines, "home-cards");
+        gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(engines), GTK_SELECTION_NONE);
+        gtk_flow_box_set_homogeneous(GTK_FLOW_BOX(engines), true);
+        gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(engines), 2);
+        gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(engines), 4);
+        gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(engines), 10);
+        gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(engines), 10);
+        auto card = [&](const char* name, const char* detail, std::function<void()> open) {
+            auto button = gtk_button_new();
+            gtk_widget_add_css_class(button, "home-card");
+            auto content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+            auto title = label(name);
+            gtk_widget_add_css_class(title, "home-card-name");
+            auto line = label(detail);
+            gtk_widget_add_css_class(line, "home-card-detail");
+            gtk_label_set_wrap(GTK_LABEL(line), true);
+            gtk_label_set_max_width_chars(GTK_LABEL(line), 30);
+            gtk_label_set_lines(GTK_LABEL(line), 2);
+            gtk_label_set_ellipsize(GTK_LABEL(line), PANGO_ELLIPSIZE_END);
+            gtk_widget_set_valign(line, GTK_ALIGN_START);
+            gtk_box_append(GTK_BOX(content), title);
+            gtk_box_append(GTK_BOX(content), line);
+            gtk_button_set_child(GTK_BUTTON(button), content);
+            gtk_widget_set_size_request(button, 230, -1);
+            gtk_accessible_update_property(GTK_ACCESSIBLE(button), GTK_ACCESSIBLE_PROPERTY_LABEL, name,
+                GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, detail, -1);
+            g_signal_connect_data(button, "clicked", G_CALLBACK(+[](GtkButton*, gpointer data) {
+                auto callback = *static_cast<std::function<void()>*>(data);
+                callback();
+            }), new std::function<void()>(std::move(open)), +[](gpointer data, GClosure*) {
+                delete static_cast<std::function<void()>*>(data);
+            }, GConnectFlags{});
+            gtk_flow_box_append(GTK_FLOW_BOX(engines), button);
+            gtk_widget_set_focusable(gtk_widget_get_parent(button), false);
+            return button;
+        };
+        card("PostgreSQL", "Write SQL, read plans, chart results and keep your query tabs.", [this] {
+            switchHome(false);
+            if (auto editor = activeEditor()) gtk_widget_grab_focus(editor);
+        });
+        homeTables = card("PostgreSQL tables", "Browse rows, structure and relationships. Stage edits for review.", [this] {
+            switchHome(false);
+            gtk_widget_grab_focus(explorerSearch);
+        });
+        card("MongoDB", "Browse collections, run read-only queries and inspect typed BSON.", [this] { openMongoWorkspace(); });
+        card("Redis", "Scan keys and inspect hash fields, values and expiration.", [this] { openRedisWorkspace(); });
+        card("SQLite", "Open a local file, browse tables and read query plans.", [this] { openSqliteWorkspace(); });
+        card("MySQL and MariaDB", "Browse schemas and run read-only SQL on either engine.", [this] { openMySqlWorkspace(); });
+        card("ArangoDB", "Browse documents and edges and inspect named graphs.", [this] { openArangoWorkspace(); });
+        card("Cassandra and ScyllaDB", "Browse CQL tables, partition and clustering keys and TTL.", [this] { openCqlWorkspace(); });
         gtk_box_append(GTK_BOX(body), engines);
         homeInsights = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 18);
         gtk_box_set_homogeneous(GTK_BOX(homeInsights), true);

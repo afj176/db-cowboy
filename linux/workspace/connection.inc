@@ -33,24 +33,36 @@
         return true;
     }
 
+    // An AdwAlertDialog: inside the main window, or over the connection editor that asked. Escape, Cancel or the
+    // parent going away all answer "not trusted", so a waiting worker thread always gets an answer.
     static void confirmSshHostKey(GtkWindow* parent, const SshSettings& settings, const SshHostKeyProbe& probe,
                                   std::function<void(bool)> decided) {
-        auto alert = gtk_alert_dialog_new("Verify the SSH server");
+        auto dialog = adw_alert_dialog_new("Verify the SSH server", nullptr);
         const auto endpoint = settings.user + "@" + (settings.host.find(':') != std::string::npos ? "[" + settings.host + "]" : settings.host) +
             ":" + std::to_string(settings.port);
         const auto detail = "DB Cowboy has not connected to " + endpoint + " before. Check that this fingerprint matches "
             "the server's before you trust it.\n\n" + probe.fingerprint.display();
-        gtk_alert_dialog_set_detail(alert, detail.c_str());
-        const char* buttons[] = {"Cancel", "Trust and connect", nullptr};
-        gtk_alert_dialog_set_buttons(alert, buttons);
-        gtk_alert_dialog_set_cancel_button(alert, 0);
-        gtk_alert_dialog_set_default_button(alert, 0);
-        gtk_alert_dialog_set_modal(alert, true);
-        gtk_alert_dialog_choose(alert, parent, nullptr, +[](GObject* source, GAsyncResult* result, gpointer data) {
-            std::unique_ptr<std::function<void(bool)>> decided(static_cast<std::function<void(bool)>*>(data));
-            (*decided)(gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(source), result, nullptr) == 1);
-        }, new std::function<void(bool)>(std::move(decided)));
-        g_object_unref(alert);
+        adw_alert_dialog_set_body(ADW_ALERT_DIALOG(dialog), detail.c_str());
+        adw_alert_dialog_add_responses(ADW_ALERT_DIALOG(dialog), "cancel", "Cancel", "trust", "Trust and connect", nullptr);
+        adw_alert_dialog_set_default_response(ADW_ALERT_DIALOG(dialog), "cancel");
+        adw_alert_dialog_set_close_response(ADW_ALERT_DIALOG(dialog), "cancel");
+        struct Decision {
+            std::function<void(bool)> decided;
+            bool answered = false;
+            void answer(bool trusted) {
+                if (answered) return;
+                answered = true;
+                decided(trusted);
+            }
+        };
+        g_signal_connect_data(dialog, "response", G_CALLBACK(+[](AdwAlertDialog*, const char* response, gpointer data) {
+            static_cast<Decision*>(data)->answer(g_strcmp0(response, "trust") == 0);
+        }), new Decision{std::move(decided)}, +[](gpointer data, GClosure*) {
+            std::unique_ptr<Decision> decision(static_cast<Decision*>(data));
+            decision->answer(false);
+        }, GConnectFlags{});
+        const bool shown = parent && gtk_widget_get_visible(GTK_WIDGET(parent));
+        adw_dialog_present(ADW_DIALOG(dialog), shown ? GTK_WIDGET(parent) : nullptr);
     }
 
     // The same question from a worker thread (the connection editor tests and opens on one): ask on the GTK main

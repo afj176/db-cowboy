@@ -632,6 +632,9 @@ public:
         auto desk = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
         auto actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         mode = gtk_drop_down_new_from_strings(operationChoices);
+        gtk_accessible_update_property(GTK_ACCESSIBLE(mode), GTK_ACCESSIBLE_PROPERTY_LABEL, "Collection view", -1);
+        // Documents / Aggregation / Indexes / Validation as a tab strip (designs/mongo.html); the drop-down holds the choice.
+        gtk_box_append(GTK_BOX(desk), dropDownTabs(mode));
         gtk_box_append(GTK_BOX(actions), mode);
         execute = button(actions, "Run", G_CALLBACK(+[](MongoView* view) { view->readDocuments(); }), this);
         cancel = button(actions, "Cancel", G_CALLBACK(+[](MongoView* view) {
@@ -692,7 +695,12 @@ public:
         gtk_box_append(GTK_BOX(desk), pager);
         gtk_box_append(GTK_BOX(desk), scroll(documents, 110));
         auto inspector = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-        gtk_box_append(GTK_BOX(inspector), label("BSON inspector"));
+        {
+            auto heading = label("Document inspector");
+            gtk_widget_add_css_class(heading, "survey-caps");
+            gtk_widget_set_hexpand(heading, true);
+            gtk_box_append(GTK_BOX(inspector), heading);
+        }
         copy = button(inspector, "Copy Extended JSON", G_CALLBACK(+[](MongoView* view) {
             const auto selected = index(view->documents);
             if (selected < 0 || static_cast<size_t>(selected) >= view->preview.documents.size()) return;
@@ -702,6 +710,7 @@ public:
         gtk_box_append(GTK_BOX(desk), inspector);
         details = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
         gtk_box_append(GTK_BOX(desk), scroll(details, 155));
+        gtk_box_append(GTK_BOX(desk), lockedWriteActions({"Insert document", "Edit document", "Delete document"}));
         gtk_paned_set_end_child(GTK_PANED(content), desk);
         gtk_widget_set_vexpand(content, true);
         gtk_box_append(GTK_BOX(root), content);

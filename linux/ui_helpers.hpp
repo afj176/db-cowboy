@@ -3,6 +3,7 @@
 #include <gtk/gtk.h>
 
 #include <array>
+#include <initializer_list>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -71,4 +72,137 @@ inline void pad(GtkWidget* widget, int amount) {
     gtk_widget_set_margin_end(widget, amount);
     gtk_widget_set_margin_top(widget, amount);
     gtk_widget_set_margin_bottom(widget, amount);
+}
+
+// designs/*.html inspector "Write actions": a lock, the heading, a muted note and the write buttons, all insensitive.
+// Engine pages are read-only, so nothing here is ever clickable; it shows what the session would allow.
+inline GtkWidget* lockedWriteActions(std::initializer_list<const char*> actions) {
+    auto block = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    gtk_widget_add_css_class(block, "write-actions");
+    gtk_widget_set_margin_top(block, 12);
+    auto heading = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_box_append(GTK_BOX(heading), gtk_image_new_from_icon_name("changes-prevent-symbolic"));
+    auto title = gtk_label_new("Write actions");
+    gtk_widget_add_css_class(title, "write-actions-title");
+    gtk_box_append(GTK_BOX(heading), title);
+    gtk_box_append(GTK_BOX(block), heading);
+    auto note = gtk_label_new("Disabled for this read-only session.");
+    gtk_label_set_xalign(GTK_LABEL(note), 0);
+    gtk_label_set_wrap(GTK_LABEL(note), true);
+    gtk_widget_add_css_class(note, "write-actions-note");
+    gtk_box_append(GTK_BOX(block), note);
+    auto buttons = gtk_flow_box_new();
+    gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(buttons), GTK_SELECTION_NONE);
+    gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(buttons), 4);
+    gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(buttons), 4);
+    // Two per line, as the designs lay them out, at their natural width.
+    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(buttons), 2);
+    gtk_widget_set_halign(buttons, GTK_ALIGN_START);
+    for (auto action : actions) {
+        auto button = gtk_button_new_with_label(action);
+        gtk_widget_set_sensitive(button, false);
+        gtk_widget_set_halign(button, GTK_ALIGN_START);
+        gtk_widget_set_tooltip_text(button, "Disabled for this read-only session");
+        gtk_flow_box_append(GTK_FLOW_BOX(buttons), button);
+        gtk_widget_set_focusable(gtk_widget_get_parent(button), false);
+    }
+    gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(buttons), 2);
+    gtk_box_append(GTK_BOX(block), buttons);
+    return block;
+}
+
+// A designs/*.html tab strip ("survey-tabs", as the PostgreSQL relation tabs) that drives an existing drop-down.
+// The drop-down stays the source of truth, hidden; the tabs follow its items, selection and sensitivity.
+inline GtkWidget* dropDownTabs(GtkWidget* picker) {
+    auto tabs = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_add_css_class(tabs, "survey-tabs");
+    gtk_widget_add_css_class(tabs, "mode-tabs");
+    gtk_accessible_update_property(GTK_ACCESSIBLE(tabs), GTK_ACCESSIBLE_PROPERTY_LABEL, "View", -1);
+    gtk_widget_set_visible(picker, false);
+    g_object_bind_property(picker, "sensitive", tabs, "sensitive", G_BINDING_SYNC_CREATE);
+    struct Strip {
+        static void mark(GtkWidget* tabs, GtkDropDown* picker) {
+            const auto selected = gtk_drop_down_get_selected(picker);
+            guint index = 0;
+            for (auto tab = gtk_widget_get_first_child(tabs); tab; tab = gtk_widget_get_next_sibling(tab), ++index) {
+                if (index == selected) gtk_widget_add_css_class(tab, "active-tab");
+                else gtk_widget_remove_css_class(tab, "active-tab");
+            }
+        }
+        static void build(GtkWidget* tabs, GtkDropDown* picker) {
+            while (auto child = gtk_widget_get_first_child(tabs)) gtk_box_remove(GTK_BOX(tabs), child);
+            auto model = gtk_drop_down_get_model(picker);
+            const auto count = model ? g_list_model_get_n_items(model) : 0;
+            for (guint index = 0; index < count; ++index) {
+                auto item = G_OBJECT(g_list_model_get_item(model, index));
+                const char* text = GTK_IS_STRING_OBJECT(item) ? gtk_string_object_get_string(GTK_STRING_OBJECT(item)) : "";
+                auto tab = gtk_button_new_with_label(text);
+                g_object_unref(item);
+                g_object_set_data(G_OBJECT(tab), "tab-index", GUINT_TO_POINTER(index));
+                g_signal_connect(tab, "clicked", G_CALLBACK(+[](GtkButton* button, gpointer data) {
+                    gtk_drop_down_set_selected(GTK_DROP_DOWN(data), GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(button), "tab-index")));
+                }), picker);
+                gtk_box_append(GTK_BOX(tabs), tab);
+            }
+            mark(tabs, picker);
+        }
+    };
+    Strip::build(tabs, GTK_DROP_DOWN(picker));
+    if (auto model = gtk_drop_down_get_model(GTK_DROP_DOWN(picker)))
+        g_signal_connect_object(model, "items-changed", G_CALLBACK(+[](GListModel*, guint, guint, guint, gpointer data) {
+            auto tabs = GTK_WIDGET(data);
+            Strip::build(tabs, GTK_DROP_DOWN(g_object_get_data(G_OBJECT(tabs), "tab-picker")));
+        }), tabs, G_CONNECT_DEFAULT);
+    g_object_set_data(G_OBJECT(tabs), "tab-picker", picker);
+    g_signal_connect_object(picker, "notify::selected", G_CALLBACK(+[](GObject* source, GParamSpec*, gpointer data) {
+        Strip::mark(GTK_WIDGET(data), GTK_DROP_DOWN(source));
+    }), tabs, G_CONNECT_DEFAULT);
+    return tabs;
+}
+
+// The same strip for a GtkStack's titled pages, in place of a GtkStackSwitcher.
+inline GtkWidget* stackTabs(GtkWidget* stack) {
+    auto tabs = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_add_css_class(tabs, "survey-tabs");
+    gtk_widget_add_css_class(tabs, "mode-tabs");
+    struct Strip {
+        static void mark(GtkWidget* tabs, GtkStack* stack) {
+            const char* visible = gtk_stack_get_visible_child_name(stack);
+            for (auto tab = gtk_widget_get_first_child(tabs); tab; tab = gtk_widget_get_next_sibling(tab)) {
+                if (g_strcmp0(static_cast<const char*>(g_object_get_data(G_OBJECT(tab), "tab-page")), visible) == 0)
+                    gtk_widget_add_css_class(tab, "active-tab");
+                else gtk_widget_remove_css_class(tab, "active-tab");
+            }
+        }
+        static void build(GtkWidget* tabs, GtkStack* stack) {
+            while (auto child = gtk_widget_get_first_child(tabs)) gtk_box_remove(GTK_BOX(tabs), child);
+            for (auto page = gtk_widget_get_first_child(GTK_WIDGET(stack)); page; page = gtk_widget_get_next_sibling(page)) {
+                auto details = gtk_stack_get_page(stack, page);
+                const char* name = gtk_stack_page_get_name(details);
+                if (!name) continue;
+                auto tab = gtk_button_new_with_label(gtk_stack_page_get_title(details) ? gtk_stack_page_get_title(details) : name);
+                g_object_set_data_full(G_OBJECT(tab), "tab-page", g_strdup(name), g_free);
+                g_signal_connect(tab, "clicked", G_CALLBACK(+[](GtkButton* button, gpointer data) {
+                    gtk_stack_set_visible_child_name(GTK_STACK(data), static_cast<const char*>(g_object_get_data(G_OBJECT(button), "tab-page")));
+                }), stack);
+                gtk_box_append(GTK_BOX(tabs), tab);
+            }
+            mark(tabs, stack);
+        }
+    };
+    g_object_set_data(G_OBJECT(tabs), "tab-stack", stack);
+    // Pages are added after the strip is made; rebuild when the stack's pages change.
+    // The pages model is only kept while someone holds it, so the strip holds it.
+    auto pages = gtk_stack_get_pages(GTK_STACK(stack));
+    g_object_set_data_full(G_OBJECT(tabs), "tab-pages", pages, g_object_unref);
+    g_signal_connect_object(pages, "items-changed",
+        G_CALLBACK(+[](GListModel*, guint, guint, guint, gpointer data) {
+            auto tabs = GTK_WIDGET(data);
+            Strip::build(tabs, GTK_STACK(g_object_get_data(G_OBJECT(tabs), "tab-stack")));
+        }), tabs, G_CONNECT_DEFAULT);
+    g_signal_connect_object(stack, "notify::visible-child-name", G_CALLBACK(+[](GObject* source, GParamSpec*, gpointer data) {
+        Strip::mark(GTK_WIDGET(data), GTK_STACK(source));
+    }), tabs, G_CONNECT_DEFAULT);
+    Strip::build(tabs, GTK_STACK(stack));
+    return tabs;
 }
