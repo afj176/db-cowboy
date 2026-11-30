@@ -359,6 +359,10 @@ struct ArangoView: View {
                               title: (selectedCollection ?? selectedGraph) ?? sessionName ?? "ArangoDB", type: headerBadge,
                               meta: collection == nil ? nil : "Page \(page + 1) · \(preview.documents.count) documents") {
                 if let graph { ArangoExploreButton(session: session, graph: graph) }
+                InsightButton(label: "Services", systemImage: "shippingbox",
+                              help: "Foxx microservices mounted in this database and user-defined AQL functions",
+                              title: "Show this database's Foxx services and AQL functions", subtitle: "Foxx services and AQL functions",
+                              load: { [session] in ArangoServices.report(try await session.services()) })
                 EngineServerButton(title: "ArangoDB", load: { [session] in try await session.serverStatus() })
                 EngineReadOnlyPill(engine: .arango)
             }

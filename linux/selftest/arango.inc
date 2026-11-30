@@ -161,7 +161,13 @@ int runArangoCheck() {
             require(placed == again && placed.at("a/1") == std::pair{0.5, 0.5} && placed.at("b/2") != placed.at("b/3") &&
                 std::ranges::all_of(placed, [](const auto& pair) { return pair.second.first >= 0 && pair.second.first <= 1 && pair.second.second >= 0 && pair.second.second <= 1; }),
                 "The graph layout moved, drifted or left its bounds.");
-            std::cout << "ArangoDB collection discovery, documents, typed filters, named graphs, AQL, server status and the graph explorer passed.\n";
+            // Services: no Foxx services beyond the system ones, and the fixture's AQL function.
+            const auto services = arango.services(nullptr);
+            require(services.serviceNote.empty() && services.services.empty() && services.functionNote.empty() && services.functions.size() == 1 &&
+                services.functions[0].name == "COWBOY::DOUBLE" && services.functions[0].deterministic &&
+                services.functions[0].code.find("value * 2") != std::string::npos && ArangoServices::report(services).sections.at(1).table.rows.size() == 1,
+                "ArangoDB services were read wrongly.");
+            std::cout << "ArangoDB collection discovery, documents, typed filters, named graphs, AQL, server status, the graph explorer and services passed.\n";
             return 0;
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';

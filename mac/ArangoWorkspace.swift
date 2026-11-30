@@ -485,6 +485,34 @@ struct ArangoWorkspace: Sendable {
     }
 
     /// Checks of the AQL helpers that need no server.
+    /// The database's Foxx services (system services aside) and user-defined AQL functions (README, ArangoDB services).
+    func services() async throws -> ArangoServices.Reading {
+        var reading = ArangoServices.Reading()
+        do {
+            guard let address = URL(string: "_api/foxx?excludeSystem=true", relativeTo: root)?.absoluteURL else { throw Failure("The ArangoDB request is invalid.") }
+            var request = URLRequest(url: address)
+            request.setValue(credentials, forHTTPHeaderField: "Authorization")
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            let (data, response) = try await Self.session.data(for: request)
+            try Self.verify(response, body: data)
+            for item in (try JSONSerialization.jsonObject(with: data) as? [[String: Any]] ?? []).prefix(100) {
+                let mount = ArangoServices.text(item, "mount")
+                let encoded = mount.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
+                let details = try? await self.request("_api/foxx/service?mount=" + encoded)
+                reading.services.append(ArangoServices.readService(item, details))
+            }
+        } catch {
+            reading.serviceNote = "The Foxx service list is unavailable: \(error.localizedDescription)"
+        }
+        do {
+            let reply = try await request("_api/aqlfunction")
+            reading.functions = (reply["result"] as? [[String: Any]] ?? []).prefix(500).map(ArangoServices.readFunction)
+        } catch {
+            reading.functionNote = "The AQL function list is unavailable: \(error.localizedDescription)"
+        }
+        return reading
+    }
+
     static func checkAqlHelpers() throws {
         func json(_ text: String) -> Any? { try? JSONSerialization.jsonObject(with: Data(text.utf8)) }
         guard !modifies(json(#"[{"type":"root","subNodes":[{"type":"for","subNodes":[{"type":"collection"}]},{"type":"return"}]}]"#)),
@@ -615,6 +643,13 @@ struct ArangoWorkspace: Sendable {
               status.facts.contains(where: { $0.name == "Database" && $0.value == "cowboy_arango_fixture" }),
               status.activity.columns.contains("AQL"), !status.note.isEmpty
         else { throw Failure("ArangoDB server status failed.") }
+        // Services: no Foxx services beyond the system ones, and the fixture's AQL function.
+        let services = try await session.services()
+        guard services.serviceNote.isEmpty, services.services.isEmpty, services.functionNote.isEmpty, services.functions.count == 1,
+              services.functions[0].name == "COWBOY::DOUBLE", services.functions[0].deterministic, services.functions[0].code.contains("value * 2"),
+              ArangoServices.report(services).sections[1].table.rows.count == 1 else {
+            throw Failure("ArangoDB services were read wrongly: \(services.serviceNote) \(services.functionNote)")
+        }
         // The graph explorer against the fixture's registry graph: one hop from a shipment with its dangling edge, then
         // the shortest path to the warehouse.
         let explored = ArangoGraph()

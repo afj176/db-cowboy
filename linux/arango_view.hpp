@@ -750,6 +750,16 @@ public:
             if (!view->session) return;
             ServerWindow::open(GTK_WINDOW(view->window), "ArangoDB", [current = view->session](GCancellable* cancel) { return current->serverStatus(cancel); });
         }), this);
+        // Services: Foxx services and user-defined AQL functions (README, ArangoDB services).
+        auto servicesButton = gtk_button_new_with_label("Services");
+        gtk_widget_add_css_class(servicesButton, "flat");
+        gtk_widget_set_tooltip_text(servicesButton, "Foxx microservices mounted in this database and user-defined AQL functions");
+        gtk_box_append(GTK_BOX(explorer), servicesButton);
+        g_signal_connect_swapped(servicesButton, "clicked", G_CALLBACK(+[](ArangoView* view) {
+            if (!view->session) return;
+            InsightWindow::open(GTK_WINDOW(view->window), "ArangoDB services", "Foxx services and AQL functions",
+                [current = view->session](GCancellable* cancel) { return ArangoServices::report(current->services(cancel)); });
+        }), this);
         gtk_box_append(GTK_BOX(explorer), capsLabel("Graphs"));
         graphs = gtk_list_box_new();
         gtk_widget_add_css_class(graphs, "object-list");
