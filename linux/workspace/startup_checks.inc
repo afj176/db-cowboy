@@ -1364,6 +1364,13 @@
                             GTK_IS_FLOW_BOX(legend) && GTK_IS_LABEL(heading) &&
                             g_strcmp0(gtk_label_get_text(GTK_LABEL(heading)), "1") == 0;
                         gtk_menu_button_popdown(button);
+                        // The colored atlas, its legend and the metadata popover settle over a few frames; try again until the
+                        // deadline, then say which part didn't.
+                        if (!self->startupPassed && g_get_monotonic_time() < check.deadline) return G_SOURCE_CONTINUE;
+                        if (!self->startupPassed)
+                            g_printerr("Vector Lab atlas: zoomed %d, region %d, colour %s, picker %d, legend %d, metadata %s\n", zoomed, regionSelected,
+                                panel->colorBy.c_str(), gtk_widget_get_visible(panel->colorPicker), GTK_IS_FLOW_BOX(legend),
+                                GTK_IS_LABEL(heading) ? gtk_label_get_text(GTK_LABEL(heading)) : "(none)");
                         g_signal_emit_by_name(panel->pin, "clicked");
                         gtk_drop_down_set_selected(GTK_DROP_DOWN(panel->display), 0);
                         gtk_list_box_select_row(GTK_LIST_BOX(panel->sample), gtk_list_box_get_row_at_index(GTK_LIST_BOX(panel->sample), 1));

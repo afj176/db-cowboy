@@ -96,9 +96,20 @@ enum RedisMemory {
             biggest.nullColumns.append([])
         }
         var encodings = Figures.table(["Type", "Encoding", "Keys", "Memory", "Average per key"])
-        let byEncoding = Dictionary(grouping: sample.keys, by: { "\($0.type)\u{1}\($0.encoding)" })
-            .map { (type: $0.value[0].type, encoding: $0.value[0].encoding, count: $0.value.count, bytes: $0.value.reduce(Int64(0)) { $0 + $1.bytes }) }
-            .sorted { $0.type != $1.type ? before($0.type, $1.type) : $0.count != $1.count ? $0.count > $1.count : before($0.encoding, $1.encoding) }
+        // Spelled out step by step: as one chained expression the macOS compiler can't type-check it in time.
+        struct Encoding { var type: String, encoding: String, count: Int, bytes: Int64 }
+        let buckets: [String: [Key]] = Dictionary(grouping: sample.keys, by: { (key: Key) -> String in key.type + "\u{1}" + key.encoding })
+        var byEncoding: [Encoding] = []
+        for (_, keys) in buckets {
+            var bytes: Int64 = 0
+            for key in keys { bytes += key.bytes }
+            byEncoding.append(Encoding(type: keys[0].type, encoding: keys[0].encoding, count: keys.count, bytes: bytes))
+        }
+        byEncoding.sort { (a: Encoding, b: Encoding) -> Bool in
+            if a.type != b.type { return before(a.type, b.type) }
+            if a.count != b.count { return a.count > b.count }
+            return before(a.encoding, b.encoding)
+        }
         for row in byEncoding {
             encodings.rows.append([row.type, row.encoding, grouped(Int64(row.count)), Figures.bytes(Double(row.bytes)), Figures.bytes(Double(row.bytes) / Double(row.count))])
             encodings.nullColumns.append([])
