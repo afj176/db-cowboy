@@ -36,6 +36,14 @@ try
             WITH RECURSIVE seq(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM seq WHERE id < 121)
             INSERT INTO "ship""ments" (id, note, packet)
               SELECT id, CASE WHEN id = 1 THEN NULL ELSE 'Shipment ' || id END, X'FF0009' FROM seq;
+            WITH RECURSIVE seq(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM seq WHERE id < 40)
+            INSERT INTO "shipping lanes" (zone, code) SELECT 'zone ' || id, replace(hex(zeroblob(1500 + id * 97)), '00', 'c') FROM seq;
+            WITH RECURSIVE seq(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM seq WHERE id < 60)
+            INSERT INTO "lane notes" (zone, code, backup_zone) SELECT NULL, NULL, replace(hex(zeroblob(4000 + id * 211)), '00', 'n') FROM seq;
+            CREATE TABLE scratch (data BLOB);
+            WITH RECURSIVE seq(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM seq WHERE id < 200)
+            INSERT INTO scratch SELECT zeroblob(2000) FROM seq;
+            DROP TABLE scratch;
             """;
         command.ExecuteNonQuery();
     }
@@ -85,6 +93,25 @@ try
         scanSteps.Any(step => step is { Label: "Full table scan", FullScan: true }) &&
         scanSteps.Any(step => step.Label == "Sort with a temporary b-tree"),
         $"The SQLite plan steps were wrong: {string.Join(" / ", lookupSteps.Concat(scanSteps).Select(step => $"{step.Depth}:{step.Label}:{step.Detail}"))}");
+
+    // Space: dbstat measures each table and index; the dropped scratch table left free pages behind.
+    var measure = sqlite.Space(CancellationToken.None);
+    var report = SqliteSpace.Report(measure);
+    Require(measure.Measured && measure.FreePages > 50 && measure.PageCount > measure.FreePages &&
+        measure.Items.Any(item => item is { Name: "ship\"ments", Kind: "table", Table: "ship\"ments", Pages: > 0 }) &&
+        measure.Items.Any(item => item is { Name: "shipment\"sort", Kind: "index", Table: "ship\"ments" }) &&
+        measure.Items.Any(item => item.Kind == "internal") &&
+        measure.Items.Any(item => item is { Name: "shipping lanes", Pages: >= 40 }) && measure.Items.Any(item => item is { Name: "lane notes", Pages: >= 150 }) &&
+        report.Figure!.Marks.Any(mark => mark.Kind == "Rect" && mark.Role == "accent") &&
+        report.Figure.Marks.Any(mark => mark.Kind == "Rect" && mark.Key == "ship\"ments") &&
+        report.FigureCaption.Contains("VACUUM") && report.Sections[0].Table.Rows.Count == measure.Items.Count &&
+        File.ReadAllBytes(fixture).SequenceEqual(beforeCheck),
+        $"The SQLite space analyzer was wrong (measured {measure.Measured}): {string.Join(" / ", measure.Items.Select(item => $"{item.Name}:{item.Kind}:{item.Pages}"))}, free {measure.FreePages}");
+    // The treemap covers the whole area with tiles in proportion to their values.
+    var tiles = Figures.Squarify([new("a", 6, "teal"), new("b", 6, "teal"), new("c", 4, "teal"), new("d", 3, "teal"), new("e", 2, "teal"), new("f", 2, "teal"), new("g", 1, "teal")], 24, 0, 0, 600, 400);
+    Require(tiles.Count == 7 && Math.Abs(tiles.Sum(t => t.W * t.H) - 240000) < 1 &&
+        tiles.All(t => Math.Abs(t.W * t.H - t.Tile.Value / 24 * 240000) < 1 && t.X >= -0.01 && t.Y >= -0.01 && t.X + t.W <= 600.01 && t.Y + t.H <= 400.01),
+        "The squarified treemap did not tile the area in proportion.");
 
     foreach (var sql in new[] { "DELETE FROM \"ship\"\"ments\"", "PRAGMA query_only=OFF", "PRAGMA main.integrity_check", "ATTACH ':memory:' AS other",
         "SELECT load_extension('omitted')", "CREATE TEMP TABLE disabled(id)", "SELECT 1; SELECT 2" })

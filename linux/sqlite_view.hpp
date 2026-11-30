@@ -2,6 +2,7 @@
 
 #include "engine_page.hpp"
 #include "engine_query.hpp"
+#include "insight_window.hpp"
 #include "plan_steps.hpp"
 #include "result_chart.hpp"
 #include "workspace_shortcut.hpp"
@@ -22,7 +23,7 @@ class SqliteView : public EnginePage {
     std::unique_ptr<EngineQueryLibrary> queries;
     GtkWidget *choose{}, *close{}, *refresh{}, *browse{}, *columns{}, *definition{}, *previous{}, *next{};
     GtkWidget *indexes{}, *foreignKeys{};
-    GtkWidget *runQuery{}, *plan{}, *integrity{}, *cancel{}, *exportCsv{}, *exportJson{}, *chart{};
+    GtkWidget *runQuery{}, *plan{}, *integrity{}, *space{}, *cancel{}, *exportCsv{}, *exportJson{}, *chart{};
     std::unique_ptr<GCancellable, decltype(&g_object_unref)> operation{nullptr, g_object_unref};
     std::shared_ptr<const SqliteWorkspace> session;
     std::vector<SqliteWorkspace::Relation> relations;
@@ -69,7 +70,7 @@ class SqliteView : public EnginePage {
     void controls() const {
         const bool idle = !operation, loaded = session != nullptr, relation = selected() != nullptr;
         gtk_widget_set_sensitive(choose, idle);
-        for (auto widget : {close, refresh, relationList, editor, integrity}) gtk_widget_set_sensitive(widget, idle && loaded);
+        for (auto widget : {close, refresh, relationList, editor, integrity, space}) gtk_widget_set_sensitive(widget, idle && loaded);
         if (queries) queries->setSensitive(idle && loaded);
         for (auto widget : {browse, columns, definition}) gtk_widget_set_sensitive(widget, idle && relation);
         for (auto widget : {indexes, foreignKeys}) gtk_widget_set_sensitive(widget, idle && relation && selected()->kind == "table");
@@ -466,7 +467,21 @@ public:
             }, [view, info] { view->showSchema(std::move(*info)); });
         }));
         integrity = button(schemaTools, "Check integrity", G_CALLBACK(+[](SqliteView* view) { view->checkIntegrity(); }));
-        for (auto tool : {refresh, integrity}) gtk_widget_add_css_class(tool, "flat");
+        space = button(schemaTools, "Space", G_CALLBACK(+[](SqliteView* view) {
+            if (!view->session) return;
+            InsightWindow::open(view->window, "SQLite space", view->session->name() + " · where the space goes",
+                [current = view->session](GCancellable* cancel) { return SqliteSpace::report(current->space(cancel)); },
+                [view](const std::shared_ptr<InsightWindow::State>& state, const std::string& table) {
+                    // A table's tile opens that table.
+                    const auto match = std::ranges::find(view->relations, table, &SqliteWorkspace::Relation::name);
+                    if (match == view->relations.end()) return;
+                    gtk_window_destroy(GTK_WINDOW(state->window));
+                    auto list = GTK_LIST_BOX(view->relationList);
+                    gtk_list_box_select_row(list, gtk_list_box_get_row_at_index(list, static_cast<int>(match - view->relations.begin())));
+                });
+        }));
+        gtk_widget_set_tooltip_text(space, "A treemap of every table and index by the pages it uses, and the free pages a VACUUM would give back");
+        for (auto tool : {refresh, integrity, space}) gtk_widget_add_css_class(tool, "flat");
         gtk_box_append(GTK_BOX(explorer), schemaTools);
         sidebarRoot = explorer;
 

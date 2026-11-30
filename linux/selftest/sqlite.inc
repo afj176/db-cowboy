@@ -48,6 +48,19 @@ int runSqliteCheck() {
                     return row.front().find("NULL value in ") != std::string::npos;
                 }), "SQLite integrity errors were hidden or unbounded.");
             }
+            // Space: dbstat and the page walk agree on every b-tree, and the dropped scratch table left free pages.
+            const auto measured = sqlite.space(nullptr), counted = sqlite.space(nullptr, true);
+            require(measured.measured && counted.measured && measured.freePages > 50 && measured.items.size() == counted.items.size() &&
+                std::ranges::all_of(measured.items, [&](const auto& item) {
+                    return std::ranges::any_of(counted.items, [&](const auto& other) {
+                        return other.name == item.name && other.pages == item.pages && other.unused == item.unused && other.payload == item.payload;
+                    });
+                }) && std::ranges::any_of(measured.items, [](const auto& item) { return item.name == "shipment\"sort" && item.kind == "index" && item.table == "ship\"ments"; }),
+                "The SQLite page walk disagreed with dbstat, or the space fixture is missing free pages.");
+            const auto spaceReport = SqliteSpace::report(measured);
+            require(spaceReport.figure && std::ranges::any_of(spaceReport.figure->marks, [](const auto& mark) { return mark.kind == "Rect" && mark.role == "accent"; }) &&
+                spaceReport.caption.find("VACUUM") != std::string::npos && spaceReport.sections.at(0).table.rows.size() == measured.items.size(),
+                "The SQLite space report was incomplete.");
             const auto table = std::ranges::find(overview.relations, "ship\"ments", &SqliteWorkspace::Relation::name);
             require(table != overview.relations.end(), "SQLite did not find the quoted table.");
             const auto columns = sqlite.structure(*table, nullptr);

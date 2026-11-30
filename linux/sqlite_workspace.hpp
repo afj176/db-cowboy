@@ -3,6 +3,7 @@
 #include "engine_uri.hpp"
 
 #include "database.hpp"
+#include "sqlite_space.hpp"
 
 #include <gio/gio.h>
 #include <sqlite3.h>
@@ -167,6 +168,67 @@ public:
         auto result = connection.rows(connection.prepare("PRAGMA main.integrity_check(21)"), 20);
         if (result.rows.empty()) throw std::runtime_error("SQLite returned no integrity result.");
         return result;
+    }
+
+    // Pages per table and index from dbstat, or counted from the file's pages when this build has no dbstat, plus the
+    // file's page totals (README, SQLite space).
+    // countPages skips dbstat, so checks can compare the two.
+    SqliteSpace::Measure space(GCancellable* cancel, bool countPages = false) const {
+        Connection connection(*this, cancel);
+        connection.deadline = g_get_monotonic_time() + 60 * G_TIME_SPAN_SECOND;
+        // The read transaction holds a shared lock from the first read, so no writer commits while pages are counted.
+        connection.check(sqlite3_exec(connection.db.get(), "BEGIN", nullptr, nullptr, nullptr));
+        const auto catalog = connection.rows(connection.prepare(
+            "SELECT name, type, tbl_name, rootpage FROM main.sqlite_schema WHERE type IN ('table', 'index')"), 100000, std::numeric_limits<int>::max());
+        std::map<std::string, std::pair<std::string, std::string>> owners{{"sqlite_schema", {"internal", ""}}, {"sqlite_master", {"internal", ""}}};
+        std::map<long long, std::string> roots{{1, "sqlite_schema"}};
+        for (const auto& row : catalog.rows) {
+            const auto kind = row[0].starts_with("sqlite_") && row[1] == "table" ? std::string("internal") : row[1];
+            owners[row[0]] = {kind, kind == "internal" ? "" : row[2]};
+            if (const auto root = std::atoll(row[3].c_str()); root > 0) roots[root] = row[0];
+        }
+        auto pragma = [&](const char* name) { return std::atoll(connection.rows(connection.prepare(std::string("PRAGMA main.") + name), 1).rows.at(0).at(0).c_str()); };
+        SqliteSpace::Measure measure;
+        measure.pageSize = pragma("page_size");
+        measure.pageCount = pragma("page_count");
+        measure.freePages = pragma("freelist_count");
+        measure.journal = connection.rows(connection.prepare("PRAGMA main.journal_mode"), 1).rows.at(0).at(0);
+        measure.autoVacuum = SqliteSpace::autoVacuumName(pragma("auto_vacuum"));
+        measure.fileBytes = static_cast<long long>(std::filesystem::file_size(path));
+        sqlite3_stmt* raw = nullptr;
+        if (!countPages && sqlite3_prepare_v2(connection.db.get(), SqliteSpace::dbstatQuery, -1, &raw, nullptr) == SQLITE_OK) {
+            Statement statement(raw, sqlite3_finalize);
+            int status;
+            while ((status = sqlite3_step(statement.get())) == SQLITE_ROW) {
+                const std::string name = reinterpret_cast<const char*>(sqlite3_column_text(statement.get(), 0));
+                const auto owner = owners.contains(name) ? owners[name] : std::pair<std::string, std::string>{"internal", ""};
+                measure.items.push_back({name, owner.first, owner.second, sqlite3_column_int64(statement.get(), 1),
+                    sqlite3_column_int64(statement.get(), 2), sqlite3_column_int64(statement.get(), 3), sqlite3_column_int64(statement.get(), 4)});
+            }
+            if (status != SQLITE_DONE) connection.check(status);
+            return measure;
+        }
+        sqlite3_finalize(raw);
+        // No dbstat in this build: count each b-tree's pages from the file itself, unless a write-ahead log still holds
+        // pages the file doesn't have yet.
+        std::error_code missing;
+        if (std::filesystem::file_size(path.string() + "-wal", missing) > 0 && !missing) {
+            measure.measured = false;
+            measure.reason = "The write-ahead log holds changes the file doesn't have yet, so per-table sizes can't be counted until it is checkpointed. File totals are shown.";
+            return measure;
+        }
+        std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path.c_str(), "rb"), fclose);
+        unsigned char header[100];
+        if (!file || fread(header, 1, sizeof header, file.get()) != sizeof header) throw std::runtime_error("Could not read the SQLite file header.");
+        std::vector<long long> starts;
+        for (const auto& [root, _] : roots) starts.push_back(root);
+        const auto counted = SqliteSpace::walkPages(file.get(), measure.pageSize, header[20], starts, measure.pageCount, cancel);
+        for (const auto& [root, name] : roots) {
+            const auto owner = owners.contains(name) ? owners[name] : std::pair<std::string, std::string>{"internal", ""};
+            const auto& count = counted.at(root);
+            measure.items.push_back({name, owner.first, owner.second, count.pages, count.pages * measure.pageSize, count.unused, count.payload});
+        }
+        return measure;
     }
 
     Overview discover(GCancellable* cancel) const {

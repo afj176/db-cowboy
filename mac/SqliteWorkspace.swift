@@ -23,7 +23,7 @@ struct SqliteWorkspace: Sendable {
 
     private final class Connection {
         let db: OpaquePointer
-        let deadline = ContinuousClock.now.advanced(by: .seconds(12))
+        var deadline = ContinuousClock.now.advanced(by: .seconds(12))
         var denied = false
 
         init(_ file: URL) throws {
@@ -265,6 +265,65 @@ struct SqliteWorkspace: Sendable {
         return false
     }
 
+    /// Pages per table and index from dbstat, or counted from the file's pages when this build has no dbstat, plus the
+    /// file's page totals (README, SQLite space). countPages skips dbstat, so checks can compare the two.
+    func space(countPages: Bool = false) throws -> SqliteSpace.Measure {
+        let connection = try openConnection()
+        connection.deadline = ContinuousClock.now.advanced(by: .seconds(60))
+        // The read transaction holds a shared lock from the first read, so no writer commits while pages are counted.
+        try connection.check(sqlite3_exec(connection.db, "BEGIN", nil, nil, nil))
+        let catalog = try connection.read("SELECT name, type, tbl_name, rootpage FROM main.sqlite_schema WHERE type IN ('table', 'index')",
+                                          limit: 100_000, textLimit: .max)
+        var owners: [String: (kind: String, table: String)] = ["sqlite_schema": ("internal", ""), "sqlite_master": ("internal", "")]
+        var roots: [(root: Int64, name: String)] = [(1, "sqlite_schema")]
+        for row in catalog.rows {
+            let kind = row[0].hasPrefix("sqlite_") && row[1] == "table" ? "internal" : row[1]
+            owners[row[0]] = (kind, kind == "internal" ? "" : row[2])
+            if let root = Int64(row[3]), root > 0 { roots.append((root, row[0])) }
+        }
+        func pragma(_ name: String) throws -> Int64 {
+            let value = try connection.read("PRAGMA main.\(name)", limit: 1).rows.first?.first ?? ""
+            return Int64(value) ?? 0
+        }
+        var measure = SqliteSpace.Measure()
+        measure.pageSize = try pragma("page_size")
+        measure.pageCount = try pragma("page_count")
+        measure.freePages = try pragma("freelist_count")
+        measure.journal = try connection.read("PRAGMA main.journal_mode", limit: 1).rows.first?.first ?? ""
+        let vacuum = try pragma("auto_vacuum")
+        measure.autoVacuum = SqliteSpace.autoVacuumName(vacuum)
+        let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        measure.fileBytes = Int64(size)
+        if !countPages, let measured = try? connection.read(SqliteSpace.dbstatQuery, limit: 1_000_000, textLimit: .max) {
+            for row in measured.rows {
+                let owner = owners[row[0]] ?? ("internal", "")
+                measure.items.append(SqliteSpace.Item(name: row[0], kind: owner.kind, table: owner.table, pages: Int64(row[1]) ?? 0,
+                                                      bytes: Int64(row[2]) ?? 0, unused: Int64(row[3]) ?? 0, payload: Int64(row[4]) ?? 0))
+            }
+            return measure
+        }
+        // No dbstat in this build: count each b-tree's pages from the file itself, unless a write-ahead log still holds
+        // pages the file doesn't have yet.
+        let wal = URL(fileURLWithPath: file.path + "-wal")
+        if let size = try? wal.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0 {
+            measure.measured = false
+            measure.reason = "The write-ahead log holds changes the file doesn't have yet, so per-table sizes can't be counted until it is checkpointed. File totals are shown."
+            return measure
+        }
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        guard let header = try handle.read(upToCount: 100), header.count == 100 else { throw Failure("Could not read the SQLite file header.") }
+        let counted = try SqliteSpace.walkPages(handle, pageSize: measure.pageSize, reserved: Int64(header[20]),
+                                                roots: roots.map(\.root), pageCount: measure.pageCount)
+        for (root, name) in roots {
+            let owner = owners[name] ?? ("internal", "")
+            let count = counted[root] ?? SqliteSpace.Counted()
+            measure.items.append(SqliteSpace.Item(name: name, kind: owner.kind, table: owner.table, pages: count.pages,
+                                                  bytes: count.pages * measure.pageSize, unused: count.unused, payload: count.payload))
+        }
+        return measure
+    }
+
     func checkIntegrity() throws -> QueryResult {
         let result = try openConnection().read("PRAGMA main.integrity_check(21)", limit: 20)
         guard !result.rows.isEmpty else { throw Failure("SQLite returned no integrity result.") }
@@ -311,6 +370,16 @@ struct SqliteWorkspace: Sendable {
         guard opened.protectsExportDestination(original), !replacement.protectsExportDestination(original),
               try replacement.discover().objects.count == 4 else {
             throw Failure("SQLite export protection or explicit reopen lost the selected file identity.")
+        }
+        // Space: dbstat and the page walk agree on every b-tree, and the dropped scratch table left free pages.
+        let measured = try session.space(), counted = try session.space(countPages: true)
+        let spaceReport = SqliteSpace.report(measured)
+        guard measured.measured, counted.measured, measured.freePages > 50, measured.items.count == counted.items.count,
+              measured.items.allSatisfy({ item in counted.items.contains { $0.name == item.name && $0.pages == item.pages && $0.unused == item.unused && $0.payload == item.payload } }),
+              measured.items.contains(where: { $0.name == "shipment\"sort" && $0.kind == "index" && $0.table == "ship\"ments" }),
+              spaceReport.figure?.marks.contains(where: { $0.kind == "Rect" && $0.role == "accent" }) == true,
+              spaceReport.caption.contains("VACUUM"), spaceReport.sections.first?.table.rows.count == measured.items.count else {
+            throw Failure("The SQLite page walk disagreed with dbstat, or the space report was incomplete.")
         }
         let healthy = try session.checkIntegrity()
         guard !healthy.truncated, healthy.rows == [["ok"]] else { throw Failure("SQLite did not report a healthy file.") }

@@ -161,6 +161,74 @@ internal sealed class SqliteWorkspace
         return result;
     });
 
+    /// <summary>Pages per table and index from dbstat, plus the file's page totals (README, SQLite space).</summary>
+    public SqliteSpace.Measure Space(CancellationToken token) => Read(token, database =>
+    {
+        // The read transaction holds a shared lock from the first read, so no writer commits while pages are counted.
+        using var transaction = database.BeginTransaction(deferred: true);
+        SqliteCommand Run(string sql) { var command = Command(database, sql); command.Transaction = transaction; return command; }
+        long Pragma(string name) { using var command = Run($"PRAGMA main.{name}"); return Convert.ToInt64(command.ExecuteScalar() ?? 0L, CultureInfo.InvariantCulture); }
+        var owners = new Dictionary<string, (string Kind, string Table)>(StringComparer.Ordinal)
+        {
+            ["sqlite_schema"] = ("internal", ""), ["sqlite_master"] = ("internal", "")
+        };
+        var roots = new Dictionary<long, string> { [1] = "sqlite_schema" };
+        using (var command = Run("SELECT name, type, tbl_name, rootpage FROM main.sqlite_schema WHERE type IN ('table', 'index')"))
+        using (var rows = command.ExecuteReader())
+            while (rows.Read())
+            {
+                var name = rows.GetString(0);
+                var kind = name.StartsWith("sqlite_", StringComparison.Ordinal) && rows.GetString(1) == "table" ? "internal" : rows.GetString(1);
+                owners[name] = (kind, kind == "internal" ? "" : rows.GetString(2));
+                if (!rows.IsDBNull(3) && rows.GetInt64(3) > 0) roots[rows.GetInt64(3)] = name;
+            }
+        long pageSize = Pragma("page_size"), pageCount = Pragma("page_count"), free = Pragma("freelist_count");
+        string journal;
+        using (var command = Run("PRAGMA main.journal_mode")) journal = (string?)command.ExecuteScalar() ?? "";
+        var items = new List<SqliteSpace.Item>();
+        bool measured = true;
+        string reason = "";
+        try
+        {
+            using var command = Run(SqliteSpace.DbstatQuery);
+            using var rows = command.ExecuteReader();
+            while (rows.Read())
+            {
+                token.ThrowIfCancellationRequested();
+                var name = rows.GetString(0);
+                var (kind, owner) = owners.TryGetValue(name, out var known) ? known : ("internal", "");
+                items.Add(new(name, kind, owner, rows.GetInt64(1), rows.GetInt64(2), rows.GetInt64(3), rows.GetInt64(4)));
+            }
+        }
+        catch (SqliteException ex) when (ex.Message.Contains("no such table", StringComparison.OrdinalIgnoreCase))
+        {
+            // No dbstat in this build (the bundled Windows SQLite leaves it out): count each b-tree's pages from the
+            // file itself, unless a write-ahead log still holds pages the file doesn't have yet.
+            items.Clear();
+            var wal = new FileInfo(FilePath + "-wal");
+            if (wal.Exists && wal.Length > 0)
+            {
+                measured = false;
+                reason = "The write-ahead log holds changes the file doesn't have yet, so per-table sizes can't be counted until it is checkpointed. File totals are shown.";
+            }
+            else
+            {
+                using var file = new FileStream(FilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                var header = new byte[100];
+                file.ReadExactly(header);
+                var counted = SqliteSpace.WalkPages(file, pageSize, header[20], roots.Keys, pageCount, token);
+                foreach (var (root, name) in roots)
+                {
+                    var (kind, owner) = owners.TryGetValue(name, out var known) ? known : ("internal", "");
+                    var (pages, unused, payload) = counted[root];
+                    items.Add(new(name, kind, owner, pages, pages * pageSize, unused, payload));
+                }
+            }
+        }
+        return new SqliteSpace.Measure(pageSize, pageCount, free, SqliteSpace.AutoVacuumName(Pragma("auto_vacuum")), journal,
+            new FileInfo(FilePath).Length, measured, items, reason);
+    });
+
     public Result Query(string sql, bool explain, CancellationToken token) => Read(token, database =>
     {
         if (string.IsNullOrWhiteSpace(sql) || sql.Contains('\0'))
