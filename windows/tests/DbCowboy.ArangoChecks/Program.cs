@@ -95,6 +95,22 @@ Require(SqlDialect.MySql.CompleteAt("SELECT * FROM sh", 16, tables) is { Items: 
 if (uri is null)
 {
     Require(args.Contains("--parser-only"), "Set DBCOWBOY_TEST_ARANGO_URI or pass --parser-only.");
+    // The graph explorer: merging traversal results, dangling edges, and a layout that is the same every time and stays in bounds.
+    var sample = new ArangoGraph { Graph = "g", Start = "a/1" };
+    using (var hops = System.Text.Json.JsonDocument.Parse("""
+        {"start":{"id":"a/1","label":"one","doc":{"_id":"a/1","name":"one","n":1}},
+         "hops":[{"v":{"id":"b/2","label":"two","doc":{"_id":"b/2"}},"e":{"id":"e/1","from":"a/1","to":"b/2"}},
+                 {"v":null,"e":{"id":"e/2","from":"a/1","to":"b/gone"}},
+                 {"v":{"id":"b/3","label":"three","doc":{"_id":"b/3"}},"e":{"id":"e/3","from":"b/3","to":"a/1"}}]}
+        """)) sample.Merge(hops.RootElement);
+    var sampleReport = sample.Report();
+    var placed = Figures.GraphLayout([new("a/1", "one", 0, true), new("b/2", "two", 1), new("b/3", "three", 1)], [new("a/1", "b/2", ""), new("b/3", "a/1", "")]);
+    var placedAgain = Figures.GraphLayout([new("a/1", "one", 0, true), new("b/2", "two", 1), new("b/3", "three", 1)], [new("a/1", "b/2", ""), new("b/3", "a/1", "")]);
+    if (sample.Nodes.Count != 3 || sample.Edges.Count != 2 || sample.Selected != "a/1" || !sample.Missing.SequenceEqual(["b/gone"]) ||
+        sampleReport.Sections[0].Table.Rows.Count != 3 || !sampleReport.Figure!.Marks.Any(mark => mark.Role == "ring" && mark.Key == "a/1") ||
+        placed["a/1"] != (.5, .5) || !placed.All(pair => placedAgain[pair.Key] == pair.Value && pair.Value.X is >= 0 and <= 1 && pair.Value.Y is >= 0 and <= 1) ||
+        placed["b/2"] == placed["b/3"])
+        throw new InvalidOperationException("The ArangoDB graph explorer merged or placed documents wrongly.");
     Console.WriteLine("ArangoDB URI, transport and filter checks passed.");
     return;
 }
@@ -172,3 +188,18 @@ Require(serverStatus.Facts.Any(fact => fact.Name == "Version" && fact.Value.Leng
     serverStatus.Facts.Any(fact => fact.Name == "Database" && fact.Value == "cowboy_arango_fixture") &&
     serverStatus.Activity.Columns.Contains("AQL") && serverStatus.ActivityNote.Length > 0, "ArangoDB server status failed.");
 Console.WriteLine("ArangoDB server status passed.");
+// The graph explorer against the fixture's registry graph: one hop from a shipment, the dangling edge, then the shortest path.
+var explored = new ArangoGraph { Graph = "registry", Start = "shipments/001" };
+var (walk, walkParameters) = ArangoGraph.Traversal("registry", "shipments/001", 1, "ANY");
+foreach (var row in (await session.RunAql(walk, walkParameters, cancellation.Token)).Rows) explored.Merge(row);
+var (back, backParameters) = ArangoGraph.Traversal("registry", "warehouses/western", 1, "ANY");
+foreach (var row in (await session.RunAql(back, backParameters, cancellation.Token)).Rows) explored.Merge(row, false);
+var path = new ArangoGraph { Graph = "registry", Start = "shipments/001", Target = "warehouses/western" };
+var (shortest, shortestParameters) = ArangoGraph.ShortestPath("registry", "shipments/001", "warehouses/western");
+foreach (var row in (await session.RunAql(shortest, shortestParameters, cancellation.Token)).Rows) path.Merge(row);
+if (explored.Nodes.Select(n => n.Id).Order(StringComparer.Ordinal).SequenceEqual(["shipments/001", "warehouses/western"]) is false ||
+    explored.Edges.Single().Id != "routes/audit" || !explored.Missing.SequenceEqual(["warehouses/missing"]) || explored.Selected != "shipments/001" ||
+    explored.Nodes.Single(n => n.Id == "warehouses/western").Label != "western" || path.Nodes.Count != 2 || path.Edges.Count != 1 ||
+    explored.Report().Figure is null)
+    throw new InvalidOperationException("The ArangoDB graph explorer did not draw the fixture graph.");
+Console.WriteLine("ArangoDB graph explorer passed.");

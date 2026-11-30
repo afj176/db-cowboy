@@ -85,6 +85,24 @@ def explain(query, bindings, index):
 
 
 RECEIVED = "FOR s IN shipments FILTER s.state == @state RETURN s._key"
+
+
+def project(name):
+    """The vertex projection the graph explorer asks for."""
+    return (f"{{ id: {name}._id, label: TO_STRING({name}.name || {name}.title || {name}.label || {name}._key), "
+            f"doc: UNSET({name}, \"_rev\") }}")
+
+
+WALK = ("LET start = DOCUMENT(@start)\nRETURN {\n  start: start == null ? null : " + project("start") +
+        ",\n  hops: (FOR v, e IN 1..@depth ANY @start GRAPH @graph LIMIT 300\n         RETURN { v: v == null ? null : " +
+        project("v") + ", e: { id: e._id, from: e._from, to: e._to } })\n}")
+PATH = ("LET start = DOCUMENT(@start)\nRETURN {\n  start: start == null ? null : " + project("start") +
+        ",\n  hops: (FOR v, e IN ANY SHORTEST_PATH @start TO @target GRAPH @graph\n         RETURN { v: v == null ? null : " +
+        project("v") + ", e: e == null ? null : { id: e._id, from: e._from, to: e._to } })\n}")
+SHIPMENT_VERTEX = {"id": "shipments/001", "label": "001", "doc": {"_key": "001", "_id": "shipments/001", "state": "received"}}
+WAREHOUSE_VERTEX = {"id": "warehouses/western", "label": "western", "doc": WAREHOUSE}
+AUDIT_EDGE = {"id": "routes/audit", "from": "shipments/001", "to": "warehouses/western"}
+DANGLING_EDGE = {"id": "routes/dangling", "from": "shipments/001", "to": "warehouses/missing"}
 SCAN = "FOR s IN shipments FILTER s.state == 'received' RETURN s"
 
 
@@ -140,6 +158,13 @@ def requests(mode):
         ("GET", f"{PREFIX}/query/slow", None, 200,
          [{"id": "41", "query": "FOR s IN shipments RETURN s", "runTime": 1.25, "state": "finished",
            "user": "cowboy_reader", "started": "2026-01-01T00:00:00Z"}]),
+        # Graph explorer: one hop from a shipment (with the dangling edge), then the shortest path to the warehouse.
+        parse(WALK, [], ["start", "depth", "graph"]),
+        cursor(WALK, {"start": "shipments/001", "depth": 1, "graph": "registry"},
+               [{"start": SHIPMENT_VERTEX, "hops": [{"v": WAREHOUSE_VERTEX, "e": AUDIT_EDGE}, {"v": None, "e": DANGLING_EDGE}]}]),
+        parse(PATH, [], ["start", "target", "graph"]),
+        cursor(PATH, {"start": "shipments/001", "target": "warehouses/western", "graph": "registry"},
+               [{"start": SHIPMENT_VERTEX, "hops": [{"v": SHIPMENT_VERTEX, "e": None}, {"v": WAREHOUSE_VERTEX, "e": AUDIT_EDGE}]}]),
     ]
 
 

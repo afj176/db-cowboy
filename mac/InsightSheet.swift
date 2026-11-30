@@ -65,6 +65,10 @@ struct InsightSheet: View {
     /// Receives the key of a clicked mark; returning true closes the sheet.
     var picked: ((String) -> Bool)?
     var figureHeight: CGFloat = 300
+    /// Inputs under the header (such as a graph's start document); they get a closure that reads again.
+    var tools: ((@escaping () -> Void) -> AnyView)?
+    /// When set, a click on a mark calls this and reads again, instead of picked.
+    var expand: ((String) -> Void)?
     @Environment(\.dismiss) private var dismiss
     @State private var report: InsightReport?
     @State private var problem = ""
@@ -85,6 +89,7 @@ struct InsightSheet: View {
                 Button("Refresh") { Task { await refresh() } }.disabled(loading)
                 Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
             }
+            if let tools { tools({ Task { await refresh() } }) }
             if !problem.isEmpty {
                 Text(problem).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
@@ -108,7 +113,13 @@ struct InsightSheet: View {
                 if report.figure != nil || !report.caption.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         if let figure = report.figure {
-                            FigureCanvas(figure: figure) { key in if picked?(key) == true { dismiss() } }
+                            FigureCanvas(figure: figure) { key in
+                                if let expand {
+                                    guard !loading else { return }
+                                    expand(key)
+                                    Task { await refresh() }
+                                } else if picked?(key) == true { dismiss() }
+                            }
                                 .frame(maxHeight: min(figureHeight, figure.height + 30))
                                 .accessibilityLabel(title)
                         }

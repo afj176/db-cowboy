@@ -357,6 +357,7 @@ struct ArangoView: View {
             TrailObjectHeader(path: (selectedCollection ?? selectedGraph) == nil ? "ArangoDB" : (sessionName ?? "ArangoDB"),
                               title: (selectedCollection ?? selectedGraph) ?? sessionName ?? "ArangoDB", type: headerBadge,
                               meta: collection == nil ? nil : "Page \(page + 1) · \(preview.documents.count) documents") {
+                if let graph { ArangoExploreButton(session: session, graph: graph) }
                 EngineServerButton(title: "ArangoDB", load: { [session] in try await session.serverStatus() })
                 EngineReadOnlyPill(engine: .arango)
             }

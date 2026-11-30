@@ -114,6 +114,8 @@ public sealed partial class MainWindow
         int page = 0;
         bool more = false, changing = false;
 
+        Button? explorerOpen = null;
+        Action? hideExplorer = null;
         void UpdateControls()
         {
             bool idle = arangoOperation is null, connected = arangoSession is not null;
@@ -133,6 +135,7 @@ public sealed partial class MainWindow
             edgeSection.Visibility = edgeEndpoints.Children.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
             cancel.Visibility = idle ? Visibility.Collapsed : Visibility.Visible;
             graphSection.Visibility = !aqlMode && graph ? Visibility.Visible : Visibility.Collapsed;
+            if (explorerOpen is not null) explorerOpen.IsEnabled = idle && graph;
             graphSection.IsEnabled = idle;
             documentsPanel.Visibility = aqlMode || graph ? Visibility.Collapsed : Visibility.Visible;
             aqlPanel.Visibility = aqlMode ? Visibility.Visible : Visibility.Collapsed;
@@ -286,6 +289,7 @@ public sealed partial class MainWindow
 
         void ShowGraph()
         {
+            hideExplorer?.Invoke();
             graphPanel.Children.Clear();
             if (graphs.SelectedItem is not ArangoWorkspace.Graph graph)
             {
@@ -326,6 +330,7 @@ public sealed partial class MainWindow
         void ShowMode(bool query)
         {
             server?.Hide();
+            hideExplorer?.Invoke();
             aqlMode = query;
             if (views.Tag is Action<int> select) select(query ? 1 : 0);
             UpdateControls();
@@ -552,7 +557,59 @@ public sealed partial class MainWindow
         server.Open.Click += async (_, _) => await ReadServer();
         server.RefreshRequested += async () => await ReadServer();
         server.Activity.Inspect += InspectCell;
-        var layout = EnginePage(strip, header.Root, CommandRow([views], [server.Open]), statusLine, server.Over());
+
+        // The graph explorer (README, ArangoDB graph): a start document, depth, direction or a path target.
+        var startDocument = new TextBox { Header = "Start document", PlaceholderText = "collection/key", MinWidth = 220 };
+        var depth = new ComboBox { Header = "Depth", ItemsSource = new[] { "1", "2", "3" }, SelectedIndex = 0 };
+        var direction = new ComboBox { Header = "Direction", ItemsSource = new[] { "Any", "Outbound", "Inbound" }, SelectedIndex = 0 };
+        var pathTarget = new TextBox { Header = "Shortest path to (optional)", PlaceholderText = "collection/key", MinWidth = 220 };
+        var draw = Button("Draw", accent: true);
+        draw.VerticalAlignment = VerticalAlignment.Bottom;
+        AutomationProperties.SetName(draw, "Draw the graph from the start document");
+        var explorer = new InsightPane(server.Over(), "Explore", "Explore this named graph from a document",
+            "Draw a document's neighbours, expand them by clicking, or find the shortest path between two documents",
+            Row(startDocument, depth, direction, pathTarget, draw), figureHeight: 470);
+        var explored = new ArangoGraph();
+        async Task Traverse(string from, bool fresh, CancellationToken token)
+        {
+            if (arangoSession is not { } current) return;
+            var (query, parameters) = fresh && explored.Target.Length > 0
+                ? ArangoGraph.ShortestPath(explored.Graph, from, explored.Target)
+                : ArangoGraph.Traversal(explored.Graph, from, fresh ? explored.Depth : 1, fresh ? explored.Direction : "ANY");
+            var result = await current.RunAql(query, parameters, token);
+            token.ThrowIfCancellationRequested();
+            if (fresh) explored.Clear();
+            foreach (var row in result.Rows) explored.Merge(row, fresh);
+            if (!fresh) explored.Select(from);
+            explorer.Show(explored.Report());
+            statusLine.Text = $"{explored.Nodes.Count:N0} documents and {explored.Edges.Count:N0} edges drawn";
+        }
+        Task Explore() => Work("Drawing the graph…", async token =>
+        {
+            if (arangoSession is not { } current || graphs.SelectedItem is not ArangoWorkspace.Graph graph) return;
+            if (string.IsNullOrWhiteSpace(startDocument.Text))
+            {
+                // Start from the first document of the graph's first vertex collection.
+                var first = graph.Edges.SelectMany(e => e.From).Concat(graph.OrphanCollections)
+                    .Select(name => collections.Items.OfType<ArangoWorkspace.Collection>().FirstOrDefault(c => c.Name == name)).FirstOrDefault(c => c is not null);
+                if (first is null) return;
+                var preview = await current.Browse(first, 0, null, token);
+                if (preview.Documents.FirstOrDefault() is { } document && document.TryGetProperty("_id", out var id)) startDocument.Text = id.GetString() ?? "";
+            }
+            explored.Graph = graph.Name;
+            explored.Start = startDocument.Text.Trim();
+            explored.Depth = depth.SelectedIndex + 1;
+            explored.Direction = ArangoGraph.Directions[Math.Max(0, direction.SelectedIndex)];
+            explored.Target = pathTarget.Text.Trim();
+            await Traverse(explored.Start, true, token);
+        });
+        explorerOpen = explorer.Open;
+        hideExplorer = explorer.Hide;
+        explorer.Open.Click += async (_, _) => await Explore();
+        draw.Click += async (_, _) => await Explore();
+        explorer.RefreshRequested += async () => await Explore();
+        explorer.Figure.Picked += async id => await Work("Drawing neighbours…", token => Traverse(id, false, token));
+        var layout = EnginePage(strip, header.Root, CommandRow([views], [explorer.Open, server.Open]), statusLine, explorer.Over());
         UpdateControls();
         return layout;
     }

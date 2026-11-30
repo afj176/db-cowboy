@@ -8,6 +8,8 @@
 #include "workspace_shortcut.hpp"
 
 #include "arango_workspace.hpp"
+#include "arango_graph.hpp"
+#include "insight_window.hpp"
 #include "sql_highlighter.hpp"
 
 #include <adwaita.h>
@@ -414,6 +416,96 @@ class ArangoView : public EnginePage {
         }
     }
 
+    // The graph explorer (README, ArangoDB graph): a window with a start document, depth, direction and an optional
+    // path target; a click on a document draws its neighbours.
+    struct Exploration {
+        ArangoGraph graph;
+        bool fresh = true;
+        std::string from;
+        std::vector<std::string> firstCollections;
+        GtkWidget *start{}, *depth{}, *direction{}, *target{};
+    };
+
+    void exploreGraph() {
+        const auto index = selected(graphs);
+        if (!session || index < 0) return;
+        const auto& chosen = graphEntries.at(static_cast<size_t>(index));
+        auto exploration = std::make_shared<Exploration>();
+        exploration->graph.graph = chosen.name;
+        for (const auto& edge : chosen.edges) for (const auto& name : edge.from) exploration->firstCollections.push_back(name);
+        for (const auto& name : chosen.orphanCollections) exploration->firstCollections.push_back(name);
+        auto tools = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        auto entry = [&](const char* placeholder, const char* name) {
+            auto widget = gtk_entry_new();
+            gtk_entry_set_placeholder_text(GTK_ENTRY(widget), placeholder);
+            gtk_accessible_update_property(GTK_ACCESSIBLE(widget), GTK_ACCESSIBLE_PROPERTY_LABEL, name, -1);
+            gtk_widget_set_hexpand(widget, true);
+            gtk_box_append(GTK_BOX(tools), widget);
+            return widget;
+        };
+        exploration->start = entry("Start document, e.g. collection/key", "Start document");
+        static const char* depths[] = {"1 step", "2 steps", "3 steps", nullptr};
+        static const char* ways[] = {"Any direction", "Outbound", "Inbound", nullptr};
+        exploration->depth = gtk_drop_down_new_from_strings(depths);
+        exploration->direction = gtk_drop_down_new_from_strings(ways);
+        gtk_box_append(GTK_BOX(tools), exploration->depth);
+        gtk_box_append(GTK_BOX(tools), exploration->direction);
+        exploration->target = entry("Shortest path to (optional)", "Shortest path to");
+        auto draw = gtk_button_new_with_label("Draw");
+        gtk_widget_add_css_class(draw, "suggested-action");
+        gtk_box_append(GTK_BOX(tools), draw);
+        auto read = [](const std::shared_ptr<Exploration>& state) {
+            // Runs on the worker thread; the main thread set the request before the read started.
+            const auto& graph = state->graph;
+            std::pair<std::string, std::string> request;
+            if (state->fresh && !graph.target.empty()) request = ArangoGraph::shortestPath(graph.graph, state->from, graph.target);
+            else request = ArangoGraph::traversal(graph.graph, state->from, state->fresh ? graph.depth : 1, state->fresh ? graph.direction : "ANY");
+            return request;
+        };
+        auto state = InsightWindow::open(window, "ArangoDB graph", chosen.name + " · explore from a document",
+            [current = session, exploration, read](GCancellable* cancel) {
+                std::lock_guard guard(exploration->graph.lock);
+                auto& graph = exploration->graph;
+                if (exploration->fresh && exploration->from.empty()) {
+                    // Start from the first document of the graph's first vertex collection.
+                    for (const auto& name : exploration->firstCollections) {
+                        const auto first = current->runAql("FOR d IN @@source LIMIT 1 RETURN d._id", "{\"@source\": \"" + name + "\"}", cancel);
+                        if (!first.rows.empty()) { exploration->from = first.rows[0].json; break; }
+                    }
+                    if (exploration->from.size() > 1 && exploration->from.front() == '"') exploration->from = exploration->from.substr(1, exploration->from.size() - 2);
+                    graph.start = exploration->from;
+                }
+                const auto [query, parameters] = read(exploration);
+                const auto result = current->runAql(query, parameters, cancel);
+                if (exploration->fresh) graph.clear();
+                for (const auto& row : result.rows) graph.merge(row.json, exploration->fresh);
+                if (!exploration->fresh) graph.select(exploration->from);
+                return graph.report();
+            },
+            [exploration](const std::shared_ptr<InsightWindow::State>& window, const std::string& id) {
+                if (window->pending) return;
+                exploration->fresh = false;
+                exploration->from = id;
+                InsightWindow::read(window);
+            }, tools, 470);
+        auto held = new std::weak_ptr<InsightWindow::State>(state);
+        g_object_set_data_full(G_OBJECT(draw), "insight", held, +[](gpointer data) { delete static_cast<std::weak_ptr<InsightWindow::State>*>(data); });
+        g_object_set_data(G_OBJECT(draw), "exploration", exploration.get());
+        g_signal_connect(draw, "clicked", G_CALLBACK(+[](GtkButton* button, gpointer) {
+            auto window = static_cast<std::weak_ptr<InsightWindow::State>*>(g_object_get_data(G_OBJECT(button), "insight"))->lock();
+            auto exploration = static_cast<Exploration*>(g_object_get_data(G_OBJECT(button), "exploration"));
+            if (!window || window->pending) return;
+            auto& graph = exploration->graph;
+            graph.start = gtk_editable_get_text(GTK_EDITABLE(exploration->start));
+            graph.depth = static_cast<int>(gtk_drop_down_get_selected(GTK_DROP_DOWN(exploration->depth))) + 1;
+            graph.direction = ArangoGraph::directions[std::min<guint>(gtk_drop_down_get_selected(GTK_DROP_DOWN(exploration->direction)), 2)];
+            graph.target = gtk_editable_get_text(GTK_EDITABLE(exploration->target));
+            exploration->fresh = true;
+            exploration->from = graph.start;
+            InsightWindow::read(window);
+        }), nullptr);
+    }
+
     void graph() {
         if (changing) return;
         while (auto child = gtk_widget_get_first_child(graphContent)) gtk_box_remove(GTK_BOX(graphContent), child);
@@ -438,6 +530,12 @@ class ArangoView : public EnginePage {
         if (!chosen.orphanCollections.empty()) graphCollections(graphContent, "Orphan vertex collections", chosen.orphanCollections);
         if (chosen.edges.empty() && chosen.orphanCollections.empty())
             gtk_box_append(GTK_BOX(graphContent), caption("No collections are declared for this graph."));
+        auto explore = gtk_button_new_with_label("Explore graph…");
+        gtk_widget_set_halign(explore, GTK_ALIGN_START);
+        gtk_widget_add_css_class(explore, "suggested-action");
+        gtk_widget_set_tooltip_text(explore, "Draw a document's neighbours, expand them by clicking, or find the shortest path between two documents");
+        g_signal_connect_swapped(explore, "clicked", G_CALLBACK(+[](ArangoView* view) { view->exploreGraph(); }), this);
+        gtk_box_prepend(GTK_BOX(graphContent), explore);
         set(heading, chosen.name + " · Named graph");
         if (session) announceObject({session->name(), chosen.name, "Graph", ""});
         controls();

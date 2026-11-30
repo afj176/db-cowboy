@@ -121,7 +121,32 @@ int runArangoCheck() {
             const auto status = arango.serverStatus(nullptr);
             require(hasFact(status, "Version") && std::ranges::any_of(status.facts, [](const auto& fact) { return fact.name == "Database" && fact.value == "cowboy_arango_fixture"; }) &&
                 std::ranges::find(status.activity.columns, "AQL") != status.activity.columns.end() && !status.note.empty(), "ArangoDB server status failed.");
-            std::cout << "ArangoDB collection discovery, documents, typed filters, named graphs, AQL and server status passed.\n";
+            // The graph explorer against the fixture's registry graph: one hop from a shipment, the dangling edge, then the
+            // shortest path; and the first document of a vertex collection, as the explorer picks it.
+            ArangoGraph explored;
+            explored.graph = "registry";
+            explored.start = "shipments/001";
+            const auto [walk, walkParameters] = ArangoGraph::traversal("registry", "shipments/001", 1, "ANY");
+            for (const auto& row : arango.runAql(walk, walkParameters, nullptr).rows) explored.merge(row.json);
+            const auto [back, backParameters] = ArangoGraph::traversal("registry", "warehouses/western", 1, "ANY");
+            for (const auto& row : arango.runAql(back, backParameters, nullptr).rows) explored.merge(row.json, false);
+            ArangoGraph path;
+            const auto [shortest, shortestParameters] = ArangoGraph::shortestPath("registry", "shipments/001", "warehouses/western");
+            for (const auto& row : arango.runAql(shortest, shortestParameters, nullptr).rows) path.merge(row.json);
+            const auto firstDocument = arango.runAql("FOR d IN @@source LIMIT 1 RETURN d._id", "{\"@source\": \"warehouses\"}", nullptr);
+            require(explored.nodes.size() == 2 && explored.nodes.contains("shipments/001") && explored.nodes.contains("warehouses/western") &&
+                explored.edges.size() == 1 && explored.edges.contains("routes/audit") && explored.missing == std::vector<std::string>{"warehouses/missing"} &&
+                explored.selected == "shipments/001" && explored.nodes.at("warehouses/western").label == "western" && path.nodes.size() == 2 &&
+                path.edges.size() == 1 && explored.report().figure && firstDocument.rows.size() == 1 && firstDocument.rows[0].json == "\"warehouses/western\"",
+                "The ArangoDB graph explorer did not draw the fixture graph.");
+            // A layout that is the same every time, keeps the centre fixed and stays in bounds.
+            const std::vector<Figures::GraphNode> sampleNodes{{"a/1", "one", 0, true}, {"b/2", "two", 1}, {"b/3", "three", 1}};
+            const std::vector<Figures::GraphEdge> sampleEdges{{"a/1", "b/2", ""}, {"b/3", "a/1", ""}};
+            const auto placed = Figures::graphLayout(sampleNodes, sampleEdges), again = Figures::graphLayout(sampleNodes, sampleEdges);
+            require(placed == again && placed.at("a/1") == std::pair{0.5, 0.5} && placed.at("b/2") != placed.at("b/3") &&
+                std::ranges::all_of(placed, [](const auto& pair) { return pair.second.first >= 0 && pair.second.first <= 1 && pair.second.second >= 0 && pair.second.second <= 1; }),
+                "The graph layout moved, drifted or left its bounds.");
+            std::cout << "ArangoDB collection discovery, documents, typed filters, named graphs, AQL, server status and the graph explorer passed.\n";
             return 0;
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';

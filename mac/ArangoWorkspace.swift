@@ -615,5 +615,27 @@ struct ArangoWorkspace: Sendable {
               status.facts.contains(where: { $0.name == "Database" && $0.value == "cowboy_arango_fixture" }),
               status.activity.columns.contains("AQL"), !status.note.isEmpty
         else { throw Failure("ArangoDB server status failed.") }
+        // The graph explorer against the fixture's registry graph: one hop from a shipment with its dangling edge, then
+        // the shortest path to the warehouse.
+        let explored = ArangoGraph()
+        explored.graph = "registry"
+        explored.start = "shipments/001"
+        let walk = try ArangoGraph.traversal(graph: "registry", from: "shipments/001", depth: 1, direction: "ANY")
+        for row in try await session.runAql(walk.query, parameters: walk.parameters).rows { try explored.merge(row.json) }
+        let path = ArangoGraph()
+        let shortest = ArangoGraph.shortestPath(graph: "registry", from: "shipments/001", to: "warehouses/western")
+        for row in try await session.runAql(shortest.query, parameters: shortest.parameters).rows { try path.merge(row.json) }
+        guard Set(explored.nodes.keys) == ["shipments/001", "warehouses/western"], Array(explored.edges.keys) == ["routes/audit"],
+              explored.missing == ["warehouses/missing"], explored.selected == "shipments/001",
+              explored.nodes["warehouses/western"]?.label == "western", path.nodes.count == 2, path.edges.count == 1,
+              explored.report().figure != nil else {
+            throw Failure("The ArangoDB graph explorer did not draw the fixture graph.")
+        }
+        let placed = Figures.graphLayout([.init(id: "a/1", label: "one", group: 0, center: true), .init(id: "b/2", label: "two", group: 1),
+                                          .init(id: "b/3", label: "three", group: 1)], [.init(from: "a/1", to: "b/2", label: ""), .init(from: "b/3", to: "a/1", label: "")])
+        guard placed["a/1"]! == (0.5, 0.5), placed["b/2"]! != placed["b/3"]!,
+              placed.values.allSatisfy({ (0...1).contains($0.x) && (0...1).contains($0.y) }) else {
+            throw Failure("The graph layout moved its centre or left its bounds.")
+        }
     }
 }
