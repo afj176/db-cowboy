@@ -129,7 +129,7 @@ enum SqliteSpace {
                 let cells = u16(header + 3)
                 let content = u16(header + 5) == 0 ? 65536 : u16(header + 5)
                 let pointers = header + (interior ? 12 : 8)
-                counted.unused += content - pointers - 2 * cells + Int64(page[Int(header) + 7]) + reserved
+                counted.unused += content - pointers - 2 * cells + Int64(page[Int(header) + 7])
                 var free = u16(header + 1), guardCount: Int64 = 0
                 while free != 0 && guardCount < pageSize {
                     counted.unused += u16(free + 2)
@@ -158,7 +158,7 @@ enum SqliteSpace {
                         counted.pages += 1
                         let here = min(left, usable - 4)
                         left -= here
-                        counted.unused += usable - 4 - here + reserved
+                        counted.unused += usable - 4 - here
                         next = u32(0)
                     }
                 }
