@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine_uri.hpp"
+#include "server_overview.hpp"
 
 #include <mongoc/mongoc.h>
 #include <json-glib/json-glib.h>
@@ -247,6 +248,94 @@ public:
         const auto [start, end] = authority(address);
         const auto at = address.rfind('@', end - 1);
         return at != std::string::npos && at >= start;
+    }
+
+    // Runs an admin command; returns the reply as a JSON object node, or null with the server's error code.
+    std::pair<std::unique_ptr<JsonNode, decltype(&json_node_unref)>, uint32_t> adminCommand(const char* json) const {
+        std::unique_ptr<JsonNode, decltype(&json_node_unref)> none(nullptr, json_node_unref);
+        bson_error_t failure;
+        std::unique_ptr<bson_t, decltype(&bson_destroy)> command(bson_new_from_json(reinterpret_cast<const uint8_t*>(json), -1, &failure), bson_destroy);
+        if (!command) return {std::move(none), 0};
+        bson_t reply;
+        const bool ok = mongoc_client_command_simple(client.get(), "admin", command.get(), nullptr, &reply, &failure);
+        if (!ok) { bson_destroy(&reply); return {std::move(none), failure.code}; }
+        std::unique_ptr<char, decltype(&bson_free)> text(bson_as_relaxed_extended_json(&reply, nullptr), bson_free);
+        bson_destroy(&reply);
+        std::unique_ptr<JsonParser, decltype(&g_object_unref)> parser(json_parser_new(), g_object_unref);
+        if (!text || !json_parser_load_from_data(parser.get(), text.get(), -1, nullptr)) return {std::move(none), 0};
+        return {std::unique_ptr<JsonNode, decltype(&json_node_unref)>(json_node_copy(json_parser_get_root(parser.get())), json_node_unref), 0};
+    }
+
+    static std::string field(JsonNode* node, std::initializer_list<const char*> path) {
+        for (const auto* part : path) {
+            if (!node || !JSON_NODE_HOLDS_OBJECT(node)) return "";
+            node = json_object_get_member(json_node_get_object(node), part);
+        }
+        if (!node) return "";
+        if (JSON_NODE_HOLDS_OBJECT(node)) {
+            for (const auto* wrapper : {"$numberLong", "$date"})
+                if (auto inner = json_object_get_member(json_node_get_object(node), wrapper); inner && JSON_NODE_HOLDS_VALUE(inner))
+                    return json_node_get_value_type(inner) == G_TYPE_STRING ? json_node_get_string(inner) : "";
+            return "";
+        }
+        if (!JSON_NODE_HOLDS_VALUE(node)) return "";
+        switch (json_node_get_value_type(node)) {
+            case G_TYPE_STRING: return json_node_get_string(node);
+            case G_TYPE_INT64: return std::to_string(json_node_get_int(node));
+            case G_TYPE_BOOLEAN: return json_node_get_boolean(node) ? "true" : "false";
+            case G_TYPE_DOUBLE: { std::unique_ptr<char, decltype(&g_free)> text(g_strdup_printf("%g", json_node_get_double(node)), g_free); return text.get(); }
+            default: return "";
+        }
+    }
+
+    // Version, role and replica set from hello and buildInfo; uptime, connections and operation counts from
+    // serverStatus when the account may read it; and this account's running operations from $currentOp.
+    ServerOverview serverStatus(GCancellable* cancel = nullptr) const {
+        if (cancel && g_cancellable_is_cancelled(cancel)) throw std::runtime_error("Cancelled.");
+        auto [hello, helloCode] = adminCommand(R"({"hello": 1})");
+        if (!hello) throw std::runtime_error("MongoDB did not answer. Check the endpoint, TLS, and credentials.");
+        auto [build, buildCode] = adminCommand(R"({"buildInfo": 1})");
+        auto [status, statusCode] = adminCommand(R"({"serverStatus": 1})");
+        (void)helloCode; (void)buildCode; (void)statusCode;
+        const bool primary = field(hello.get(), {"isWritablePrimary"}) == "true" || field(hello.get(), {"ismaster"}) == "true";
+        const auto setName = field(hello.get(), {"setName"});
+        const auto role = primary ? (setName.empty() ? "Standalone" : "Primary") : field(hello.get(), {"secondary"}) == "true" ? "Secondary" : "Other member";
+        std::string counters;
+        if (status) for (const auto* name : {"query", "insert", "update", "delete", "getmore", "command"})
+            counters += (counters.empty() ? "" : " · ") + std::string(name) + " " + field(status.get(), {"opcounters", name});
+        ServerOverview overview;
+        overview.facts = ServerFacts::kept({
+            {"Version", field(build.get(), {"version"})}, {"Role", role}, {"Replica set", setName},
+            {"Up for", status ? ServerFacts::uptime(ServerFacts::number(field(status.get(), {"uptime"}))) : ""},
+            {"Connections", status ? field(status.get(), {"connections", "current"}) + " open · " + field(status.get(), {"connections", "available"}) + " available" : ""},
+            {"Operations since start", counters},
+            {"Memory in use", status ? field(status.get(), {"mem", "resident"}) + " MB" : ""},
+            {"Server status", status ? "" : "Uptime, connections and counters need the clusterMonitor role."}});
+        overview.activity.columns = {"Operation", "Type", "Namespace", "Seconds", "Client", "Description"};
+        auto [current, currentCode] = adminCommand(R"({"aggregate": 1, "pipeline": [{"$currentOp": {"allUsers": false, "idleConnections": false}}, {"$limit": 100}], "cursor": {}})");
+        if (current) {
+            auto cursorNode = JSON_NODE_HOLDS_OBJECT(current.get()) ? json_object_get_member(json_node_get_object(current.get()), "cursor") : nullptr;
+            auto batch = cursorNode && JSON_NODE_HOLDS_OBJECT(cursorNode) ? json_object_get_member(json_node_get_object(cursorNode), "firstBatch") : nullptr;
+            if (batch && JSON_NODE_HOLDS_ARRAY(batch)) {
+                auto items = json_node_get_array(batch);
+                for (guint i = 0; i < json_array_get_length(items); ++i) {
+                    auto op = json_array_get_element(items, i);
+                    std::string description = field(op, {"desc"});
+                    if (auto command = JSON_NODE_HOLDS_OBJECT(op) ? json_object_get_member(json_node_get_object(op), "command") : nullptr) {
+                        std::unique_ptr<char, decltype(&g_free)> text(json_to_string(command, false), g_free);
+                        description = text.get();
+                        if (g_utf8_strlen(description.c_str(), -1) > 300)
+                            description = description.substr(0, static_cast<size_t>(g_utf8_offset_to_pointer(description.c_str(), 300) - description.c_str())) + "…";
+                    }
+                    overview.activity.rows.push_back({field(op, {"opid"}), field(op, {"op"}), field(op, {"ns"}), field(op, {"secs_running"}), field(op, {"client"}), description});
+                    overview.activity.nullColumns.push_back(std::vector<bool>(6, false));
+                }
+            }
+            overview.note = "Operations this account is running now. Other users' operations need the inprog privilege.";
+        } else {
+            overview.note = "Running operations are unavailable (server code " + std::to_string(currentCode) + ").";
+        }
+        return overview;
     }
 
     std::vector<Source> refreshCollections(GCancellable* cancel = nullptr) {

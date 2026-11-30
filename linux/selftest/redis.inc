@@ -92,7 +92,16 @@ int runRedisCheck() {
                 require(!reset.entries.empty() && reset.entries.front().name == first.entries.front().name,
                     "A Redis continuation for a different data type must restart at the first page.");
             }
-            std::cout << "Redis endpoint, bounded SCAN, field filtering, binary preview, TTL and data type checks passed.\n";
+            // Server status from INFO, and the connected clients (the fixture account may run CLIENT LIST).
+            const auto parsed = ServerFacts::parseInfo("# Server\r\nredis_version:8.0.2\r\n\r\n# Stats\r\nkeyspace_hits:3\r\n");
+            const auto clients = ServerFacts::parseClients("id=7 addr=127.0.0.1:5000 name= idle=0 db=3 cmd=client|list user=cowboy_reader\n");
+            require(parsed.size() == 2 && parsed.at("keyspace_hits") == "3" && clients.rows.size() == 1 && clients.rows[0][3] == "3" &&
+                clients.rows[0][6] == "cowboy_reader" && ServerFacts::uptime(125.0) == "2 min 5 s" && ServerFacts::hitRate(3.0, 1.0) == "75.0%",
+                "Redis INFO, CLIENT LIST or formatting failed.");
+            auto hasFact = [](const ServerOverview& overview, const char* name) { return std::ranges::any_of(overview.facts, [&](const auto& fact) { return fact.name == name && !fact.value.empty(); }); };
+            const auto status = redis.serverStatus(nullptr);
+            require(hasFact(status, "Version") && hasFact(status, "Memory in use") && !status.activity.rows.empty(), "Redis server status failed.");
+            std::cout << "Redis endpoint, bounded SCAN, field filtering, binary preview, TTL, data type and server status checks passed.\n";
             return 0;
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';

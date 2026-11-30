@@ -105,7 +105,13 @@ int runMongoCheck() {
             rejects(R"([{"$facet":{"nested":[{"$merge":"target"}]}}])", true);
             rejects(R"([{"$match":{}},{"$out":"target"}])", true, MongoWorkspace::StagePreview{1, true});
             rejects(R"([{"$match":{}}])", true, MongoWorkspace::StagePreview{2, false});
-            std::cout << "MongoDB discovery, BSON inspection, filtering, aggregation, indexes and validation passed.\n";
+            // Server status: hello and buildInfo work for any account; serverStatus needs clusterMonitor, which the reader lacks.
+            auto hasFact = [](const ServerOverview& overview, const char* name) { return std::ranges::any_of(overview.facts, [&](const auto& fact) { return fact.name == name && !fact.value.empty(); }); };
+            const auto status = mongo.serverStatus(nullptr);
+            if (!hasFact(status, "Version") || !hasFact(status, "Role") || status.note.empty() ||
+                std::ranges::none_of(status.facts, [](const auto& fact) { return fact.name == "Server status" && fact.value.find("clusterMonitor") != std::string::npos; }))
+                throw std::runtime_error("MongoDB server status failed.");
+            std::cout << "MongoDB discovery, BSON inspection, filtering, aggregation, indexes, validation and server status passed.\n";
             return 0;
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';

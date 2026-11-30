@@ -3,6 +3,7 @@
 #include "engine_page.hpp"
 #include "engine_query.hpp"
 #include "plan_steps.hpp"
+#include "server_window.hpp"
 #include "result_chart.hpp"
 #include "workspace_shortcut.hpp"
 
@@ -641,6 +642,14 @@ public:
             }, [view, result] { view->showCollections(std::move(*result)); });
         }));
         gtk_widget_add_css_class(refresh, "flat");
+        auto serverButton = gtk_button_new_with_label("Server status");
+        gtk_widget_add_css_class(serverButton, "flat");
+        gtk_widget_set_tooltip_text(serverButton, "Version, uptime, connections and what is running on the server now");
+        gtk_box_append(GTK_BOX(explorer), serverButton);
+        g_signal_connect_swapped(serverButton, "clicked", G_CALLBACK(+[](ArangoView* view) {
+            if (!view->session) return;
+            ServerWindow::open(GTK_WINDOW(view->window), "ArangoDB", [current = view->session](GCancellable* cancel) { return current->serverStatus(cancel); });
+        }), this);
         gtk_box_append(GTK_BOX(explorer), capsLabel("Graphs"));
         graphs = gtk_list_box_new();
         gtk_widget_add_css_class(graphs, "object-list");

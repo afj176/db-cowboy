@@ -4,6 +4,7 @@
 #include "workspace_shortcut.hpp"
 
 #include "mongo_workspace.hpp"
+#include "server_window.hpp"
 #include "rowdy_art.hpp"
 
 #include <gtk/gtk.h>
@@ -44,6 +45,9 @@ class MongoView : public EnginePage {
     std::optional<MongoWorkspace::DocumentOrder> appliedOrder;
     std::optional<AggregationRead> appliedAggregation;
     std::shared_ptr<MongoWorkspace> session;
+    // The address and database of the open session, for the Server window's own client (libmongoc clients are not
+    // shared between threads). The password stays in memory only, as it does in the session.
+    std::string sessionAddress, sessionDatabase;
     std::vector<MongoWorkspace::Source> sources;
     MongoWorkspace::Preview preview;
     std::unique_ptr<GCancellable, decltype(&g_object_unref)> operation{nullptr, g_object_unref};
@@ -230,12 +234,14 @@ class MongoView : public EnginePage {
         auto result = std::make_shared<Connection>();
         std::string address = gtk_editable_get_text(GTK_EDITABLE(endpoint));
         std::string name = gtk_editable_get_text(GTK_EDITABLE(database));
-        run("Connecting to MongoDB…", [result, address, name = std::move(name)](GCancellable* cancel) {
+        run("Connecting to MongoDB…", [result, address, name](GCancellable* cancel) {
             result->session = std::make_shared<MongoWorkspace>(address, name);
             result->sources = result->session->refreshCollections(cancel);
-        }, [this, result, address] {
+        }, [this, result, address, name] {
             const bool switching = session != nullptr;
             session = result->session;
+            sessionAddress = address;
+            sessionDatabase = name;
             gtk_editable_set_text(GTK_EDITABLE(endpoint), "");
             gtk_editable_set_text(GTK_EDITABLE(database), "");
             gtk_editable_set_text(GTK_EDITABLE(objectSearch), "");
@@ -753,6 +759,14 @@ public:
         gtk_box_append(GTK_BOX(explorer), scroll(collections, 115));
         refresh = button(explorer, "Refresh collections", G_CALLBACK(+[](MongoView* view) { view->refreshCollections(); }), this);
         gtk_widget_add_css_class(refresh, "flat");
+        auto serverButton = gtk_button_new_with_label("Server status");
+        gtk_widget_add_css_class(serverButton, "flat");
+        gtk_widget_set_tooltip_text(serverButton, "Version, uptime, connections and what is running on the server now");
+        gtk_box_append(GTK_BOX(explorer), serverButton);
+        g_signal_connect_swapped(serverButton, "clicked", G_CALLBACK(+[](MongoView* view) {
+            if (!view->session) return;
+            ServerWindow::open(GTK_WINDOW(view->window), "MongoDB", [address = view->sessionAddress, name = view->sessionDatabase](GCancellable* cancel) { return MongoWorkspace(address, name).serverStatus(cancel); });
+        }), this);
         sidebarRoot = explorer;
 
         // Content: Documents / Aggregation / Indexes / Validation, the filter row, then documents beside their fields.

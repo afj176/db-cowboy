@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine_uri.hpp"
+#include "server_overview.hpp"
 
 #include <curl/curl.h>
 #include <gio/gio.h>
@@ -254,6 +255,46 @@ public:
     }
 
     const std::string& name() const { return identity; }
+
+    // The server's version, license and mode, and the AQL queries running now and recently slow.
+    ServerOverview serverStatus(GCancellable* cancel) const {
+        const auto version = request("_api/version?details=true", "GET", "", cancel);
+        auto root = object(version.get());
+        auto detailsNode = json_object_get_member(root, "details");
+        auto details = detailsNode && JSON_NODE_HOLDS_OBJECT(detailsNode) ? json_node_get_object(detailsNode) : nullptr;
+        const auto detail = [&](const char* key) { return details ? string(details, key) : std::string{}; };
+        auto license = string(root, "license");
+        if (license == "enterprise") license = "Enterprise"; else if (license == "community") license = "Community";
+        ServerOverview overview;
+        overview.facts = ServerFacts::kept({{"Version", string(root, "version")}, {"License", license}, {"Deployment", detail("mode")},
+            {"Role", detail("role")}, {"Storage engine", detail("engine")}, {"Database", identity.substr(identity.rfind('/') + 1)}});
+        overview.activity.columns = {"Query", "State", "Seconds", "User", "Started", "AQL"};
+        std::string notes = "AQL queries running now and recent slow queries in this database.";
+        for (const auto& [path, label] : {std::pair{"_api/query/current", "running"}, std::pair{"_api/query/slow", "slow"}}) {
+            try {
+                const auto list = request(path, "GET", "", cancel);
+                if (!JSON_NODE_HOLDS_ARRAY(list.get())) continue;
+                auto items = json_node_get_array(list.get());
+                for (guint i = 0; i < std::min<guint>(json_array_get_length(items), 100); ++i) {
+                    auto item = json_array_get_element(items, i);
+                    if (!JSON_NODE_HOLDS_OBJECT(item)) continue;
+                    auto query = json_node_get_object(item);
+                    auto aql = string(query, "query");
+                    if (g_utf8_strlen(aql.c_str(), -1) > 300)
+                        aql = aql.substr(0, static_cast<size_t>(g_utf8_offset_to_pointer(aql.c_str(), 300) - aql.c_str())) + "…";
+                    std::unique_ptr<char, decltype(&g_free)> seconds(g_strdup_printf("%.2f", number(query, "runTime")), g_free);
+                    const auto state = string(query, "state");
+                    overview.activity.rows.push_back({string(query, "id"), std::string(label) == "slow" ? "Finished, slow" : state.empty() ? "Running" : state,
+                        seconds.get(), string(query, "user"), string(query, "started"), aql});
+                    overview.activity.nullColumns.push_back(std::vector<bool>(6, false));
+                }
+            } catch (const std::exception& error) {
+                notes += std::string(" The ") + label + " query list is unavailable: " + error.what();
+            }
+        }
+        overview.note = notes;
+        return overview;
+    }
 
     /// The server's own message for a query error (AQL syntax, a missing collection or bind parameter).
     static std::optional<std::string> queryError(long status, const std::string& body) {

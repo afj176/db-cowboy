@@ -37,6 +37,9 @@ Across every database:
   each time, and a **Production** flag that keeps a warning in view. Paste a connection string and the fields fill in.
 - **A query editor for every engine** that colors its own language (SQL dialects, CQL and AQL), runs with Ctrl Enter
   (⌘Return on macOS), keeps recent queries for each connection and saves queries by name.
+- **Server status** for MySQL, MariaDB, MongoDB, Redis, ArangoDB, Cassandra and ScyllaDB: version, uptime, connections
+  and health figures such as cache and buffer pool hit rates, and what is running now (processlist, `$currentOp`,
+  `CLIENT LIST`, running AQL queries or connected clients). When the account lacks a privilege, the view says which.
 - **Read-only by default.** Turn on editing for a session when you mean it. PostgreSQL changes are shown in full and
   confirmed before they run; the other engines are read-only.
 - **SSH tunnels** for PostgreSQL. The first time you reach a bastion, DB Cowboy shows its key fingerprint and waits

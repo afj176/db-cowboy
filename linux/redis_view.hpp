@@ -4,6 +4,7 @@
 #include "workspace_shortcut.hpp"
 
 #include "redis_workspace.hpp"
+#include "server_window.hpp"
 
 #include <gtk/gtk.h>
 
@@ -603,6 +604,14 @@ public:
         keys = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
         gtk_widget_add_css_class(keys, "key-groups");
         gtk_box_append(GTK_BOX(sidebar), scroll(keys));
+        auto serverButton = gtk_button_new_with_label("Server status");
+        gtk_widget_add_css_class(serverButton, "flat");
+        gtk_widget_set_tooltip_text(serverButton, "Version, uptime, connections and what is running on the server now");
+        gtk_box_append(GTK_BOX(sidebar), serverButton);
+        g_signal_connect_swapped(serverButton, "clicked", G_CALLBACK(+[](RedisView* view) {
+            if (!view->session) return;
+            ServerWindow::open(GTK_WINDOW(view->window), "Redis", [current = view->session](GCancellable* cancel) { return current->serverStatus(cancel); });
+        }), this);
         sidebarRoot = sidebar;
 
         // Content: Fields / Key details / TTL as a segmented control, then the selected view.

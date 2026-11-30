@@ -40,7 +40,12 @@ int runCqlCheck() {
                 if (typed.rows.rows.size() != 1 || typed.rows.rows[0][0] != "0xFF0009 · 3 bytes" ||
                     typed.rows.rows[0][1] != "[cold, checked]" || !typed.rows.isNull(0, 2) || std::stoi(typed.rows.rows[0][3]) <= 0)
                     throw std::runtime_error("CQL binary, collection, null or TTL decoding failed.");
-                std::cout << cql.engine << " table discovery, key metadata, paging, and typed values passed.\n";
+                const auto status = cql.serverStatus(nullptr);
+                if (std::ranges::none_of(status.facts, [&](const auto& fact) { return fact.name == "Engine" && fact.value == cql.engine; }) ||
+                    std::ranges::none_of(status.facts, [](const auto& fact) { return fact.name == "Nodes" && fact.value == "1"; }) ||
+                    status.note.empty() || (cql.engine == "Cassandra" && status.activity.rows.empty()))
+                    throw std::runtime_error("CQL server status failed: " + status.note);
+                std::cout << cql.engine << " table discovery, key metadata, paging, typed values and server status passed.\n";
             } else std::cout << "CQL read-only statement guard passed.\n";
             return 0;
         } catch (const std::exception& error) {

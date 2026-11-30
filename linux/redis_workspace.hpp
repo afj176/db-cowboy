@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine_uri.hpp"
+#include "server_overview.hpp"
 
 #include <gio/gio.h>
 #include <hiredis/hiredis.h>
@@ -323,6 +324,45 @@ public:
             groups[position->second].indexes.push_back(index);
         }
         return groups;
+    }
+
+    // Version, uptime, memory, throughput, cache hit rate and persistence from INFO, and the connected clients from
+    // CLIENT LIST when the account may run it.
+    ServerOverview serverStatus(GCancellable* cancellation) const {
+        Connection connection(*this, cancellation);
+        const auto info = ServerFacts::parseInfo(std::string(bytes(*connection.call({"INFO"}))));
+        const auto get = [&](const char* key) { const auto found = info.find(key); return found == info.end() ? std::string{} : found->second; };
+        std::string product = get("redis_version").empty() ? "" : "Redis";
+        if (const auto name = get("server_name"); !name.empty()) product = std::string(1, g_ascii_toupper(name[0])) + name.substr(1);
+        const auto version = get("valkey_version").empty() ? get("redis_version") : get("valkey_version");
+        std::string lastSave;
+        if (const auto seconds = ServerFacts::number(get("rdb_last_save_time")); seconds && *seconds > 0) {
+            std::unique_ptr<GDateTime, decltype(&g_date_time_unref)> time(g_date_time_new_from_unix_local(static_cast<gint64>(*seconds)), g_date_time_unref);
+            std::unique_ptr<char, decltype(&g_free)> text(time ? g_date_time_format(time.get(), "%x %X") : g_strdup(""), g_free);
+            lastSave = text.get();
+        }
+        std::string memory;
+        if (!get("used_memory_human").empty()) {
+            memory = get("used_memory_human") + " · peak " + get("used_memory_peak_human");
+            if (!get("maxmemory_human").empty() && get("maxmemory_human") != "0B") memory += " · limit " + get("maxmemory_human");
+        }
+        ServerOverview overview;
+        overview.facts = ServerFacts::kept({
+            {"Version", product.empty() ? version : product + " " + version}, {"Mode", get("redis_mode")}, {"Role", get("role")},
+            {"Up for", ServerFacts::uptime(ServerFacts::number(get("uptime_in_seconds")))},
+            {"Clients", get("connected_clients")}, {"Memory in use", memory}, {"Eviction policy", get("maxmemory_policy")},
+            {"Operations per second", get("instantaneous_ops_per_sec")},
+            {"Cache hit rate", ServerFacts::hitRate(ServerFacts::number(get("keyspace_hits")), ServerFacts::number(get("keyspace_misses")))},
+            {"Last snapshot", lastSave},
+            {"Append-only file", get("aof_enabled") == "1" ? "On" : get("aof_enabled") == "0" ? "Off" : ""}});
+        if (const auto clients = connection.call({"CLIENT", "LIST"}, true)) {
+            overview.activity = ServerFacts::parseClients(std::string(bytes(*clients)));
+            overview.note = "Connected clients. The connection DB Cowboy is using is included.";
+        } else {
+            overview.activity = ServerFacts::parseClients("");
+            overview.note = "Listing clients needs the CLIENT LIST permission for this account.";
+        }
+        return overview;
     }
 
     KeyPage scan(std::string_view pattern, std::string_view cursor, GCancellable* cancellation, bool verifyStandalone = false) const {

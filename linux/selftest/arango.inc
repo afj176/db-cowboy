@@ -117,7 +117,11 @@ int runArangoCheck() {
                 std::ranges::none_of(lookup.steps, &ArangoWorkspace::AqlStep::fullScan) &&
                 std::ranges::any_of(lookup.indexes, [](const auto& index) { return index.find("primary") != std::string::npos; }),
                 "The AQL plan did not show the full scan or the primary index.");
-            std::cout << "ArangoDB collection discovery, documents, typed filters, named graphs and AQL passed.\n";
+            auto hasFact = [](const ServerOverview& overview, const char* name) { return std::ranges::any_of(overview.facts, [&](const auto& fact) { return fact.name == name && !fact.value.empty(); }); };
+            const auto status = arango.serverStatus(nullptr);
+            require(hasFact(status, "Version") && std::ranges::any_of(status.facts, [](const auto& fact) { return fact.name == "Database" && fact.value == "cowboy_arango_fixture"; }) &&
+                std::ranges::find(status.activity.columns, "AQL") != status.activity.columns.end() && !status.note.empty(), "ArangoDB server status failed.");
+            std::cout << "ArangoDB collection discovery, documents, typed filters, named graphs, AQL and server status passed.\n";
             return 0;
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';

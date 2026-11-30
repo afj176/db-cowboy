@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine_uri.hpp"
+#include "server_overview.hpp"
 #include "system_ca.hpp"
 
 #include "database.hpp"
@@ -469,6 +470,53 @@ public:
                 throw;
             }
         }
+    }
+
+    // Version, uptime, connections, query rate and InnoDB buffer pool hit rate, and the connections running something
+    // now. Without the PROCESS privilege the list holds only this account's connections.
+    ServerOverview serverStatus(GCancellable* cancel) const {
+        Connection connection(*this, cancel);
+        std::map<std::string, std::string> status;
+        for (const auto& row : connection.rows(R"SQL(
+            SHOW GLOBAL STATUS WHERE Variable_name IN ('Uptime','Threads_connected','Threads_running','Questions',
+              'Slow_queries','Innodb_buffer_pool_read_requests','Innodb_buffer_pool_reads','Aborted_connects')
+        )SQL", 20).rows) {
+            if (row.size() < 2) continue;
+            std::string key = row[0];
+            for (auto& c : key) c = static_cast<char>(g_ascii_tolower(c));
+            status[key] = row[1];
+        }
+        const auto server = connection.rows("SELECT VERSION(), @@version_comment, @@max_connections", 1);
+        const auto get = [&](std::string key) {
+            for (auto& c : key) c = static_cast<char>(g_ascii_tolower(c));
+            return status.contains(key) ? status[key] : std::string{};
+        };
+        const auto first = server.rows.empty() ? std::vector<std::string>{} : server.rows.front();
+        std::string version = first.empty() ? "" : first[0];
+        if (first.size() > 1 && !first[1].empty()) version += " · " + first[1];
+        const auto uptime = ServerFacts::number(get("Uptime")), questions = ServerFacts::number(get("Questions"));
+        const auto requests = ServerFacts::number(get("Innodb_buffer_pool_read_requests"));
+        const auto reads = ServerFacts::number(get("Innodb_buffer_pool_reads"));
+        std::string rate;
+        if (uptime && questions && *uptime > 0) {
+            std::unique_ptr<char, decltype(&g_free)> text(g_strdup_printf("%.1f", *questions / *uptime), g_free);
+            rate = text.get();
+        }
+        ServerOverview overview;
+        overview.facts = ServerFacts::kept({
+            {"Version", version}, {"Up for", ServerFacts::uptime(uptime)},
+            {"Connections", get("Threads_connected").empty() ? "" : get("Threads_connected") + " of " + (first.size() > 2 ? first[2] : "?") + " allowed"},
+            {"Running now", get("Threads_running")}, {"Queries per second", rate}, {"Slow queries", get("Slow_queries")},
+            {"Buffer pool hit rate", requests && reads ? ServerFacts::hitRate(*requests - *reads, *reads) : ""},
+            {"Failed connection attempts", get("Aborted_connects")}});
+        overview.activity = connection.rows(R"SQL(
+            SELECT ID AS `Connection`, USER AS `User`, HOST AS `Host`, DB AS `Database`, COMMAND AS `Command`,
+                   TIME AS `Seconds`, STATE AS `State`, LEFT(INFO, 300) AS `Statement`
+            FROM information_schema.PROCESSLIST WHERE COMMAND NOT IN ('Sleep', 'Daemon', 'Binlog Dump')
+            ORDER BY TIME DESC LIMIT 100
+        )SQL", 100);
+        overview.note = "Connections running something now, longest first. Idle connections are hidden. Without the PROCESS privilege only this account's connections are listed.";
+        return overview;
     }
 
     Result query(const std::string& sql, bool plan, GCancellable* cancel) const {

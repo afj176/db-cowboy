@@ -135,7 +135,12 @@ int runMySqlCheck() {
             } else if (g_strcmp0(g_getenv("DBCOWBOY_TEST_MYSQL_DIGEST_DISABLED"), "1") == 0) {
                 requireDigestError("Performance Schema is disabled");
             }
-            std::cout << expected << " schema browsing, paging, generated columns, read-only SQL and query plans passed.\n";
+            // Server status: the version and connections, and at least this account's own running statement.
+            auto hasFact = [](const ServerOverview& overview, const char* name) { return std::ranges::any_of(overview.facts, [&](const auto& fact) { return fact.name == name && !fact.value.empty(); }); };
+            const auto status = mysql.serverStatus(nullptr);
+            require(hasFact(status, "Version") && hasFact(status, "Connections") && !status.activity.rows.empty() &&
+                std::ranges::find(status.activity.columns, "Statement") != status.activity.columns.end(), "MySQL or MariaDB server status failed.");
+            std::cout << expected << " schema browsing, paging, generated columns, read-only SQL, query plans and server status passed.\n";
             return 0;
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';
