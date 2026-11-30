@@ -27,12 +27,7 @@ public sealed partial class MainWindow
         var closeFile = Button("Close file");
         var refresh = Button("Refresh schema");
         var relations = new ListView { SelectionMode = ListViewSelectionMode.Single };
-        var sql = new TextBox
-        {
-            Header = "SQLite query", PlaceholderText = "SELECT * FROM orders LIMIT 100;",
-            FontFamily = Trail.Mono, FontSize = 13, TextWrapping = TextWrapping.Wrap,
-            AcceptsReturn = true, MinHeight = 64, MaxHeight = 160
-        };
+        var sql = new EngineQueryEditor("sqlite", SqlDialect.Sqlite.Language, "SQLite query", height: 120);
         var output = new ResultGrid
         {
             InitialTitle = "SQLite workspace", InitialMessage = "Choose a table in the sidebar or run a SELECT query."
@@ -61,7 +56,8 @@ public sealed partial class MainWindow
             bool idle = sqliteOperation is null, connected = sqliteSession is not null;
             bool selected = connected && relations.SelectedItem is SqliteWorkspace.Relation;
             openFile.IsEnabled = idle;
-            closeFile.IsEnabled = refresh.IsEnabled = relations.IsEnabled = sql.IsEnabled = integrity.IsEnabled = idle && connected;
+            closeFile.IsEnabled = refresh.IsEnabled = relations.IsEnabled = integrity.IsEnabled = idle && connected;
+            sql.IsEnabled = idle && connected;
             rows.IsEnabled = structure.IsEnabled = definition.IsEnabled = idle && selected;
             indexes.IsEnabled = foreignKeys.IsEnabled = idle && selected && relations.SelectedItem is SqliteWorkspace.Relation { Kind: "table" };
             previous.IsEnabled = idle && selected && pagination && page > 0;
@@ -91,6 +87,7 @@ public sealed partial class MainWindow
             relations.ItemsSource = schema.Relations;
             relations.SelectedItem = schema.Relations.FirstOrDefault(item => item.Name == prior);
             replacing = false;
+            sql.Catalog = schema.Relations.Select(item => new Completion(item.Name, item.Name, item.Kind == "view" ? "View" : "Table")).ToList();
             ResetResult();
             identity.Text = $"{Path.GetFileName(session.FilePath)} · SQLite {schema.SQLiteVersion} · {schema.JournalMode.ToUpperInvariant()}";
             notice.Text = $"{schema.Relations.Count:N0} tables and views · {schema.FileBytes:N0} bytes";
@@ -150,8 +147,10 @@ public sealed partial class MainWindow
         {
             if (sqliteSession is not { } session || string.IsNullOrWhiteSpace(sql.Text)) return;
             var statement = sql.Text;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
             var result = await Task.Run(() => session.Query(statement, plan, token), token);
             token.ThrowIfCancellationRequested();
+            if (!plan) sql.Record(statement, "", result.Table.Rows.Count, clock.ElapsedMilliseconds);
             pagination = false;
             resultHeading.Text = plan ? "SQLite query plan" : "SQLite query results";
             output.Show(result.Table);
@@ -201,6 +200,7 @@ public sealed partial class MainWindow
             relations.ItemsSource = null;
             sqliteSession = session;
             sql.Text = "";
+            sql.Connect(session.FilePath);
             UpdateSchema(session, schema);
             saved.Connected(session.FilePath);
             RefreshShell();
@@ -228,6 +228,8 @@ public sealed partial class MainWindow
             sqliteSession = null;
             relations.ItemsSource = null;
             sql.Text = "";
+            sql.Catalog = [];
+            sql.Connect(null);
             ResetResult();
             identity.Text = "No file open";
             notice.Text = "Open a local SQLite database file.";
@@ -274,7 +276,9 @@ public sealed partial class MainWindow
                 (sqliteSession is { } current && current != source && current.ProtectsExportDestination(destination)));
         };
         cancel.Click += (_, _) => sqliteOperation?.Cancel();
-        sql.TextChanged += (_, _) => UpdateControls();
+        sql.Changed += UpdateControls;
+        sql.Report = message => notice.Text = message;
+        sql.RunRequested += async () => { if (execute.IsEnabled) await Query(false); };
         runSqliteQuery = async () => { if (execute.IsEnabled) await Query(false); };
         openSqlitePath = OpenPath;
         openSqliteFile = () => { InvokeButton(openFile); return Task.CompletedTask; };
@@ -294,7 +298,7 @@ public sealed partial class MainWindow
         engineConnectionStrips[SqliteRoute] = strip;
         var views = SegmentedButtons(0, rows, structure, indexes, foreignKeys);
         var modeRow = CommandRow([views], [definition, previous, next, export]);
-        var sqlCard = Surface(Stack(sql, Row(execute, explain, cancel)), 14);
+        var sqlCard = Surface(Stack(sql.Editor, CommandRow([execute, explain, cancel], [sql.Library])), 14);
         resultHeading.Visibility = Visibility.Collapsed;
         var layout = EnginePage(strip, header.Root, modeRow, sqlCard, notice, output);
         UpdateControls();

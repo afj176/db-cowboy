@@ -10,6 +10,12 @@ public sealed record EngineQuery(string Engine, string Identity, string Text, st
     }
 }
 
+/// <summary>A query saved by name for one engine. Saved queries are shared by that engine's connections.</summary>
+public sealed record EngineSavedQuery(string Engine, string Name, string Text, string Parameters, DateTime At)
+{
+    public override string ToString() => Name;
+}
+
 /// <summary>
 /// Recent queries for the engine workspaces, kept per engine and connection in engine-history.json. The newest come
 /// first; running the same text again moves it to the top instead of adding a copy.
@@ -31,6 +37,29 @@ public static class EngineHistory
 
     public static IReadOnlyList<EngineQuery> For(string engine, string identity) =>
         Entries().Where(item => item.Engine == engine && item.Identity == identity).ToArray();
+
+    public const string SavedFile = "engine-saved-queries.json";
+    static List<EngineSavedQuery>? saved;
+
+    static List<EngineSavedQuery> SavedEntries() => saved ??= Store.Load<List<EngineSavedQuery>>(SavedFile, []) ?? [];
+
+    public static IReadOnlyList<EngineSavedQuery> Saved(string engine) =>
+        SavedEntries().Where(item => item.Engine == engine).OrderBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase).ToArray();
+
+    /// <summary>Saves a query under a name, replacing one of the same name for that engine.</summary>
+    public static void Save(EngineSavedQuery query)
+    {
+        var list = SavedEntries();
+        list.RemoveAll(item => item.Engine == query.Engine && string.Equals(item.Name, query.Name, StringComparison.CurrentCultureIgnoreCase));
+        list.Add(query);
+        Store.Write(SavedFile, list);
+    }
+
+    public static void Delete(string engine, string name)
+    {
+        var list = SavedEntries();
+        if (list.RemoveAll(item => item.Engine == engine && item.Name == name) > 0) Store.Write(SavedFile, list);
+    }
 
     public static void Add(EngineQuery query)
     {

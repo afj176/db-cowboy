@@ -68,8 +68,8 @@ public sealed partial class MainWindow
         AutomationProperties.SetName(documentsView, "Documents view");
         AutomationProperties.SetName(aqlView, "AQL view");
         var views = SegmentedButtons(0, documentsView, aqlView);
-        var editor = new SqlEditor { Language = EditorLanguage.Aql, Height = 180 };
-        editor.Frameless();
+        var aql = new EngineQueryEditor(ArangoRoute, EditorLanguage.Aql, "AQL query", height: 180);
+        var editor = aql.Editor;
         var bindParameters = new TextBox
         {
             Header = "Bind parameters (JSON)", PlaceholderText = "{\"state\": \"received\"}", FontFamily = Trail.Mono, FontSize = 12.5,
@@ -81,8 +81,6 @@ public sealed partial class MainWindow
         runAql.Name = "ArangoRunAql"; explainAql.Name = "ArangoExplainAql";
         AutomationProperties.SetName(runAql, "Run AQL query");
         AutomationProperties.SetName(explainAql, "Explain AQL query");
-        var recent = new ComboBox { PlaceholderText = "Recent queries", MinWidth = 280, VerticalAlignment = VerticalAlignment.Center };
-        AutomationProperties.SetName(recent, "Recent AQL queries");
         var results = new ListView { SelectionMode = ListViewSelectionMode.Single, ItemContainerStyle = documents.ItemContainerStyle };
         AutomationProperties.SetName(results, "AQL results");
         var resultJson = new TextBox
@@ -105,7 +103,7 @@ public sealed partial class MainWindow
         var resultArea = new Grid();
         resultArea.Children.Add(resultBrowser);
         resultArea.Children.Add(planScroll);
-        var aqlPanel = EnginePage(Surface(Stack(editor, bindParameters, Row(runAql, explainAql, recent)), 14), resultSummary, Surface(resultArea, 0, 12));
+        var aqlPanel = EnginePage(Surface(Stack(editor, bindParameters, CommandRow([runAql, explainAql], [aql.Library])), 14), resultSummary, Surface(resultArea, 0, 12));
         aqlPanel.Visibility = Visibility.Collapsed;
         IReadOnlyList<JsonElement> aqlRows = [];
         bool aqlMode = false;
@@ -140,7 +138,7 @@ public sealed partial class MainWindow
             aqlPanel.Visibility = aqlMode ? Visibility.Visible : Visibility.Collapsed;
             bool written = !string.IsNullOrWhiteSpace(editor.Text);
             runAql.IsEnabled = explainAql.IsEnabled = idle && connected && written;
-            editor.Input.IsEnabled = bindParameters.IsEnabled = recent.IsEnabled = idle && connected;
+            aql.IsEnabled = bindParameters.IsEnabled = idle && connected;
             copyResult.IsEnabled = idle && results.SelectedIndex >= 0;
             var chosen = collections.SelectedItem as ArangoWorkspace.Collection;
             var chosenGraph = graphs.SelectedItem as ArangoWorkspace.Graph;
@@ -332,11 +330,7 @@ public sealed partial class MainWindow
             if (query) editor.Input.Focus(FocusState.Programmatic);
         }
 
-        void LoadRecent()
-        {
-            recent.ItemsSource = arangoSession is { } session ? EngineHistory.For(ArangoRoute, session.Identity) : null;
-            recent.SelectedIndex = -1;
-        }
+        void LoadRecent() => aql.Connect(arangoSession?.Identity);
 
         void SetCatalog(IReadOnlyList<ArangoWorkspace.Collection> items, IReadOnlyList<ArangoWorkspace.Graph>? named = null) =>
             editor.Catalog = items.Select(item => new Completion(item.Name, item.Name, item.Edge ? "Edge collection" : "Collection"))
@@ -418,27 +412,19 @@ public sealed partial class MainWindow
                 (result.ScannedFull > 0 ? $" ({result.ScannedFull:N0} by full scan)" : "") +
                 string.Concat(result.Warnings.Select(warning => " · Warning: " + warning));
             statusLine.Text = "Query finished.";
-            EngineHistory.Add(new EngineQuery(ArangoRoute, session.Identity, text, parameters.Trim(), DateTime.UtcNow, aqlRows.Count, clock.ElapsedMilliseconds));
-            LoadRecent();
+            aql.Record(text, parameters, aqlRows.Count, clock.ElapsedMilliseconds);
         });
 
         address.PasswordChanged += (_, _) => UpdateControls();
         documentsView.Click += (_, _) => ShowMode(false);
         aqlView.Click += (_, _) => ShowMode(true);
-        editor.Changed += UpdateControls;
+        aql.Changed += UpdateControls;
+        aql.Report = message => statusLine.Text = message;
+        aql.CurrentParameters = () => bindParameters.Text.Trim();
+        aql.Opened += parameters => bindParameters.Text = parameters;
+        aql.RunRequested += async () => { if (runAql.IsEnabled) await RunQuery(false); };
         runAql.Click += async (_, _) => await RunQuery(false);
         explainAql.Click += async (_, _) => await RunQuery(true);
-        var runKey = new Microsoft.UI.Xaml.Input.KeyboardAccelerator { Key = Windows.System.VirtualKey.Enter, Modifiers = Windows.System.VirtualKeyModifiers.Control };
-        runKey.Invoked += async (_, e) => { e.Handled = true; if (runAql.IsEnabled) await RunQuery(false); };
-        editor.Input.KeyboardAccelerators.Add(runKey);
-        editor.Input.KeyboardAcceleratorPlacementMode = Microsoft.UI.Xaml.Input.KeyboardAcceleratorPlacementMode.Hidden;
-        recent.SelectionChanged += (_, _) =>
-        {
-            if (recent.SelectedItem is not EngineQuery entry) return;
-            editor.Text = entry.Text;
-            bindParameters.Text = entry.Parameters;
-            UpdateControls();
-        };
         results.SelectionChanged += (_, _) =>
         {
             var index = results.SelectedIndex;

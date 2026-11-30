@@ -26,11 +26,7 @@ public sealed partial class MainWindow
         var refresh = Button("Refresh schema");
         var schema = new ListView { SelectionMode = ListViewSelectionMode.Single };
         AutomationProperties.SetName(schema, "MySQL and MariaDB tables and views");
-        var editor = new TextBox
-        {
-            Header = "SQL query", PlaceholderText = "SELECT * FROM shipments LIMIT 100;", AcceptsReturn = true,
-            TextWrapping = TextWrapping.Wrap, FontFamily = Trail.Mono, FontSize = 13, MinHeight = 64, MaxHeight = 160
-        };
+        var editor = new EngineQueryEditor("mysql", SqlDialect.MySql.Language, "MySQL query", height: 120);
         var output = new ResultGrid
         {
             InitialTitle = "SQL workspace", InitialMessage = "Choose a table in the sidebar or run a SELECT query."
@@ -89,7 +85,8 @@ public sealed partial class MainWindow
             endpoint.IsEnabled = idle;
             connect.Content = connected ? "Switch connection" : "Connect";
             connect.IsEnabled = idle && !string.IsNullOrWhiteSpace(endpoint.Password);
-            disconnect.IsEnabled = refresh.IsEnabled = schema.IsEnabled = editor.IsEnabled = digests.IsEnabled = idle && connected;
+            disconnect.IsEnabled = refresh.IsEnabled = schema.IsEnabled = digests.IsEnabled = idle && connected;
+            editor.IsEnabled = idle && connected;
             browse.IsEnabled = columns.IsEnabled = idle && selected;
             indexes.IsEnabled = foreignKeys.IsEnabled = idle && connected && schema.SelectedItem is MySqlWorkspace.Relation { HasTableMetadata: true };
             var versioned = connected && schema.SelectedItem is MySqlWorkspace.Relation { HasVersionHistory: true };
@@ -117,6 +114,8 @@ public sealed partial class MainWindow
             schema.SelectedItem = catalog.Relations.FirstOrDefault(relation => relation.Name == previousName);
             changingRelations = false;
             mySqlEngine = catalog.Engine;
+            editor.Catalog = catalog.Relations.Select(item => new Completion(item.Name, item.Name,
+                item.Kind.Contains("VIEW", StringComparison.OrdinalIgnoreCase) ? "View" : "Table")).ToList();
             identity.Text = $"{catalog.Engine} · {mySqlSession!.Identity}";
             notice.Text = $"{catalog.Relations.Count:N0} tables and views · {catalog.Version}";
             paging = more = false;
@@ -177,8 +176,11 @@ public sealed partial class MainWindow
         Task Query(bool explain) => Work(explain ? "Planning query…" : "Running query…", async token =>
         {
             if (mySqlSession is not { } session || string.IsNullOrWhiteSpace(editor.Text)) return;
-            var result = await session.Query(editor.Text, explain, token);
+            var text = editor.Text;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            var result = await session.Query(text, explain, token);
             token.ThrowIfCancellationRequested();
+            if (!explain) editor.Record(text, "", result.Table.Rows.Count, clock.ElapsedMilliseconds);
             paging = false;
             ShowResult(result.Table);
             heading.Text = explain ? "Query plan" : "Query results";
@@ -216,7 +218,9 @@ public sealed partial class MainWindow
             notice.Text = result.Table.Rows.Count == 0 ? "No statement digests have been collected for this database."
                 : $"Showing {result.Table.Rows.Count:N0} statement digests" + (result.More ? " · Preview limited" : "");
         });
-        editor.TextChanged += (_, _) => Controls();
+        editor.Changed += Controls;
+        editor.Report = message => notice.Text = message;
+        editor.RunRequested += async () => { if (run.IsEnabled) await Query(false); };
         SavedConnectionBar saved = null!;
         saved = SavedConnections("mysql", () => endpoint.Password, async full =>
         {
@@ -234,6 +238,7 @@ public sealed partial class MainWindow
             mySqlSession = session;
             endpoint.Password = "";
             editor.Text = "";
+            editor.Connect(session.Identity);
             schema.SelectedIndex = -1;
             saved.Connected(full);
             ShowSchema(catalog);
@@ -244,6 +249,8 @@ public sealed partial class MainWindow
             endpoint.Password = "";
             schema.ItemsSource = null;
             editor.Text = "";
+            editor.Catalog = [];
+            editor.Connect(null);
             ShowResult(new DataTable());
             identity.Text = "Disconnected";
             notice.Text = "Enter a MySQL or MariaDB connection URI.";
@@ -299,7 +306,7 @@ public sealed partial class MainWindow
         engineConnectionStrips[MySqlRoute] = strip;
         var views = SegmentedButtons(0, browse, columns, indexes, foreignKeys, history);
         var modeRow = CommandRow([views], [previous, next, copyCsv, export]);
-        var queryCard = Surface(Stack(editor, Row(run, plan, digests, cancel)), 14);
+        var queryCard = Surface(Stack(editor.Editor, CommandRow([run, plan, digests, cancel], [editor.Library])), 14);
         heading.Visibility = Visibility.Collapsed;
         var results = new Grid { RowSpacing = 12 };
         results.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });

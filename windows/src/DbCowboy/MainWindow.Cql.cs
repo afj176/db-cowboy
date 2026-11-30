@@ -27,11 +27,7 @@ public sealed partial class MainWindow
         var heading = Text("Results", 15);
         var tables = new ListView { SelectionMode = ListViewSelectionMode.Single };
         AutomationProperties.SetName(tables, "CQL tables");
-        var editor = new TextBox
-        {
-            Header = "CQL query", PlaceholderText = "SELECT * FROM shipments WHERE depot = 'western';",
-            AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, FontFamily = Trail.Mono, FontSize = 13, MinHeight = 64, MaxHeight = 160
-        };
+        var editor = new EngineQueryEditor("cql", SqlDialect.Cql.Language, "CQL query", height: 120);
         var output = new ResultGrid { InitialTitle = "CQL workspace", InitialMessage = "Choose a table in the sidebar or run a SELECT query." };
         var header = ObjectHeader("cql");
         output.Inspect += InspectCell;
@@ -65,7 +61,8 @@ public sealed partial class MainWindow
             endpoint.IsEnabled = idle;
             connect.Content = connected ? "Switch connection" : "Connect";
             connect.IsEnabled = idle && !string.IsNullOrWhiteSpace(endpoint.Password);
-            disconnect.IsEnabled = refresh.IsEnabled = tables.IsEnabled = editor.IsEnabled = idle && connected;
+            disconnect.IsEnabled = refresh.IsEnabled = tables.IsEnabled = idle && connected;
+            editor.IsEnabled = idle && connected;
             rows.IsEnabled = columns.IsEnabled = indexes.IsEnabled = idle && connected && selected;
             run.IsEnabled = idle && connected && !string.IsNullOrWhiteSpace(editor.Text);
             previous.IsEnabled = idle && previousStarts.Count > 0 && SameResultSource();
@@ -120,6 +117,7 @@ public sealed partial class MainWindow
             tables.ItemsSource = catalogue.Tables;
             tables.SelectedIndex = -1;
             replacing = false;
+            editor.Catalog = catalogue.Tables.Select(item => new Completion(item.Name, item.Name, "Table")).ToList();
             ClearResults();
             details.Text = "Tables";
             identity.Text = $"{cqlSession!.Engine} · {cqlSession.Identity}";
@@ -132,6 +130,7 @@ public sealed partial class MainWindow
         {
             if (cqlSession is not { } session) return;
             var source = editor.Text;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
             var selected = tables.SelectedItem as CqlWorkspace.Table;
             if (move != CqlPageMove.First && (mode != activeMode || !SameResultSource())) return;
             if (move == CqlPageMove.Next && continuation is not { Length: > 0 }) return;
@@ -177,6 +176,8 @@ public sealed partial class MainWindow
             };
             heading.Text = $"{title} · Page {page:N0}";
             output.Show(response.Rows);
+            if (mode == CqlReadMode.Query && move == CqlPageMove.First)
+                editor.Record(source, "", response.Rows.Rows.Count, clock.ElapsedMilliseconds);
             var units = mode == CqlReadMode.Columns ? "columns" : mode == CqlReadMode.Indexes ? "indexes" : "rows";
             notice.Text = mode == CqlReadMode.Indexes && page == 1 && response.Rows.Rows.Count == 0 && continuation is not { Length: > 0 }
                 ? "No secondary indexes are visible for this table."
@@ -184,7 +185,9 @@ public sealed partial class MainWindow
         });
 
         endpoint.PasswordChanged += (_, _) => UpdateControls();
-        editor.TextChanged += (_, _) => UpdateControls();
+        editor.Changed += UpdateControls;
+        editor.Report = message => notice.Text = message;
+        editor.RunRequested += async () => { if (run.IsEnabled) await Read(CqlReadMode.Query); };
         SavedConnectionBar saved = null!;
         saved = SavedConnections("cql", () => endpoint.Password, async full =>
         {
@@ -202,6 +205,7 @@ public sealed partial class MainWindow
             cqlSession = nextSession;
             endpoint.Password = "";
             editor.Text = "";
+            editor.Connect(nextSession.Identity);
             saved.Connected(full);
             ShowCatalog(catalogue);
         });
@@ -211,6 +215,8 @@ public sealed partial class MainWindow
             endpoint.Password = "";
             tables.ItemsSource = null;
             editor.Text = "";
+            editor.Catalog = [];
+            editor.Connect(null);
             details.Text = "Tables";
             identity.Text = "Disconnected";
             ClearResults();
@@ -261,7 +267,7 @@ public sealed partial class MainWindow
         engineConnectionStrips[CqlRoute] = strip;
         var views = SegmentedButtons(0, rows, columns, indexes);
         var modeRow = CommandRow([views], [previous, next, copyCsv, export]);
-        var queryCard = Surface(Stack(editor, Row(run, cancel)), 14);
+        var queryCard = Surface(Stack(editor.Editor, CommandRow([run, cancel], [editor.Library])), 14);
         heading.Visibility = details.Visibility = Visibility.Collapsed;
         var layout = EnginePage(strip, header.Root, modeRow, queryCard, notice, output);
         UpdateControls();

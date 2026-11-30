@@ -916,7 +916,7 @@ public sealed partial class MainWindow
             throw new InvalidOperationException("SQLite startup requires absolute paths to both disposable fixture files.");
         var open = openSqlitePath ?? throw new InvalidOperationException("The SQLite file action is unavailable.");
         var schema = RequireControl<ListView>(SqliteRoute, control => AutomationProperties.GetName(control) == "SQLite tables and views");
-        var editor = RequireControl<TextBox>(SqliteRoute, control => Equals(control.Header, "SQLite query"));
+        var editor = RequireControl<SqlEditor>(SqliteRoute, control => control.Language.Name == "SQLite");
         var notice = RequireControl<TextBlock>(SqliteRoute, control => control.Name == "SqliteWorkspaceNotice");
         var output = RequireControl<ResultGrid>(SqliteRoute, control => control.InitialTitle == "SQLite workspace");
         var previous = RequireControl<Button>(SqliteRoute, control => Equals(control.Content, "Previous page"));
@@ -975,6 +975,16 @@ public sealed partial class MainWindow
         runShortcut();
         await AwaitStartupFixture(() => sqliteOperation is null && export.IsEnabled && output.Table is { Rows.Count: 0 } empty &&
             empty.Columns.Contains("marker"), "SQLite export of an empty result with columns");
+        // Recent and saved queries: the query that ran is listed first; a refused write is not; a saved one reopens.
+        ComboBox Library(string name) => RequireControl<ComboBox>(SqliteRoute, box => AutomationProperties.GetName(box) == name, name);
+        var recentQueries = Library("Recent SQLite queries").Items.OfType<EngineQuery>().ToArray();
+        if (recentQueries.FirstOrDefault()?.Text != "SELECT 1 AS marker WHERE 0" || recentQueries.Any(entry => entry.Text.StartsWith("DELETE", StringComparison.Ordinal)))
+            throw new InvalidOperationException("SQLite recent queries did not record the query that ran, or recorded a refused write.");
+        EngineHistory.Save(new EngineSavedQuery("sqlite", "Startup marker", "SELECT 2 AS saved_marker", "", DateTime.UtcNow));
+        if (EngineHistory.Saved("sqlite") is not [{ Name: "Startup marker", Text: "SELECT 2 AS saved_marker" }])
+            throw new InvalidOperationException("The SQLite saved query was not kept.");
+        EngineHistory.Delete("sqlite", "Startup marker");
+        if (EngineHistory.Saved("sqlite").Count != 0) throw new InvalidOperationException("The SQLite saved query was not deleted.");
         InvokeStartupButton(integrity, SqliteRoute);
         await AwaitStartupFixture(() => integrity.IsEnabled && !previous.IsEnabled && !next.IsEnabled &&
             output.Table is { Rows.Count: 1 } clean && Equals(clean.Rows[0][0], "ok"), "SQLite clean integrity check");
@@ -999,7 +1009,7 @@ public sealed partial class MainWindow
 
         bool mariaDB = address.Scheme == "mariadb";
         var endpoint = RequireControl<PasswordBox>(MySqlRoute, control => Equals(control.Header, "Connection URI"));
-        var editor = RequireControl<TextBox>(MySqlRoute, control => Equals(control.Header, "SQL query"));
+        var editor = RequireControl<SqlEditor>(MySqlRoute, control => control.Language.Name == "MySQL");
         var notice = RequireControl<TextBlock>(MySqlRoute, control => control.Name == "MySqlWorkspaceNotice");
         var schema = RequireControl<ListView>(MySqlRoute, control => AutomationProperties.GetName(control) == "MySQL and MariaDB tables and views");
         var connect = RequireControl<Button>(MySqlRoute, control => Equals(control.Content, "Connect"));
@@ -1170,7 +1180,7 @@ public sealed partial class MainWindow
             throw new InvalidOperationException("The CQL startup fixture must use its dedicated loopback keyspace.");
 
         var endpoint = RequireControl<PasswordBox>(CqlRoute, control => Equals(control.Header, "Connection URI"));
-        var editor = RequireControl<TextBox>(CqlRoute, control => Equals(control.Header, "CQL query"));
+        var editor = RequireControl<SqlEditor>(CqlRoute, control => control.Language.Name == "CQL");
         var notice = RequireControl<TextBlock>(CqlRoute, control => control.Name == "CqlWorkspaceNotice");
         var connect = RequireControl<Button>(CqlRoute, control => Equals(control.Content, "Connect"));
         var run = RequireControl<Button>(CqlRoute, control => Equals(control.Content, "Run"));
@@ -1181,14 +1191,14 @@ public sealed partial class MainWindow
         var output = RequireControl<ResultGrid>(CqlRoute, _ => true);
         void Invoke(Button button) => InvokeStartupButton(button, CqlRoute);
         async Task RequireSequence(string sequence, int count) =>
-            await AwaitStartupFixture(() => editor.IsEnabled && copy.IsEnabled && output.Table is { } table && table.Rows.Count == count &&
+            await AwaitStartupFixture(() => editor.Input.IsEnabled && copy.IsEnabled && output.Table is { } table && table.Rows.Count == count &&
                 Equals(table.Rows[0]["sequence"], sequence), $"CQL page starting at sequence {sequence}");
 
         const string sql = "SELECT sequence FROM shipments WHERE depot = 'western'";
         endpoint.Password = fixture;
         await AwaitStartupFixture(() => connect.IsEnabled, "CQL connection controls");
         Invoke(connect);
-        await AwaitStartupFixture(() => editor.IsEnabled && cqlSession is not null, "CQL connect");
+        await AwaitStartupFixture(() => editor.Input.IsEnabled && cqlSession is not null, "CQL connect");
         var engine = address.Scheme == "scylla" ? "ScyllaDB" : "Cassandra";
         if (cqlSession!.Engine != engine) throw new InvalidOperationException($"The CQL workspace did not identify {engine}.");
         editor.Text = sql;
