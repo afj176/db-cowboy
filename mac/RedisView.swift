@@ -319,6 +319,7 @@ struct RedisView: View {
             TrailObjectHeader(path: selectedKey == nil ? "Redis" : session.databaseName,
                               title: selectedKey.map { RedisWorkspace.display($0) } ?? session.databaseName,
                               mono: selectedKey != nil, type: headerBadge, meta: headerMeta) {
+                EngineServerButton(title: "Redis", load: { [session] in try await session.serverStatus() })
                 EngineReadOnlyPill(engine: .redis)
             }
             if let selection, keys.values.indices.contains(selection) {

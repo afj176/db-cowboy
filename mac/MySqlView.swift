@@ -224,6 +224,7 @@ struct MySqlView: View {
             TrailObjectHeader(path: relation == nil ? productName : (sessionName ?? productName),
                               title: relation?.name ?? sessionName ?? productName, type: headerBadge,
                               meta: relation == nil ? nil : "\(output.rows.count)\(output.truncated ? "+" : "") rows in this read") {
+                EngineServerButton(title: "MySQL and MariaDB", load: { [session] in try await Task.detached { try session.serverStatus() }.value })
                 EngineReadOnlyPill(engine: .mysql)
             }
             TrailViewBar {

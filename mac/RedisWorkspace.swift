@@ -322,6 +322,47 @@ struct RedisWorkspace: Sendable {
         }
     }
 
+    /// Version, uptime, memory, throughput, cache hit rate and persistence from INFO, and the connected clients from
+    /// CLIENT LIST when the account may run it.
+    func serverStatus() async throws -> ServerOverview {
+        try await withConnection(verifyStandalone: false) { wire in
+            var text = ""
+            if case .data(let bytes) = try await wire.command("INFO") { text = String(decoding: bytes, as: UTF8.self) }
+            let info = ServerFacts.parseInfo(text)
+            func get(_ name: String) -> String { info[name] ?? "" }
+            var product = get("redis_version").isEmpty ? "" : "Redis"
+            if let name = info["server_name"], !name.isEmpty { product = name.prefix(1).uppercased() + name.dropFirst() }
+            let version = get("valkey_version").isEmpty ? get("redis_version") : get("valkey_version")
+            var lastSave = ""
+            if let seconds = Double(get("rdb_last_save_time")), seconds > 0 {
+                lastSave = DateFormatter.localizedString(from: Date(timeIntervalSince1970: seconds), dateStyle: .short, timeStyle: .short)
+            }
+            var memory = ""
+            if !get("used_memory_human").isEmpty {
+                memory = "\(get("used_memory_human")) · peak \(get("used_memory_peak_human"))"
+                if !get("maxmemory_human").isEmpty, get("maxmemory_human") != "0B" { memory += " · limit \(get("maxmemory_human"))" }
+            }
+            let facts = ServerFacts.kept([
+                ("Version", "\(product) \(version)".trimmingCharacters(in: .whitespaces)),
+                ("Mode", get("redis_mode")), ("Role", get("role")),
+                ("Up for", ServerFacts.uptime(Double(get("uptime_in_seconds")))),
+                ("Clients", get("connected_clients")), ("Memory in use", memory),
+                ("Eviction policy", get("maxmemory_policy")),
+                ("Operations per second", get("instantaneous_ops_per_sec")),
+                ("Cache hit rate", ServerFacts.hitRate(Double(get("keyspace_hits")), Double(get("keyspace_misses")))),
+                ("Last snapshot", lastSave),
+                ("Append-only file", get("aof_enabled") == "1" ? "On" : get("aof_enabled") == "0" ? "Off" : "")
+            ])
+            let clients = try await wire.command("CLIENT", allowUnavailable: true, "LIST")
+            if case .data(let list) = clients {
+                return ServerOverview(facts: facts, activity: ServerFacts.parseClients(String(decoding: list, as: UTF8.self)),
+                                      note: "Connected clients. The connection DB Cowboy is using is included.")
+            }
+            return ServerOverview(facts: facts, activity: ServerFacts.parseClients(""),
+                                  note: "Listing clients needs the CLIENT LIST permission for this account.")
+        }
+    }
+
     func scan(_ pattern: String, cursor: String, verifyStandalone: Bool = false) async throws -> Keys {
         try Self.checkCursor(cursor)
         return try await withConnection(verifyStandalone: verifyStandalone) { wire in

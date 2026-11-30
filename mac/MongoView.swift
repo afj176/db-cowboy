@@ -271,6 +271,7 @@ struct MongoView: View {
         VStack(alignment: .leading, spacing: 0) {
             TrailObjectHeader(path: headerPath, title: selectedCollection ?? session.database, type: headerBadge,
                               meta: selectedCollection == nil ? nil : "\(preview.documents.count) in this read") {
+                EngineServerButton(title: "MongoDB", load: { [session] in try await Task.detached { try session.serverStatus() }.value })
                 EngineReadOnlyPill(engine: .mongodb)
             }
             TrailViewBar {

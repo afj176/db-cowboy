@@ -1,6 +1,25 @@
 #include <mongoc/mongoc.h>
 #include <string.h>
 
+// Runs one admin command (given as JSON) and returns the reply as relaxed Extended JSON, or NULL with *error set to
+// "code:message". The caller frees both with bson_free.
+static inline char *cowboy_admin_command(mongoc_client_t *client, const char *json, char **error) {
+    bson_error_t failure;
+    bson_t *command = bson_new_from_json((const uint8_t *)json, -1, &failure);
+    if (!command) { *error = bson_strdup(failure.message); return NULL; }
+    bson_t reply;
+    bool ok = mongoc_client_command_simple(client, "admin", command, NULL, &reply, &failure);
+    bson_destroy(command);
+    if (!ok) {
+        *error = bson_strdup_printf("%u:%s", failure.code, failure.message);
+        bson_destroy(&reply);
+        return NULL;
+    }
+    char *text = bson_as_relaxed_extended_json(&reply, NULL);
+    bson_destroy(&reply);
+    return text;
+}
+
 // libbson uses over-aligned structs. Keep their allocation and layout on the C side.
 static inline void *cowboy_bson_parse(const char *json, size_t length) {
     return bson_new_from_json((const uint8_t *)json, length, NULL);

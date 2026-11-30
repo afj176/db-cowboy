@@ -171,6 +171,7 @@ struct CqlView: View {
             TrailObjectHeader(path: selection == nil ? productName : (sessionName ?? productName),
                               title: selection ?? sessionName ?? productName, type: headerBadge,
                               meta: activeSource.isEmpty ? nil : "\(result.rows.rows.count) rows · page \(page + 1)") {
+                EngineServerButton(title: "Cassandra and ScyllaDB", load: { [session] in try await Task.detached { try session.serverStatus() }.value })
                 EngineReadOnlyPill(engine: .cql)
             }
             TrailViewBar {

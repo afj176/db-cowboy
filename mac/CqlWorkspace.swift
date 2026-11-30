@@ -281,6 +281,45 @@ struct CqlWorkspace: Sendable {
         }
     }
 
+    /// Cluster, version, data center and node count from the system tables, and the connected clients from
+    /// system_views.clients (Cassandra 4.0+) or system.clients (ScyllaDB).
+    func serverStatus() throws -> ServerOverview {
+        try connect { session in
+            let local = try Self.execute(session, "SELECT cluster_name, release_version, data_center, rack, partitioner, cql_version FROM system.local")
+            let row = local.rows.rows.first ?? []
+            func value(_ index: Int) -> String { row.count > index && !local.rows.isNull(row: 0, column: index) ? row[index] : "" }
+            var peers = 0
+            for table in ["system.peers_v2", "system.peers"] {
+                if let page = try? Self.execute(session, "SELECT peer FROM \(table)") { peers = page.rows.rows.count; break }
+            }
+            let facts = ServerFacts.kept([
+                ("Engine", engine), ("Cluster", value(0)), ("Version", value(1)),
+                ("Data center", [value(2), value(3)].filter { !$0.isEmpty }.joined(separator: " · ")),
+                ("Nodes", "\(peers + 1)"),
+                ("Partitioner", value(4).split(separator: ".").last.map(String.init) ?? ""), ("CQL", value(5))
+            ])
+            var activity = QueryResult(columns: ["Address", "User", "Driver", "Requests", "Stage", "Keyspace"])
+            var note = "This server has no clients table to read (it needs Cassandra 4.0 or later, or ScyllaDB)."
+            for table in ["system_views.clients", "system.clients"] {
+                do {
+                    let page = try Self.execute(session, "SELECT address, port, username, driver_name, driver_version, request_count, connection_stage, keyspace_name FROM \(table)")
+                    activity.rows = page.rows.rows.prefix(200).map { client in
+                        ["\(client[0]):\(client[1])", client[2], [client[3], client[4]].filter { !$0.isEmpty }.joined(separator: " "),
+                         client[5], client[6], client[7]]
+                    }
+                    note = "Clients connected to this node."
+                    break
+                } catch let failure as DriverFailure where failure.code == CASS_ERROR_SERVER_UNAUTHORIZED {
+                    note = "This account may not read the clients table."
+                    break
+                } catch {
+                    continue
+                }
+            }
+            return ServerOverview(facts: facts, activity: activity, note: note)
+        }
+    }
+
     func read(_ mode: Mode, source: String, token: Data? = nil) throws -> Page {
         if mode == .query { try Self.validate(source) }
         return try connect { session in

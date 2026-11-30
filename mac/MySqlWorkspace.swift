@@ -365,6 +365,42 @@ struct MySqlWorkspace: Sendable {
         return (unquote(ddl[first]), unquote(ddl[second]))
     }
 
+    /// Version, uptime, connections, query rate and InnoDB buffer pool hit rate, and the connections running something
+    /// now. Without the PROCESS privilege the list holds only this account's connections.
+    func serverStatus() throws -> ServerOverview {
+        try read { connection in
+            let statusRows = try connection.read("""
+                SHOW GLOBAL STATUS WHERE Variable_name IN ('Uptime','Threads_connected','Threads_running','Questions',
+                  'Slow_queries','Innodb_buffer_pool_read_requests','Innodb_buffer_pool_reads','Aborted_connects')
+                """, limit: 20).rows
+            var status: [String: String] = [:]
+            for row in statusRows where row.count == 2 { status[row[0].lowercased()] = row[1] }
+            let server = try connection.read("SELECT VERSION(), @@version_comment, @@max_connections", limit: 1).rows.first ?? []
+            func get(_ name: String) -> String { status[name.lowercased()] ?? "" }
+            let uptime = Double(get("Uptime"))
+            let questions = Double(get("Questions"))
+            let requests = Double(get("Innodb_buffer_pool_read_requests")), reads = Double(get("Innodb_buffer_pool_reads"))
+            let facts = ServerFacts.kept([
+                ("Version", server.prefix(2).filter { !$0.isEmpty }.joined(separator: " · ")),
+                ("Up for", ServerFacts.uptime(uptime)),
+                ("Connections", get("Threads_connected").isEmpty ? "" : "\(get("Threads_connected")) of \(server.count > 2 ? server[2] : "?") allowed"),
+                ("Running now", get("Threads_running")),
+                ("Queries per second", uptime.flatMap { up in questions.map { up > 0 ? String(format: "%.1f", $0 / up) : "" } } ?? ""),
+                ("Slow queries", get("Slow_queries")),
+                ("Buffer pool hit rate", requests.flatMap { r in reads.map { ServerFacts.hitRate(r - $0, $0) } } ?? ""),
+                ("Failed connection attempts", get("Aborted_connects"))
+            ])
+            let activity = try connection.read("""
+                SELECT ID AS `Connection`, USER AS `User`, HOST AS `Host`, DB AS `Database`, COMMAND AS `Command`,
+                       TIME AS `Seconds`, STATE AS `State`, LEFT(INFO, 300) AS `Statement`
+                FROM information_schema.PROCESSLIST WHERE COMMAND NOT IN ('Sleep', 'Daemon', 'Binlog Dump')
+                ORDER BY TIME DESC LIMIT 100
+                """, limit: 100)
+            return ServerOverview(facts: facts, activity: activity,
+                                  note: "Connections running something now, longest first. Idle connections are hidden. Without the PROCESS privilege only this account's connections are listed.")
+        }
+    }
+
     func statementDigests() throws -> QueryResult {
         try read { connection in
             do {

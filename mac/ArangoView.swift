@@ -216,6 +216,7 @@ struct ArangoView: View {
         VStack(alignment: .leading, spacing: 0) {
             TrailObjectHeader(path: sessionName ?? "ArangoDB", title: "AQL query", type: "Read-only",
                               meta: "\(collections.count) collections") {
+                EngineServerButton(title: "ArangoDB", load: { [session] in try await session.serverStatus() })
                 EngineReadOnlyPill(engine: .arango)
             }
             VStack(alignment: .leading, spacing: 10) {
@@ -356,6 +357,7 @@ struct ArangoView: View {
             TrailObjectHeader(path: (selectedCollection ?? selectedGraph) == nil ? "ArangoDB" : (sessionName ?? "ArangoDB"),
                               title: (selectedCollection ?? selectedGraph) ?? sessionName ?? "ArangoDB", type: headerBadge,
                               meta: collection == nil ? nil : "Page \(page + 1) · \(preview.documents.count) documents") {
+                EngineServerButton(title: "ArangoDB", load: { [session] in try await session.serverStatus() })
                 EngineReadOnlyPill(engine: .arango)
             }
             if collection != nil {

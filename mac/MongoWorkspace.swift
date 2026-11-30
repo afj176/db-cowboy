@@ -118,6 +118,72 @@ struct MongoWorkspace: Sendable {
         return try run(client)
     }
 
+    /// Runs an admin command; returns its reply, or nil with the server's error code when it was refused.
+    private static func admin(_ client: OpaquePointer, _ json: String) -> (reply: [String: Any]?, code: Int, message: String) {
+        var error: UnsafeMutablePointer<CChar>?
+        guard let text = cowboy_admin_command(client, json, &error) else {
+            let detail = error.map { String(cString: $0) } ?? ""
+            bson_free(error)
+            let parts = detail.split(separator: ":", maxSplits: 1)
+            return (nil, Int(parts.first ?? "") ?? 0, parts.count == 2 ? String(parts[1]) : detail)
+        }
+        defer { bson_free(text) }
+        let reply = (try? JSONSerialization.jsonObject(with: Data(String(cString: text).utf8))) as? [String: Any]
+        return (reply, 0, "")
+    }
+
+    /// Version, role and replica set from hello and buildInfo; uptime, connections and operation counts from
+    /// serverStatus when the account may read it; and this account's running operations from $currentOp.
+    func serverStatus() throws -> ServerOverview {
+        try withClient { client in
+            func text(_ object: Any?, _ path: String...) -> String {
+                var value = object
+                for part in path { value = (value as? [String: Any])?[part] }
+                switch value {
+                case let string as String: return string
+                case let number as NSNumber: return number.stringValue
+                case let wrapped as [String: Any]:
+                    return (wrapped["$numberLong"] as? String) ?? (wrapped["$date"] as? String) ?? ""
+                default: return ""
+                }
+            }
+            guard let hello = Self.admin(client, #"{"hello": 1}"#).reply else {
+                throw Failure("MongoDB did not answer. Check the endpoint, TLS, and credentials.")
+            }
+            let build = Self.admin(client, #"{"buildInfo": 1}"#).reply
+            let status = Self.admin(client, #"{"serverStatus": 1}"#)
+            let primary = (hello["isWritablePrimary"] as? Bool) ?? (hello["ismaster"] as? Bool) ?? false
+            let role = primary ? (hello["setName"] == nil ? "Standalone" : "Primary") : (hello["secondary"] as? Bool == true ? "Secondary" : "Other member")
+            let counters = ["query", "insert", "update", "delete", "getmore", "command"]
+            let facts = ServerFacts.kept([
+                ("Version", text(build, "version")), ("Role", role), ("Replica set", text(hello, "setName")),
+                ("Up for", status.reply.map { ServerFacts.uptime(Double(text($0, "uptime"))) } ?? ""),
+                ("Connections", status.reply.map { "\(text($0, "connections", "current")) open · \(text($0, "connections", "available")) available" } ?? ""),
+                ("Operations since start", status.reply.map { reply in counters.map { "\($0) \(text(reply, "opcounters", $0))" }.joined(separator: " · ") } ?? ""),
+                ("Memory in use", status.reply.map { "\(text($0, "mem", "resident")) MB" } ?? ""),
+                ("Server status", status.reply == nil ? "Uptime, connections and counters need the clusterMonitor role." : "")
+            ])
+            var activity = QueryResult(columns: ["Operation", "Type", "Namespace", "Seconds", "Client", "Description"])
+            let current = Self.admin(client, #"{"aggregate": 1, "pipeline": [{"$currentOp": {"allUsers": false, "idleConnections": false}}, {"$limit": 100}], "cursor": {}}"#)
+            let note: String
+            if let reply = current.reply {
+                let batch = ((reply["cursor"] as? [String: Any])?["firstBatch"] as? [[String: Any]]) ?? []
+                for op in batch {
+                    var description = text(op, "desc")
+                    if let command = op["command"], let data = try? JSONSerialization.data(withJSONObject: command, options: [.sortedKeys]) {
+                        let json = String(decoding: data, as: UTF8.self)
+                        description = json.count > 300 ? String(json.prefix(300)) + "…" : json
+                    }
+                    activity.rows.append([text(op, "opid"), text(op, "op"), text(op, "ns"), text(op, "secs_running"), text(op, "client"), description])
+                }
+                note = "Operations this account is running now. Other users' operations need the inprog privilege."
+            } else {
+                note = "Running operations are unavailable: \(current.message)"
+            }
+            return ServerOverview(facts: facts, activity: activity, note: note)
+        }
+    }
+
     func collections() throws -> [Source] {
         try withClient { client in
             guard let cursor = cowboy_mongo_collections(client, database) else {

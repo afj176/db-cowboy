@@ -234,6 +234,51 @@ struct ArangoWorkspace: Sendable {
         return Page(documents: preview, more: more || documents.count > preview.count)
     }
 
+    // MARK: Server status
+
+    /// The server's version, license and mode, and the AQL queries running now and recently slow.
+    func serverStatus() async throws -> ServerOverview {
+        let version = try await request("_api/version?details=true")
+        let details = version["details"] as? [String: Any] ?? [:]
+        func text(_ object: [String: Any], _ key: String) -> String {
+            switch object[key] {
+            case let value as String: return value
+            case let value as NSNumber: return value.stringValue
+            default: return ""
+            }
+        }
+        let license = text(version, "license")
+        let facts = ServerFacts.kept([
+            ("Version", text(version, "version")),
+            ("License", license == "enterprise" ? "Enterprise" : license == "community" ? "Community" : license),
+            ("Deployment", text(details, "mode")), ("Role", text(details, "role")),
+            ("Storage engine", text(details, "engine")),
+            ("Database", identity.split(separator: "/").last.map(String.init) ?? "")
+        ])
+        var activity = QueryResult(columns: ["Query", "State", "Seconds", "User", "Started", "AQL"])
+        var notes = ["AQL queries running now and recent slow queries in this database."]
+        for (path, label) in [("_api/query/current", "running"), ("_api/query/slow", "slow")] {
+            do {
+                guard let address = URL(string: path, relativeTo: root)?.absoluteURL else { continue }
+                var request = URLRequest(url: address)
+                request.setValue(credentials, forHTTPHeaderField: "Authorization")
+                request.setValue("application/json", forHTTPHeaderField: "Accept")
+                let (data, response) = try await Self.session.data(for: request)
+                try Self.verify(response, body: data)
+                let list = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] ?? []
+                for query in list.prefix(100) {
+                    let aql = text(query, "query")
+                    let time = (query["runTime"] as? NSNumber).map { String(format: "%.2f", $0.doubleValue) } ?? ""
+                    activity.rows.append([text(query, "id"), label == "slow" ? "Finished, slow" : (text(query, "state").isEmpty ? "Running" : text(query, "state")),
+                                          time, text(query, "user"), text(query, "started"), aql.count > 300 ? String(aql.prefix(300)) + "…" : aql])
+                }
+            } catch {
+                notes.append("The \(label) query list is unavailable: \(error.localizedDescription)")
+            }
+        }
+        return ServerOverview(facts: facts, activity: activity, note: notes.joined(separator: " "))
+    }
+
     // MARK: AQL
 
     static let aqlRowLimit = 100
@@ -565,5 +610,10 @@ struct ArangoWorkspace: Sendable {
             throw Failure("A missing vertex matched another document.")
         }
         try await session.checkAqlServer()
+        let status = try await session.serverStatus()
+        guard status.facts.contains(where: { $0.name == "Version" && !$0.value.isEmpty }),
+              status.facts.contains(where: { $0.name == "Database" && $0.value == "cowboy_arango_fixture" }),
+              status.activity.columns.contains("AQL"), !status.note.isEmpty
+        else { throw Failure("ArangoDB server status failed.") }
     }
 }
