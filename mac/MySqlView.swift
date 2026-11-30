@@ -231,6 +231,10 @@ struct MySqlView: View {
                               help: "Every plugin with its type and status; on MariaDB also the plugins available to install",
                               title: "Show the MySQL or MariaDB server's plugins, storage engines and components", subtitle: "Plugins, storage engines and components",
                               load: { [session] in MySqlPlugins.report(try await Task.detached { try session.plugins() }.value) })
+                SearchButton(title: "Search this database's FULLTEXT indexes and vector columns", subtitle: "Full-text indexes and vector columns",
+                             help: "FULLTEXT indexes searched with MATCH … AGAINST, and VECTOR columns with their nearest rows on MariaDB",
+                             pickerLabel: "Full-text index or vector column", prompt: "parcel shipment   or   [0.1, 0.2, 0.3]",
+                             load: { [session] target, text in try await Task.detached { try session.search(target: target, text: text) }.value })
                 InsightButton(label: "Health", systemImage: "stethoscope",
                               help: "The slowest statements, full scans, unused and redundant indexes, lock waits and the latest deadlock",
                               title: "Show the MySQL or MariaDB server's health", subtitle: "Health of this database",

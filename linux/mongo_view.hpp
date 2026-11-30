@@ -6,6 +6,7 @@
 #include "mongo_workspace.hpp"
 #include "mongo_schema.hpp"
 #include "insight_window.hpp"
+#include "search_window.hpp"
 #include "server_window.hpp"
 #include "rowdy_art.hpp"
 
@@ -796,6 +797,30 @@ public:
                     gtk_drop_down_set_selected(GTK_DROP_DOWN(view->mode), 0);
                     gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(view->query)), filter.c_str(), -1);
                     view->readDocuments();
+                });
+        }), this);
+        // Search: Atlas Search and Vector Search indexes, $search and $vectorSearch (README, MongoDB search).
+        auto searchButton = gtk_button_new_with_label("Search");
+        gtk_widget_add_css_class(searchButton, "flat");
+        gtk_widget_set_tooltip_text(searchButton, "This collection's search and vector indexes, a $search for words or a $vectorSearch from a vector");
+        gtk_box_append(GTK_BOX(explorer), searchButton);
+        g_signal_connect_swapped(searchButton, "clicked", G_CALLBACK(+[](MongoView* view) {
+            const auto selection = index(view->collections);
+            if (!view->session || selection < 0 || view->sources.at(selection).view) return;
+            const auto collection = view->sources.at(selection).name;
+            SearchWindow::open(GTK_WINDOW(view->window), "MongoDB search", collection + " · Atlas Search and Vector Search", "Search index",
+                "cold crate   or   [0.1, 0.2, 0.3]",
+                [address = view->sessionAddress, name = view->sessionDatabase, collection](GCancellable* cancel, const std::string& target,
+                        const std::string& text, bool run, std::vector<std::string>& targets) {
+                    MongoWorkspace workspace(address, name);
+                    const auto reading = workspace.searchIndexes(collection, cancel);
+                    for (const auto& index : reading.indexes) targets.push_back(index.name);
+                    const auto chosen = std::ranges::find(targets, target) != targets.end() ? target : targets.empty() ? "" : targets.front();
+                    if (run && !chosen.empty()) {
+                        const auto found = workspace.search(collection, *std::ranges::find(reading.indexes, chosen, &MongoSearch::Index::name), text, SearchHits::defaultLimit, cancel);
+                        return MongoSearch::report(reading, &found, "");
+                    }
+                    return MongoSearch::report(reading, nullptr, "");
                 });
         }), this);
         sidebarRoot = explorer;

@@ -279,6 +279,116 @@ struct MongoWorkspace: Sendable {
         }
     }
 
+    /// Runs a pipeline DB Cowboy built for the Search view and hands each document to `each`; returns the server's
+    /// error code and message when it refused.
+    private func searchPipeline(_ collection: String, _ json: String, batch: Int32, maxMilliseconds: Int32,
+                                _ each: (UnsafeRawPointer) throws -> Void) throws -> (code: Int, message: String)? {
+        try withClient { client in
+            guard let handle = mongoc_client_get_collection(client, database, collection) else { throw Failure("MongoDB could not open the collection.") }
+            defer { mongoc_collection_destroy(handle) }
+            guard let cursor = cowboy_mongo_pipeline(handle, json, maxMilliseconds, batch) else { throw Failure("MongoDB could not open a cursor.") }
+            defer { mongoc_cursor_destroy(cursor) }
+            var document: UnsafeRawPointer?
+            while cowboy_mongo_next(cursor, &document), let document {
+                try Task.checkCancellation()
+                try each(document)
+            }
+            guard let detail = Self.consume(cowboy_mongo_error_text(cursor)) else { return nil }
+            let parts = detail.split(separator: ":", maxSplits: 1)
+            return (Int(parts.first ?? "") ?? 0, parts.count == 2 ? String(parts[1]) : detail)
+        }
+    }
+
+    private func requireCollection(_ collection: String, _ message: String) throws {
+        guard !collection.isEmpty, !collection.contains("\0"), try collections().contains(where: { $0.name == collection && !$0.isView }) else {
+            throw Failure(message)
+        }
+    }
+
+    private static func relaxedValue(_ iter: UnsafeMutableRawPointer) -> String {
+        if cowboy_bson_type(iter) == BSON_TYPE_UTF8 { return cowboy_bson_utf8(iter).map(String.init(cString:)) ?? "" }
+        guard let wrapped = consume(cowboy_bson_relaxed_value(iter)), let colon = wrapped.firstIndex(of: ":"),
+              let end = wrapped.lastIndex(of: "}") else { return "" }
+        return wrapped[wrapped.index(after: colon)..<end].trimmingCharacters(in: .whitespaces)
+    }
+
+    /// A collection's Atlas Search and Vector Search indexes (README, MongoDB search). A server without search (no
+    /// mongot) answers with an error, which becomes the note.
+    func searchIndexes(collection: String) throws -> MongoSearch.Reading {
+        try requireCollection(collection, "Select a collection to see its search indexes.")
+        var reading = MongoSearch.Reading(collection: collection)
+        let failure = try searchPipeline(collection, MongoSearch.json(["pipeline": [["$listSearchIndexes": [String: Any]()]]]), batch: 100, maxMilliseconds: 10_000) { document in
+            guard reading.indexes.count < 100, let text = Self.consume(cowboy_bson_relaxed_json(document)),
+                  let item = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] else { return }
+            var definition = "{}"
+            if let iter = cowboy_bson_iterator(document) {
+                defer { bson_free(iter) }
+                while cowboy_bson_next(iter) {
+                    if String(cString: cowboy_bson_key(iter)) == "latestDefinition" { definition = Self.relaxedValue(iter); break }
+                }
+            }
+            reading.indexes.append(MongoSearch.read(item, definition: definition))
+        }
+        if let failure {
+            guard MongoSearch.notEnabled(failure.message, code: failure.code) else { throw Failure("MongoDB declined the search index list: \(failure.message)") }
+            reading.indexes = []
+            reading.note = MongoSearch.unavailable
+        }
+        reading.indexes.sort { $0.name < $1.name }
+        return reading
+    }
+
+    /// $search with words, or $vectorSearch with a vector in brackets, on one search index, best first, with each hit's
+    /// score from $meta (README, MongoDB search). Only reads.
+    func search(collection: String, index: MongoSearch.Index, text: String, limit: Int) throws -> SearchHits.Search {
+        try requireCollection(collection, "Select a collection to search.")
+        let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { throw Failure("Enter words to search for, or a vector like [0.1, 0.2].") }
+        let limit = min(max(limit, 1), 100)
+        let vector = query.hasPrefix("[")
+        guard vector == (index.type == "vectorSearch") else {
+            throw Failure(vector ? "\(index.name) is an Atlas Search index; search it with words." : "\(index.name) is a Vector Search index; search it with a vector like [0.1, 0.2].")
+        }
+        let pipeline = vector ? try MongoSearch.vectorPipeline(index, try SearchHits.parseVector(query), limit: limit) : MongoSearch.textPipeline(index, query, limit: limit)
+        let started = ContinuousClock.now
+        var hits: [SearchHits.Hit] = []
+        let failure = try searchPipeline(collection, pipeline, batch: Int32(limit), maxMilliseconds: 15_000) { document in
+            guard let iter = cowboy_bson_iterator(document) else { return }
+            defer { bson_free(iter) }
+            var label = "(no _id)", score = 0.0
+            var fields: [(name: String, value: String)] = []
+            while cowboy_bson_next(iter) {
+                switch String(cString: cowboy_bson_key(iter)) {
+                case "_id": label = Self.relaxedValue(iter)
+                case "__score": score = cowboy_bson_as_double(iter)
+                case let name where fields.count < 6: fields.append((name, SearchHits.clipped(Self.relaxedValue(iter))))
+                default: break
+                }
+            }
+            hits.append(SearchHits.Hit(label: label.count > 60 ? String(label.prefix(60)) + "…" : label, score: score, fields: fields, key: label))
+        }
+        if let failure {
+            if MongoSearch.notEnabled(failure.message, code: failure.code) { throw Failure(MongoSearch.unavailable) }
+            throw Failure("MongoDB couldn't run that search: \(failure.message)")
+        }
+        let elapsed = started.duration(to: .now)
+        return SearchHits.Search(kind: vector ? "Vector" : "Text", target: "\(collection) (\(index.name))", query: query,
+                                 measure: vector ? "vectorSearchScore" : "searchScore", lowerIsCloser: false, hits: hits,
+                                 milliseconds: Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15)
+    }
+
+    /// The Search sheet's read: the collection's indexes, and a search of the chosen one when there's text.
+    func search(collection: String, target: String, text: String) throws -> SearchRead {
+        let reading = try searchIndexes(collection: collection)
+        let names = reading.indexes.map(\.name)
+        let chosen = SearchHits.chosen(names, target)
+        var found: SearchHits.Search?
+        if let chosen, let index = reading.indexes.first(where: { $0.name == chosen }), !text.isEmpty {
+            found = try search(collection: collection, index: index, text: text, limit: SearchHits.defaultLimit)
+        }
+        return SearchRead(targets: names, target: chosen ?? "", report: MongoSearch.report(reading, search: found, note: ""))
+    }
+
     private func validation(collection: String) throws -> Preview {
         try withClient { client in
             var code: UInt32 = 0
@@ -548,6 +658,41 @@ struct MongoWorkspace: Sendable {
               mixed.fields.first(where: { $0.path == "tags.name" })?.types.count == 2,
               MongoSchema.report(collection: "mixed", analysis: mixed, estimated: 4).sections.last?.table.rows.count == 2 else {
             throw Failure("MongoDB mixed-type analysis failed.")
+        }
+        // Search: the fixture server has no mongot, so the view says what search needs instead of failing.
+        let noSearch = try session.searchIndexes(collection: "shipments")
+        guard noSearch.note == MongoSearch.unavailable, noSearch.indexes.isEmpty,
+              MongoSearch.report(noSearch, search: nil, note: "").caption.contains("mongot") else {
+            throw Failure("A MongoDB server without search was reported wrongly: \(noSearch.note)")
+        }
+        if (try? session.searchIndexes(collection: "shipment_summary")) != nil { throw Failure("A view listed search indexes.") }
+        // With a search-capable server (MongoDB Atlas local: mongod and mongot), the fixture's cargo collection is searched for real.
+        if let searchUri = ProcessInfo.processInfo.environment["DBCOWBOY_MONGO_SEARCH_URI"], !searchUri.isEmpty {
+            let searching = try MongoWorkspace(address: searchUri, database: "cowboy_search")
+            let reading = try searching.searchIndexes(collection: "cargo")
+            guard reading.note.isEmpty, reading.indexes.count == 2, reading.indexes.allSatisfy({ $0.queryable && $0.status == "READY" }),
+                  reading.indexes[0].name == "cargo_text", reading.indexes[0].type == "search", reading.indexes[0].vectors.isEmpty,
+                  reading.indexes[1].name == "cargo_vectors", reading.indexes[1].type == "vectorSearch",
+                  reading.indexes[1].vectors == [MongoSearch.VectorPath(path: "embedding", dimensions: 3, similarity: "cosine")] else {
+                throw Failure("MongoDB search indexes were read wrongly: \(reading.indexes.map { "\($0.name):\($0.type):\($0.status)" }) \(reading.note)")
+            }
+            let words = try searching.search(collection: "cargo", index: reading.indexes[0], text: "cold", limit: 10)
+            let near = try searching.search(collection: "cargo", index: reading.indexes[1], text: "[0, 1, 0]", limit: 3)
+            let nearReport = MongoSearch.report(reading, search: near, note: "")
+            guard words.kind == "Text", words.measure == "searchScore", words.hits.count == 2,
+                  words.hits.allSatisfy({ $0.score > 0 && ($0.label == "north" || $0.label == "northeast") }),
+                  near.kind == "Vector", !near.lowerIsCloser, near.hits.map(\.label) == ["east", "northeast", "north"],
+                  near.hits.allSatisfy({ !$0.fields.contains { $0.name == "embedding" } && $0.fields.contains { $0.name == "title" } }),
+                  near.hits[0].score > near.hits[2].score,
+                  nearReport.sections[0].table.rows.count == 3, nearReport.sections[1].table.rows.count == 2 else {
+                throw Failure("MongoDB search was wrong: \(near.hits.map { "\($0.label)=\($0.score)" }) / \(words.hits.map(\.label))")
+            }
+            for (index, text) in [(reading.indexes[1], "[1, 0]"), (reading.indexes[1], "cold"), (reading.indexes[0], "[1, 0, 0]")] {
+                if (try? searching.search(collection: "cargo", index: index, text: text, limit: 3)) != nil {
+                    throw Failure("MongoDB accepted a mismatched search: \(index.name) \(text)")
+                }
+            }
+            print("MongoDB Atlas Search and Vector Search checks passed.")
         }
     }
 

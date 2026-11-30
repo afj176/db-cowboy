@@ -5,6 +5,7 @@
 #include "plan_steps.hpp"
 #include "server_window.hpp"
 #include "insight_window.hpp"
+#include "search_window.hpp"
 #include "result_chart.hpp"
 #include "workspace_shortcut.hpp"
 #include "sql_language.hpp"
@@ -439,6 +440,28 @@ public:
             if (!view->session || source.empty()) return;
             InsightWindow::open(GTK_WINDOW(view->window), "Cassandra trace", "How the query travelled",
                 [current = view->session, source](GCancellable* cancel) { return CqlTrace::report(current->trace(source, cancel)); });
+        }), this);
+        // Search: SAI indexes and vector columns, nearest rows with ANN OF (README, Cassandra search).
+        auto searchButton = gtk_button_new_with_label("Search");
+        gtk_widget_add_css_class(searchButton, "flat");
+        gtk_widget_set_tooltip_text(searchButton, "Secondary and storage-attached indexes, vector columns, and nearest neighbours with ANN OF on Cassandra 5");
+        gtk_box_append(GTK_BOX(tables), searchButton);
+        g_signal_connect_swapped(searchButton, "clicked", G_CALLBACK(+[](CqlView* view) {
+            if (!view->session) return;
+            SearchWindow::open(GTK_WINDOW(view->window), "Cassandra search", view->session->keyspaceName() + " · indexes and vector columns", "Vector column",
+                "[0.1, 0.2, 0.3]",
+                [current = view->session](GCancellable* cancel, const std::string& target, const std::string& text, bool run, std::vector<std::string>& targets) {
+                    const auto reading = current->searchTargets(cancel);
+                    for (const auto& v : reading.vectors) targets.push_back(CqlSearch::targetName(v));
+                    const auto chosen = std::ranges::find(targets, target) != targets.end() ? target : targets.empty() ? "" : targets.front();
+                    if (run && !chosen.empty())
+                        for (const auto& v : reading.vectors)
+                            if (CqlSearch::targetName(v) == chosen) {
+                                const auto found = current->searchVector(reading, v, text, SearchHits::defaultLimit, cancel);
+                                return CqlSearch::report(reading, &found, "");
+                            }
+                    return CqlSearch::report(reading, nullptr, "");
+                });
         }), this);
         sidebarRoot = tables;
 

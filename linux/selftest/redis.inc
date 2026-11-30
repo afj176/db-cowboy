@@ -122,8 +122,9 @@ int runRedisCheck() {
             auto moduleKey = [&](const char* key) { return std::ranges::find(modules.keys, std::string(key), &RedisModules::ModuleKey::key); };
             if (std::ranges::any_of(modules.modules, [](const auto& m) { return m.name == "ReJSON"; })) {
                 require(std::ranges::any_of(modules.modules, [](const auto& m) { return m.name == "search" && m.uses.find("ReJSON") != std::string::npos; }) &&
-                    modules.indexes && modules.indexes->size() == 1 && modules.indexes->at(0).name == "module_index" && modules.indexes->at(0).on == "JSON" &&
-                    modules.indexes->at(0).documents == 1 && modules.indexes->at(0).fields.find("name") != std::string::npos &&
+                    modules.indexes && std::ranges::any_of(*modules.indexes, [](const auto& i) {
+                        return i.name == "module_index" && i.on == "JSON" && i.documents == 1 && i.fields.find("name") != std::string::npos && i.prefixes.find("module:") != std::string::npos;
+                    }) &&
                     moduleKey("module:json") != modules.keys.end() && moduleKey("module:json")->summary == "Root object" &&
                     moduleKey("module:temps") != modules.keys.end() && moduleKey("module:temps")->summary.find("totalSamples 2") != std::string::npos &&
                     moduleKey("module:seen") != modules.keys.end() && moduleKey("module:seen")->summary.find("Number of items inserted 1") != std::string::npos &&
@@ -137,14 +138,81 @@ int runRedisCheck() {
                 require(leaves == std::vector<std::string>{"$.name=\"Durango\"", "$.stops[0]=1", "$.stops[1]=2", "$.cold=true", "$.route.from=\"Boise\""} &&
                     temps.count == 2 && temps.entries.at(0).name == "2023-11-14 22:14:20.000Z" && temps.entries.at(0).value == "4.25" &&
                     std::ranges::any_of(seen.entries, [](const auto& e) { return e.name == "Capacity"; }), "Redis module keys did not open in the inspector.");
-            } else require(modules.keys.empty() && (!modules.indexes || modules.indexes->empty()) &&
+            } else require(std::ranges::all_of(modules.keys, [](const auto& k) { return k.type == "vectorset"; }) && (!modules.indexes || modules.indexes->empty()) &&
                 (!modules.modules.empty() || modulesReport.caption.find("no modules") != std::string::npos),
-                "A server without JSON reported module keys.");  // Homebrew Redis loads only vector sets; Redis 7 loads nothing
+                "A server without JSON reported module keys.");  // Homebrew Redis loads only vector sets (the fixture adds one); Redis 7 loads nothing
             const auto listed = RedisModules::parseModules("# Modules\r\nmodule:name=search,ver=80001,api=1,filters=0,usedby=[],using=[ReJSON|x],options=[handle-io-errors]\r\n");
             const auto flat = RedisModules::flattenJson(R"([{"a b":[],"c":{}}])", 10).first;
             require(listed.size() == 1 && listed[0].name == "search" && listed[0].version == "8.0.1" && listed[0].usedBy.empty() && listed[0].uses == "ReJSON, x" &&
                 flat == std::vector<std::pair<std::string, std::string>>{{"$[\"a b\"]", "[]"}, {"$.c", "{}"}}, "Redis module lines or JSON paths were read wrongly.");
-            std::cout << "Redis endpoint, bounded SCAN, field filtering, binary preview, TTL, data type, server status, memory and module checks passed.\n";
+            // Search: the fixture's cargo_index (text, tag and a 3-dimensional cosine vector field) and vectors:cargo.
+            const auto targets = redis.searchTargets(nullptr);
+            const bool hasSearch = std::ranges::any_of(modules.modules, [](const auto& m) { return m.name == "search"; });
+            const bool hasSets = !targets.sets.empty();
+            require(hasSets ? targets.sets.size() == 1 && targets.sets[0].key == "vectors:cargo" && targets.sets[0].size == 3 && targets.sets[0].dimensions == 3 &&
+                    !targets.sets[0].quantization.empty() && targets.setNote.empty()
+                : targets.setNote.empty() && std::ranges::none_of(modules.keys, [](const auto& k) { return k.type == "vectorset"; }),
+                "Redis vector sets were read wrongly.");
+            auto labels = [](const SearchHits::Search& search) {
+                std::vector<std::string> names;
+                for (const auto& hit : search.hits) names.push_back(hit.label);
+                return names;
+            };
+            if (hasSets) {
+                const auto near = redis.searchVectorSet(targets.sets[0], "[1, 0.1, 0]", 5, nullptr);
+                const auto byName = redis.searchVectorSet(targets.sets[0], "north", 2, nullptr);
+                require(near.kind == "Vector" && near.measure == "similarity" && !near.lowerIsCloser &&
+                    labels(near) == std::vector<std::string>{"north", "northeast", "east"} &&
+                    std::ranges::any_of(near.hits[0].fields, [](const auto& f) { return f.first == "attributes" && f.second.find("cold") != std::string::npos; }) &&
+                    near.hits[0].score >= near.hits[1].score && near.hits[1].score >= near.hits[2].score &&
+                    labels(byName) == std::vector<std::string>{"north", "northeast"}, "Redis vector set search was wrong.");
+                try { (void)redis.searchVectorSet(targets.sets[0], "[1, 0]", 5, nullptr); throw std::logic_error("A 2-number vector searched a 3-dimensional set."); }
+                catch (const std::invalid_argument& error) { require(std::string_view(error.what()).find("3 numbers") != std::string_view::npos, "The vector set's dimensions weren't explained."); }
+            }
+            if (hasSearch) {
+                const auto cargo = std::ranges::find(targets.indexes, std::string("cargo_index"), &RedisSearch::Index::name);
+                require(cargo != targets.indexes.end() && cargo->on == "HASH" && cargo->documents == 3 && cargo->vectors.size() == 1 &&
+                    cargo->vectors[0].name == "embedding" && cargo->vectors[0].dataType == "FLOAT32" && cargo->vectors[0].dimensions == 3 &&
+                    cargo->vectors[0].metric == "COSINE" && cargo->vectors[0].algorithm == "FLAT" &&
+                    cargo->fields.find("title TEXT") != std::string::npos && cargo->fields.find("kind TAG") != std::string::npos &&
+                    std::ranges::any_of(targets.indexes, [](const auto& i) { return i.name == "module_index" && i.vectors.empty(); }),
+                    "Redis Search indexes were read wrongly.");
+                const auto words = redis.searchIndex(*cargo, "cold", 10, nullptr);
+                const auto tagged = redis.searchIndex(*cargo, "@kind:{dry}", 10, nullptr);
+                const auto knn = redis.searchIndex(*cargo, "[0, 1, 0]", 3, nullptr);
+                const auto searchReport = RedisSearch::report(targets, &knn, "");
+                require(words.kind == "Text" && words.measure == "relevance" && words.hits.size() == 2 &&
+                    std::ranges::all_of(words.hits, [](const auto& h) {
+                        return h.score > 0 && h.label.starts_with("cargo:") && std::ranges::any_of(h.fields, [](const auto& f) { return f.first == "title"; }) &&
+                            std::ranges::none_of(h.fields, [](const auto& f) { return f.first == "embedding"; });
+                    }) &&
+                    labels(tagged) == std::vector<std::string>{"cargo:east"} &&
+                    knn.kind == "Vector" && knn.measure == "cosine distance" && knn.lowerIsCloser &&
+                    labels(knn) == std::vector<std::string>{"cargo:east", "cargo:northeast", "cargo:north"} &&
+                    std::abs(knn.hits[0].score) < 1e-6 && std::abs(knn.hits[2].score - 1) < 1e-6 &&
+                    searchReport.sections.at(0).title == "Neighbours" && searchReport.sections[0].table.rows.size() == 3 &&
+                    searchReport.sections.at(1).table.rows.size() == targets.indexes.size() &&
+                    std::ranges::count_if(searchReport.figure->marks, [](const auto& m) { return m.kind == "Rect" && m.role == "accent"; }) == 1,
+                    "Redis Search was wrong.");
+                for (const char* bad : {"[1, 2]", "@kind:{"}) {
+                    try { (void)redis.searchIndex(*cargo, bad, 3, nullptr); throw std::logic_error(std::string("Redis accepted a bad search: ") + bad); }
+                    catch (const std::invalid_argument&) {}
+                }
+                try {
+                    (void)redis.searchIndex(*std::ranges::find(targets.indexes, std::string("module_index"), &RedisSearch::Index::name), "[1, 2, 3]", 3, nullptr);
+                    throw std::logic_error("A vector searched an index without vectors.");
+                } catch (const std::invalid_argument& error) {
+                    require(std::string_view(error.what()).find("no vector field") != std::string_view::npos, "An index without vectors wasn't explained.");
+                }
+            } else require(targets.indexNote.find("isn't loaded") != std::string::npos && targets.indexes.empty(), "A server without Search listed Search indexes.");
+            const auto [attributeFields, attributeVectors] = RedisSearch::readAttributes({
+                {"identifier", "t", "attribute", "t", "type", "TEXT", "WEIGHT", "1", "SORTABLE"},
+                {"identifier", "v", "attribute", "v", "type", "VECTOR", "algorithm", "HNSW", "data_type", "FLOAT64", "dim", "4", "distance_metric", "L2"}});
+            require(attributeFields == "t TEXT, v VECTOR" && attributeVectors.size() == 1 && attributeVectors[0].name == "v" && attributeVectors[0].dataType == "FLOAT64" &&
+                attributeVectors[0].dimensions == 4 && attributeVectors[0].metric == "L2" && attributeVectors[0].algorithm == "HNSW" &&
+                RedisSearch::blob(attributeVectors[0], {1, 2, 3, 4}).size() == 32 && RedisSearch::measure("IP") == "inner product distance",
+                "Redis Search attributes were read wrongly.");
+            std::cout << "Redis endpoint, bounded SCAN, field filtering, binary preview, TTL, data type, server status, memory, module and search checks passed.\n";
             return 0;
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';

@@ -17,6 +17,8 @@ namespace InsightWindow {
 struct State {
     std::function<InsightReport(GCancellable*)> load;
     std::function<void(const std::shared_ptr<State>&, const std::string&)> picked;
+    // Called on the main thread after each read, shown or failed (a search refills its list of targets).
+    std::function<void(const std::shared_ptr<State>&)> after;
     GtkWidget *window{}, *facts{}, *figureArea{}, *figureCard{}, *caption{}, *sections{}, *note{}, *grid{}, *updated{}, *refresh{};
     std::unique_ptr<GCancellable, decltype(&g_object_unref)> pending{nullptr, g_object_unref};
     InsightReport report;
@@ -105,9 +107,12 @@ inline void read(const std::shared_ptr<State>& state) {
         current.pending.reset();
         if (cancelled || !current.window) return;
         gtk_widget_set_sensitive(current.refresh, true);
-        if (!work->error.empty()) { gtk_label_set_text(GTK_LABEL(current.updated), work->error.c_str()); return; }
-        current.report = std::move(work->report);
-        show(work->state);
+        if (!work->error.empty()) gtk_label_set_text(GTK_LABEL(current.updated), work->error.c_str());
+        else {
+            current.report = std::move(work->report);
+            show(work->state);
+        }
+        if (current.after) current.after(work->state);
     }, nullptr);
     g_task_set_task_data(task, new Work{state, {}, {}}, +[](gpointer data) { delete static_cast<Work*>(data); });
     g_task_run_in_thread(task, +[](GTask* task, gpointer, gpointer data, GCancellable* cancel) {

@@ -5,6 +5,7 @@
 #include "database.hpp"
 #include "sqlite_space.hpp"
 #include "sqlite_capabilities.hpp"
+#include "sqlite_search.hpp"
 
 #include <gio/gio.h>
 #include <sqlite3.h>
@@ -252,6 +253,82 @@ public:
         for (const auto& row : connection.rows(connection.prepare("PRAGMA main.foreign_key_check"), 200).rows)
             reading.foreignKeyProblems.push_back({row[0], row[1], row[2], row[3]});
         return reading;
+    }
+
+    // The file's full-text tables and whether this build has FTS5 (README, SQLite search).
+    SqliteSearch::Reading searchTables(GCancellable* cancel) const {
+        Connection connection(*this, cancel);
+        SqliteSearch::Reading reading;
+        for (const auto& row : connection.rows(connection.prepare("PRAGMA compile_options"), 1000).rows)
+            if (row[0] == "ENABLE_FTS5") reading.fts5 = true;
+        const auto found = connection.rows(connection.prepare(
+            "SELECT name, sql FROM main.sqlite_schema WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%' ORDER BY name"), 10000,
+            std::numeric_limits<int>::max());
+        for (const auto& row : found.rows) {
+            const auto module = SqliteCapabilities::moduleOf(row[1]);
+            if (module != "fts5" && module != "fts4" && module != "fts3") continue;
+            SqliteSearch::Table table{row[0], module, {}, SqliteSearch::option(row[1], "tokenize").value_or(module == "fts5" ? "unicode61" : "simple"),
+                SqliteSearch::option(row[1], "content"), -1};
+            try {
+                table.columns = searchColumns(connection, row[0]);
+                const auto count = connection.rows(connection.prepare("SELECT count(*) FROM main." + identifier(row[0])), 1);
+                if (!count.rows.empty()) table.rows = std::stoll(count.rows[0][0]);
+            } catch (const std::runtime_error&) {
+                if (cancel && g_cancellable_is_cancelled(cancel)) throw;
+            }
+            reading.tables.push_back(std::move(table));
+        }
+        return reading;
+    }
+
+    static std::vector<std::string> searchColumns(const Connection& connection, const std::string& table) {
+        std::vector<std::string> names;
+        for (const auto& row : connection.rows(connection.prepare("PRAGMA main.table_info(" + identifier(table) + ")"), 2000).rows) names.push_back(row[1]);
+        return names;
+    }
+
+    // An FTS5 MATCH query on one table, best match first by bm25, with snippet() marking the matched terms in brackets
+    // (README, SQLite search). The query text is bound, never spliced into the SQL.
+    SearchHits::Search fullText(const std::string& table, const std::string& query, int limit, GCancellable* cancel) const {
+        if (query.find_first_not_of(" \t\r\n") == std::string::npos || query.find('\0') != std::string::npos)
+            throw std::invalid_argument("Enter what to search for.");
+        Connection connection(*this, cancel);
+        const auto columns = searchColumns(connection, table);
+        if (columns.empty()) throw std::invalid_argument(table + " isn't a full-text table in this file.");
+        const auto id = identifier(table);
+        std::vector<std::string> shown(columns.begin(), columns.begin() + static_cast<long>(std::min<size_t>(4, columns.size())));
+        std::string select = "SELECT rowid, bm25(" + id + "), snippet(" + id + ", -1, '[', ']', '…', 12)";
+        for (const auto& c : shown) select += ", " + identifier(c);
+        select += " FROM main." + id + " WHERE " + id + " MATCH ?1 ORDER BY rank LIMIT " + std::to_string(std::clamp(limit, 1, 200));
+        const auto started = g_get_monotonic_time();
+        auto stmt = connection.prepare(select);
+        sqlite3_bind_text(stmt.get(), 1, query.c_str(), static_cast<int>(query.size()), SQLITE_TRANSIENT);
+        SearchHits::Search search{"Text", table, query, "bm25", true, {}, 0};
+        auto text = [&](int i) {
+            const auto value = reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), i));
+            return value ? std::string(value, static_cast<size_t>(sqlite3_column_bytes(stmt.get(), i))) : std::string();
+        };
+        int status;
+        while ((status = sqlite3_step(stmt.get())) == SQLITE_ROW) {
+            SearchHits::Hit hit;
+            hit.key = text(0);
+            hit.score = sqlite3_column_double(stmt.get(), 1);
+            hit.snippet = sqlite3_column_type(stmt.get(), 2) == SQLITE_NULL ? "" : SqliteSearch::marked(text(2));
+            for (size_t i = 0; i < shown.size(); ++i) {
+                const auto column = static_cast<int>(3 + i);
+                hit.fields.emplace_back(shown[i], sqlite3_column_type(stmt.get(), column) == SQLITE_NULL ? "" : SearchHits::clip(text(column), 160));
+            }
+            std::string first;
+            for (const auto& [name, value] : hit.fields) if (!value.empty()) { first = value; break; }
+            hit.label = first.empty() ? "rowid " + hit.key : SearchHits::clip(first, 48);
+            search.hits.push_back(std::move(hit));
+        }
+        if (status != SQLITE_DONE) {
+            if (status == SQLITE_ERROR) throw std::invalid_argument(std::string("SQLite couldn't read that search: ") + sqlite3_errmsg(connection.db.get()));
+            connection.check(status);
+        }
+        search.milliseconds = SearchHits::since(started);
+        return search;
     }
 
     Overview discover(GCancellable* cancel) const {

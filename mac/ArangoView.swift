@@ -363,6 +363,10 @@ struct ArangoView: View {
                               help: "Foxx microservices mounted in this database and user-defined AQL functions",
                               title: "Show this database's Foxx services and AQL functions", subtitle: "Foxx services and AQL functions",
                               load: { [session] in ArangoServices.report(try await session.services()) })
+                SearchButton(title: "Search this database's views and vector indexes, or try an analyzer", subtitle: "Views, vector indexes and analyzers",
+                             help: "ArangoSearch and search-alias views ranked by BM25, vector indexes by their metric, and how an analyzer splits text",
+                             pickerLabel: "View, vector index or analyzer", prompt: "parcel shipment   or   [0.1, 0.2, 0.3]",
+                             load: { [session] target, text in try await session.search(target: target, text: text) })
                 EngineServerButton(title: "ArangoDB", load: { [session] in try await session.serverStatus() })
                 EngineReadOnlyPill(engine: .arango)
             }

@@ -58,7 +58,7 @@ struct SqliteWorkspace: Sendable {
             throw Failure(String(cString: sqlite3_errmsg(db)))
         }
 
-        func read(_ sql: String, limit: Int, textLimit: Int = 800, singleStatement: Bool = false) throws -> QueryResult {
+        func read(_ sql: String, limit: Int, textLimit: Int = 800, singleStatement: Bool = false, bindings: [String] = []) throws -> QueryResult {
             try sql.withCString { pointer in
                 var statement: OpaquePointer?
                 var tail: UnsafePointer<CChar>?
@@ -66,6 +66,10 @@ struct SqliteWorkspace: Sendable {
                 defer { sqlite3_finalize(statement) }
                 try check(status)
                 guard let statement else { throw Failure("Enter one SQLite SELECT statement.") }
+                // Bound values are copied (SQLITE_TRANSIENT), so the Swift strings needn't outlive the call.
+                for (index, value) in bindings.enumerated() {
+                    try check(sqlite3_bind_text(statement, Int32(index + 1), value, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)))
+                }
                 if singleStatement {
                     guard sqlite3_stmt_readonly(statement) != 0 else { throw Failure("Enter one SQLite SELECT statement.") }
                     if let tail, tail.pointee != 0 {
@@ -345,6 +349,147 @@ struct SqliteWorkspace: Sendable {
         return reading
     }
 
+    private func searchColumns(_ connection: Connection, _ table: String) throws -> [String] {
+        try connection.read("PRAGMA main.table_info(\(Self.identifier(table)))", limit: 2000, textLimit: .max).rows.map { $0[1] }
+    }
+
+    /// The file's full-text tables and whether this build has FTS5 (README, SQLite search).
+    func searchTables() throws -> SqliteSearch.Reading {
+        let connection = try openConnection()
+        connection.deadline = ContinuousClock.now.advanced(by: .seconds(60))
+        var reading = SqliteSearch.Reading()
+        reading.fts5 = try connection.read("PRAGMA compile_options", limit: 1000).rows.contains { $0[0] == "ENABLE_FTS5" }
+        let found = try connection.read("SELECT name, sql FROM main.sqlite_schema WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%' ORDER BY name",
+                                        limit: 10_000, textLimit: .max).rows
+        for row in found {
+            let module = SqliteCapabilities.moduleOf(row[1])
+            guard ["fts5", "fts4", "fts3"].contains(module) else { continue }
+            var columns: [String] = []
+            var count: Int64 = -1
+            do {
+                columns = try searchColumns(connection, row[0])
+                count = Int64(try connection.read("SELECT count(*) FROM main.\(Self.identifier(row[0]))", limit: 1).rows.first?.first ?? "") ?? -1
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {}
+            reading.tables.append(SqliteSearch.Table(name: row[0], module: module, columns: columns,
+                                                     tokenizer: SqliteSearch.option(row[1], "tokenize") ?? (module == "fts5" ? "unicode61" : "simple"),
+                                                     content: SqliteSearch.option(row[1], "content"), rows: count))
+        }
+        return reading
+    }
+
+    /// An FTS5 MATCH query on one table, best match first by bm25, with snippet() marking the matched terms in brackets
+    /// (README, SQLite search). The query text is bound, never spliced into the SQL.
+    func fullText(_ table: String, _ query: String, limit: Int) throws -> SearchHits.Search {
+        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !query.contains("\0") else { throw Failure("Enter what to search for.") }
+        let connection = try openConnection()
+        connection.deadline = ContinuousClock.now.advanced(by: .seconds(60))
+        let columns = try searchColumns(connection, table)
+        guard !columns.isEmpty else { throw Failure("\(table) isn't a full-text table in this file.") }
+        let id = Self.identifier(table)
+        let shown = Array(columns.prefix(4))
+        let started = ContinuousClock.now
+        let sql = "SELECT rowid, bm25(\(id)), snippet(\(id), -1, '[', ']', '…', 12)" + shown.map { ", " + Self.identifier($0) }.joined() +
+            " FROM main.\(id) WHERE \(id) MATCH ?1 ORDER BY rank LIMIT \(min(max(limit, 1), 200))"
+        let result: QueryResult
+        do {
+            result = try connection.read(sql, limit: 200, textLimit: 4000, bindings: [query])
+        } catch let error as Failure {
+            let message = error.errorDescription ?? ""
+            if message.hasPrefix("SQLite read timed out") || message.hasPrefix("The read-only") { throw error }
+            throw Failure("SQLite couldn't read that search: \(message)")
+        }
+        let hits = result.rows.enumerated().map { index, row -> SearchHits.Hit in
+            func value(_ column: Int) -> String { result.isNull(row: index, column: column) ? "" : row[column] }
+            let fields = shown.enumerated().map { (name: $1, value: SearchHits.clipped(value(3 + $0))) }
+            let first = fields.map(\.value).first { !$0.isEmpty } ?? ""
+            let label = first.isEmpty ? "rowid \(row[0])" : first.count > 48 ? String(first.prefix(48)) + "…" : first
+            return SearchHits.Hit(label: label, score: Double(row[1]) ?? 0, snippet: SqliteSearch.marked(value(2)), fields: fields, key: row[0])
+        }
+        let elapsed = started.duration(to: .now)
+        return SearchHits.Search(kind: "Text", target: table, query: query, measure: "bm25", lowerIsCloser: true, hits: hits,
+                                 milliseconds: Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15)
+    }
+
+    /// Full-text search against its own small file: an FTS5 table with external content and porter stemming, an FTS4
+    /// table when the build has FTS4, and a contentless FTS5 table. The file must be unchanged afterwards.
+    private static func checkSearch(in directory: URL) throws {
+        let file = directory.appendingPathComponent("fts.db")
+        var writer: OpaquePointer?
+        guard sqlite3_open_v2(file.path, &writer, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK, let writer else {
+            throw Failure("Couldn't create the full-text search fixture.")
+        }
+        var options: [String] = []
+        var statement: OpaquePointer?
+        if sqlite3_prepare_v2(writer, "PRAGMA compile_options", -1, &statement, nil) == SQLITE_OK {
+            while sqlite3_step(statement) == SQLITE_ROW { options.append(String(cString: sqlite3_column_text(statement, 0))) }
+        }
+        sqlite3_finalize(statement)
+        let fts4 = options.contains("ENABLE_FTS4") || options.contains("ENABLE_FTS3")
+        guard options.contains("ENABLE_FTS5") else {
+            sqlite3_close_v2(writer)
+            let reading = try SqliteWorkspace(file: file).searchTables()
+            guard !reading.fts5, reading.tables.isEmpty, SqliteSearch.report(reading, search: nil, note: "").caption.contains("no full-text tables") else {
+                throw Failure("A SQLite build without FTS5 was reported wrongly.")
+            }
+            return
+        }
+        let seed = #"""
+            CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT, body TEXT);
+            INSERT INTO notes (title, body) VALUES
+              ('Harbour delay', 'The parcel shipment waits at the harbour for customs.'),
+              ('Rail freight', 'A shipment of parcels left by rail; the parcel count matched.'),
+              ('Warehouse', 'Nothing to report from the warehouse.'),
+              ('Customs', 'Customs cleared the parcel shipment after a shipment check and a parcel check.');
+            CREATE VIRTUAL TABLE "note ""search""" USING fts5(title, body, content='notes', content_rowid='id', tokenize = 'porter unicode61');
+            INSERT INTO "note ""search""" (rowid, title, body) SELECT id, title, body FROM notes;
+            CREATE VIRTUAL TABLE bare USING fts5(body, content='');
+            """# + (fts4 ? "CREATE VIRTUAL TABLE old_search USING fts4(body);" : "")
+        let seeded = sqlite3_exec(writer, seed, nil, nil, nil)
+        let seedError = String(cString: sqlite3_errmsg(writer))
+        sqlite3_close_v2(writer)
+        guard seeded == SQLITE_OK else { throw Failure("Couldn't create the full-text search fixture: \(seedError)") }
+        let before = try Data(contentsOf: file)
+        let searching = try SqliteWorkspace(file: file)
+        let fts = try searching.searchTables()
+        let noted = fts.tables.first { $0.name == "note \"search\"" }
+        guard fts.fts5, fts.tables.count == (fts4 ? 3 : 2), let noted, noted.module == "fts5", noted.tokenizer == "porter unicode61",
+              noted.content == "notes", noted.rows == 4, noted.columns == ["title", "body"],
+              !fts4 || fts.tables.contains(where: { $0.name == "old_search" && $0.module == "fts4" && $0.tokenizer == "simple" && $0.content == nil }),
+              fts.tables.contains(where: { $0.name == "bare" && $0.content == "" }) else {
+            throw Failure("SQLite full-text tables were read wrongly: \(fts.tables.map { "\($0.name):\($0.module):\($0.tokenizer):\($0.content ?? "nil"):\($0.rows)" }.joined(separator: " / "))")
+        }
+        // Porter stemming finds "parcels" for "parcel"; the customs note mentions both words most, so it ranks first.
+        let found = try searching.fullText("note \"search\"", "parcel shipment", limit: 20)
+        let report = SqliteSearch.report(fts, search: found, note: "")
+        let ordered = zip(found.hits, found.hits.dropFirst()).allSatisfy { $0.score <= $1.score }
+        guard found.hits.count == 3, found.hits[0].label == "Customs", found.hits.allSatisfy({ $0.score < 0 }), ordered,
+              found.hits.contains(where: { $0.label == "Rail freight" }), found.hits[0].snippet.contains("[parcel]"),
+              found.hits[0].fields.contains(where: { $0.name == "body" && $0.value.hasPrefix("Customs cleared") }),
+              report.sections.first?.title == "Matches", report.sections.first?.table.rows.count == 3,
+              report.figure?.marks.filter({ $0.kind == "Rect" && ($0.role == "accent" || $0.role == "teal") }).count == 3,
+              report.caption.contains("bm25") else {
+            throw Failure("SQLite full-text search was wrong: \(found.hits.map { "\($0.label):\($0.score):\($0.snippet)" }.joined(separator: " / "))")
+        }
+        guard try searching.fullText("note \"search\"", "title:warehouse", limit: 20).hits.map(\.label) == ["Warehouse"],
+              try searching.fullText("note \"search\"", "zebra", limit: 20).hits.isEmpty else {
+            throw Failure("SQLite full-text column filters or empty searches were wrong.")
+        }
+        do {
+            _ = try searching.fullText("note \"search\"", "AND OR (", limit: 20)
+            throw Failure("SQLite accepted a malformed full-text search.")
+        } catch let error as Failure where error.errorDescription?.hasPrefix("SQLite couldn't read that search") == true {}
+        guard try SearchHits.parseVector("[1, -2.5e-1, 3]") == [1, -0.25, 3], try SearchHits.parseVector("0.5 0.25").count == 2,
+              SearchHits.vectorText([0.5, -1]) == "[0.5,-1]", SearchHits.float32([1.0]) == [0, 0, 0x80, 0x3F] else {
+            throw Failure("Pasted vectors were read wrongly.")
+        }
+        for bad in ["", "[1, x]", "[1, NaN]"] {
+            if (try? SearchHits.parseVector(bad)) != nil { throw Failure("A malformed vector was accepted: \(bad)") }
+        }
+        guard try Data(contentsOf: file) == before else { throw Failure("Searching changed the SQLite file.") }
+    }
+
     func checkIntegrity() throws -> QueryResult {
         let result = try openConnection().read("PRAGMA main.integrity_check(21)", limit: 20)
         guard !result.rows.isEmpty else { throw Failure("SQLite returned no integrity result.") }
@@ -424,6 +569,7 @@ struct SqliteWorkspace: Sendable {
               SqliteCapabilities.readable(capable, "vec0").hasPrefix("Needs") else {
             throw Failure("SQLite capabilities were read wrongly.")
         }
+        try checkSearch(in: directory)
         let healthy = try session.checkIntegrity()
         guard !healthy.truncated, healthy.rows == [["ok"]] else { throw Failure("SQLite did not report a healthy file.") }
         if let path = ProcessInfo.processInfo.environment["DBCOWBOY_TEST_SQLITE_FAULTY_FILE"] {

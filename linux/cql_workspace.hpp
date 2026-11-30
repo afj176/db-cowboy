@@ -4,6 +4,7 @@
 #include "server_overview.hpp"
 #include "cql_model.hpp"
 #include "cql_trace.hpp"
+#include "cql_search.hpp"
 #include "system_ca.hpp"
 
 #include "database.hpp"
@@ -372,6 +373,113 @@ public:
         return execute(session.get(), "SELECT * FROM " + identifier(keyspace) + "." + identifier(table), {}, token, cancel);
     }
     // The table's keys, columns and indexed columns from system_schema, for the data model card.
+    // The keyspace's indexes and vector columns, with each table's key for labels (README, Cassandra search).
+    CqlSearch::Reading searchTargets(GCancellable* cancel) const {
+        const auto session = connect(cancel);
+        CqlSearch::Reading reading;
+        reading.keyspace = keyspace;
+        struct Column { std::string table, column, kind; int position; std::string type; };
+        std::vector<Column> columns;
+        std::string token;
+        do {
+            const auto page = execute(session.get(), "SELECT table_name, column_name, kind, position, type FROM system_schema.columns WHERE keyspace_name = ?",
+                {keyspace}, token, cancel);
+            for (const auto& row : page.rows.rows) columns.push_back({row[0], row[1], row[2], std::atoi(row[3].c_str()), row[4]});
+            token = page.next;
+        } while (!token.empty());
+        do {
+            const auto page = execute(session.get(), "SELECT table_name, index_name, kind, options FROM system_schema.indexes WHERE keyspace_name = ?",
+                {keyspace}, token, cancel);
+            for (const auto& row : page.rows.rows) {
+                const auto options = CqlSearch::options(row[3]);
+                std::string rest;
+                for (const auto& [key, value] : options)
+                    if (key != "target" && key != "class_name") rest += (rest.empty() ? "" : ", ") + key + "=" + value;
+                reading.indexes.push_back({row[0], row[1], row[2] == "NULL" ? "" : row[2],
+                    options.contains("target") ? CqlModel::indexTarget(options.at("target")) : "", options.contains("class_name") ? options.at("class_name") : "", rest});
+            }
+            token = page.next;
+        } while (!token.empty());
+        std::ranges::sort(reading.indexes, [](const auto& a, const auto& b) { return a.table != b.table ? a.table < b.table : a.name < b.name; });
+        std::map<std::string, std::vector<Column>> tables;
+        for (const auto& column : columns) tables[column.table].push_back(column);
+        for (auto& [table, entries] : tables) {
+            std::vector<Column> partition, clustering;
+            for (const auto& c : entries) { if (c.kind == "partition_key") partition.push_back(c); else if (c.kind == "clustering") clustering.push_back(c); }
+            std::ranges::sort(partition, {}, &Column::position);
+            std::ranges::sort(clustering, {}, &Column::position);
+            auto& keys = reading.keys[table];
+            for (const auto& c : partition) keys.push_back(c.column);
+            for (const auto& c : clustering) keys.push_back(c.column);
+            auto& others = reading.others[table];
+            for (const auto& c : entries) if ((c.kind == "regular" || c.kind == "static") && CqlSearch::dimensions(c.type) == 0) others.push_back(c.column);
+            std::ranges::sort(others);
+            std::ranges::sort(entries, {}, &Column::column);
+            for (const auto& c : entries) {
+                const auto size = CqlSearch::dimensions(c.type);
+                if (size == 0) continue;
+                const auto index = std::ranges::find_if(reading.indexes, [&](const auto& i) { return i.table == table && i.target == c.column && CqlSearch::sai(i.className); });
+                std::string similarity;
+                if (index != reading.indexes.end()) {
+                    similarity = "COSINE";
+                    const auto at = index->options.find("similarity_function=");
+                    if (at != std::string::npos) {
+                        const auto start = at + std::string("similarity_function=").size();
+                        similarity = index->options.substr(start, index->options.find(", ", start) == std::string::npos ? std::string::npos : index->options.find(", ", start) - start);
+                    }
+                    for (auto& ch : similarity) ch = static_cast<char>(g_ascii_toupper(ch));
+                }
+                reading.vectors.push_back({table, c.column, size, index == reading.indexes.end() ? "" : index->name, similarity});
+            }
+        }
+        return reading;
+    }
+
+    // The rows nearest a vector by ORDER BY … ANN OF, scored by the similarity the column's SAI index uses (README,
+    // Cassandra search). Read at LOCAL_ONE, as ANN requires.
+    SearchHits::Search searchVector(const CqlSearch::Reading& reading, const CqlSearch::VectorColumn& target, const std::string& input, int limit, GCancellable* cancel) const {
+        if (target.index.empty()) throw std::invalid_argument(target.table + "." + target.column + " has no storage-attached index; ANN OF needs one.");
+        const auto values = SearchHits::parseVector(input);
+        if (target.dimensions > 0 && static_cast<int>(values.size()) != target.dimensions)
+            throw std::invalid_argument(target.column + " holds vectors of " + std::to_string(target.dimensions) + " numbers; this one has " + std::to_string(values.size()) + ".");
+        const auto vector = CqlSearch::literal(values);
+        const auto keys = reading.keys.contains(target.table) ? reading.keys.at(target.table) : std::vector<std::string>{};
+        auto shown = reading.others.contains(target.table) ? reading.others.at(target.table) : std::vector<std::string>{};
+        if (shown.size() > 4) shown.resize(4);
+        std::string select = "SELECT " + CqlSearch::scoreFunction(target.similarity) + "(" + identifier(target.column) + ", " + vector + ") AS score";
+        for (const auto& c : keys) select += ", " + identifier(c);
+        for (const auto& c : shown) select += ", " + identifier(c);
+        select += " FROM " + identifier(keyspace) + "." + identifier(target.table) + " ORDER BY " + identifier(target.column) + " ANN OF " + vector +
+            " LIMIT " + std::to_string(std::clamp(limit, 1, 100));
+        const auto session = connect(cancel);
+        const auto started = g_get_monotonic_time();
+        Page page;
+        try { page = execute(session.get(), select, {}, {}, cancel); }
+        catch (const DriverFailure& error) {
+            if (error.code == CASS_ERROR_SERVER_INVALID_QUERY || error.code == CASS_ERROR_SERVER_SYNTAX_ERROR)
+                throw std::invalid_argument(std::string("The server couldn't run that search: ") + error.what());
+            throw;
+        }
+        const auto first = input.find_first_not_of(" \t\r\n"), last = input.find_last_not_of(" \t\r\n");
+        auto measure = CqlSearch::scoreFunction(target.similarity);
+        std::ranges::replace(measure, '_', ' ');
+        SearchHits::Search search{"Vector", target.table + "." + target.column, first == std::string::npos ? "" : input.substr(first, last - first + 1), measure, false, {}, 0};
+        for (size_t r = 0; r < page.rows.rows.size(); ++r) {
+            const auto& row = page.rows.rows[r];
+            SearchHits::Hit hit;
+            hit.score = g_ascii_strtod(row[0].c_str(), nullptr);
+            for (size_t i = 0; i < keys.size(); ++i) hit.key += (i ? " · " : "") + (page.rows.isNull(r, 1 + i) ? std::string() : row[1 + i]);
+            hit.label = hit.key;
+            for (size_t i = 0; i < shown.size(); ++i) {
+                const auto column = 1 + keys.size() + i;
+                hit.fields.emplace_back(shown[i], page.rows.isNull(r, column) ? "" : SearchHits::clip(row[column], 160));
+            }
+            search.hits.push_back(std::move(hit));
+        }
+        search.milliseconds = SearchHits::since(started);
+        return search;
+    }
+
     CqlModel::Model model(const std::string& table, GCancellable* cancel) const {
         const auto session = connect(cancel);
         CqlModel::Model result{table, {}, {}};

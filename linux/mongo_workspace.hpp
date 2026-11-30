@@ -2,6 +2,7 @@
 
 #include "engine_uri.hpp"
 #include "server_overview.hpp"
+#include "mongo_search.hpp"
 
 #include <mongoc/mongoc.h>
 #include <json-glib/json-glib.h>
@@ -421,6 +422,117 @@ public:
         if (mongoc_cursor_error(cursor.get(), &error))
             throw std::runtime_error("MongoDB declined the sample (code " + std::to_string(error.code) + ").");
         return {std::move(documents), std::max<long long>(estimated, static_cast<long long>(documents.size()))};
+    }
+
+    // Whether a name is a view rather than a collection; throws when it's neither any more.
+    bool isView(const std::string& name, GCancellable* cancel) const {
+        if (name.empty() || name.find('\0') != std::string::npos) throw std::invalid_argument("Select a valid collection.");
+        bson_t options = BSON_INITIALIZER, filter;
+        BSON_APPEND_DOCUMENT_BEGIN(&options, "filter", &filter);
+        BSON_APPEND_UTF8(&filter, "name", name.c_str());
+        bson_append_document_end(&options, &filter);
+        BSON_APPEND_BOOL(&options, "authorizedCollections", true);
+        BSON_APPEND_BOOL(&options, "nameOnly", true);
+        std::unique_ptr<mongoc_cursor_t, decltype(&mongoc_cursor_destroy)> cursor(
+            mongoc_database_find_collections_with_opts(database.get(), &options), mongoc_cursor_destroy);
+        bson_destroy(&options);
+        const bson_t* found = nullptr;
+        if (!nextDocument(cursor.get(), &found, cancel)) throw std::invalid_argument("Select an available collection or view.");
+        bson_iter_t type;
+        return bson_iter_init_find(&type, found, "type") && BSON_ITER_HOLDS_UTF8(&type) && std::string_view(bson_iter_utf8(&type, nullptr)) == "view";
+    }
+
+    // Runs an aggregation built here and returns each document as relaxed Extended JSON; a server error comes back as
+    // its message and code for the caller to explain.
+    struct Aggregated { std::vector<std::string> documents; std::string error; uint32_t code = 0; };
+    Aggregated aggregateJson(const std::string& name, const std::string& stages, int32_t maxTime, int32_t batch, GCancellable* cancel) const {
+        const auto input = parse(stages);
+        std::unique_ptr<mongoc_collection_t, decltype(&mongoc_collection_destroy)> collection(
+            mongoc_database_get_collection(database.get(), name.c_str()), mongoc_collection_destroy);
+        bson_t options = BSON_INITIALIZER;
+        BSON_APPEND_INT32(&options, "maxTimeMS", maxTime);
+        BSON_APPEND_INT32(&options, "batchSize", batch);
+        std::unique_ptr<mongoc_cursor_t, decltype(&mongoc_cursor_destroy)> cursor(
+            mongoc_collection_aggregate(collection.get(), MONGOC_QUERY_NONE, input.get(), &options, nullptr), mongoc_cursor_destroy);
+        bson_destroy(&options);
+        Aggregated result;
+        const bson_t* document = nullptr;
+        while (result.documents.size() < 500 && nextDocument(cursor.get(), &document, cancel)) {
+            std::unique_ptr<char, decltype(&bson_free)> json(bson_as_relaxed_extended_json(document, nullptr), bson_free);
+            if (json) result.documents.emplace_back(json.get());
+        }
+        bson_error_t error{};
+        if (mongoc_cursor_error(cursor.get(), &error)) { result.error = error.message; result.code = error.code ? error.code : 1; }
+        return result;
+    }
+
+    // A collection's Atlas Search and Vector Search indexes (README, MongoDB search). A server without search (no
+    // mongot) answers with an error, which becomes the note.
+    MongoSearch::Reading searchIndexes(const std::string& name, GCancellable* cancel = nullptr) const {
+        if (isView(name, cancel)) throw std::invalid_argument("Select a collection to see its search indexes.");
+        MongoSearch::Reading reading;
+        reading.collection = name;
+        const auto listed = aggregateJson(name, "[{\"$listSearchIndexes\": {}}]", 10000, 100, cancel);
+        if (listed.code) {
+            if (!MongoSearch::notEnabled(listed.error, listed.code))
+                throw std::runtime_error("MongoDB declined the search index list (code " + std::to_string(listed.code) + ").");
+            reading.note = MongoSearch::unavailable;
+            return reading;
+        }
+        for (const auto& text : listed.documents) {
+            std::unique_ptr<JsonParser, decltype(&g_object_unref)> parser(json_parser_new(), g_object_unref);
+            if (!json_parser_load_from_data(parser.get(), text.c_str(), -1, nullptr)) continue;
+            auto root = json_parser_get_root(parser.get());
+            if (root && JSON_NODE_HOLDS_OBJECT(root) && reading.indexes.size() < 100) reading.indexes.push_back(MongoSearch::read(json_node_get_object(root)));
+        }
+        std::ranges::sort(reading.indexes, {}, &MongoSearch::Index::name);
+        return reading;
+    }
+
+    // $search with words, or $vectorSearch with a vector in brackets, on one search index, best first, with each hit's
+    // score from $meta (README, MongoDB search). Only reads.
+    SearchHits::Search search(const std::string& name, const MongoSearch::Index& index, const std::string& input, int limit, GCancellable* cancel = nullptr) const {
+        if (isView(name, cancel)) throw std::invalid_argument("Select a collection to search.");
+        const auto first = input.find_first_not_of(" \t\r\n"), last = input.find_last_not_of(" \t\r\n");
+        const auto query = first == std::string::npos ? "" : input.substr(first, last - first + 1);
+        if (query.empty()) throw std::invalid_argument("Enter words to search for, or a vector like [0.1, 0.2].");
+        limit = std::clamp(limit, 1, 100);
+        const bool vector = query.front() == '[';
+        if (vector != (index.type == "vectorSearch"))
+            throw std::invalid_argument(vector ? index.name + " is an Atlas Search index; search it with words."
+                                               : index.name + " is a Vector Search index; search it with a vector like [0.1, 0.2].");
+        std::string stages = "[" + (vector ? MongoSearch::vectorStage(index, SearchHits::parseVector(query), limit) : MongoSearch::textStage(index.name, query));
+        if (!vector) stages += ", {\"$limit\": " + std::to_string(limit) + "}";
+        stages += std::string(", {\"$addFields\": {\"__score\": {\"$meta\": \"") + (vector ? "vectorSearchScore" : "searchScore") + "\"}}}";
+        for (const auto& path : index.vectors) stages += ", {\"$unset\": " + MongoSearch::quote(path.path) + "}";
+        stages += "]";
+        const auto started = g_get_monotonic_time();
+        const auto found = aggregateJson(name, stages, 15000, limit, cancel);
+        if (found.code) {
+            if (MongoSearch::notEnabled(found.error, found.code)) throw std::invalid_argument(MongoSearch::unavailable);
+            throw std::invalid_argument("MongoDB couldn't run that search: " + found.error);
+        }
+        SearchHits::Search result{vector ? "Vector" : "Text", name + " (" + index.name + ")", query, vector ? "vectorSearchScore" : "searchScore", false, {}, 0};
+        for (const auto& text : found.documents) {
+            std::unique_ptr<JsonParser, decltype(&g_object_unref)> parser(json_parser_new(), g_object_unref);
+            if (!json_parser_load_from_data(parser.get(), text.c_str(), -1, nullptr)) continue;
+            auto root = json_parser_get_root(parser.get());
+            if (!root || !JSON_NODE_HOLDS_OBJECT(root)) continue;
+            auto document = json_node_get_object(root);
+            SearchHits::Hit hit;
+            hit.key = MongoSearch::label(document);
+            hit.label = SearchHits::clip(hit.key, 60);
+            if (json_object_has_member(document, "__score")) hit.score = MongoSearch::number(json_object_get_member(document, "__score")).value_or(0);
+            std::unique_ptr<GList, decltype(&g_list_free)> members(json_object_get_members(document), g_list_free);
+            for (auto item = members.get(); item && hit.fields.size() < 6; item = item->next) {
+                const std::string member = static_cast<const char*>(item->data);
+                if (member == "_id" || member == "__score") continue;
+                hit.fields.emplace_back(member, SearchHits::clip(MongoSearch::text(document, member.c_str()), 160));
+            }
+            result.hits.push_back(std::move(hit));
+        }
+        result.milliseconds = SearchHits::since(started);
+        return result;
     }
 
     Preview indexes(const std::string& name, GCancellable* cancel = nullptr) {

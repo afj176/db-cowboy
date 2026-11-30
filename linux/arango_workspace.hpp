@@ -3,6 +3,7 @@
 #include "engine_uri.hpp"
 #include "server_overview.hpp"
 #include "arango_services.hpp"
+#include "arango_search.hpp"
 
 #include <curl/curl.h>
 #include <gio/gio.h>
@@ -513,6 +514,123 @@ public:
                 reading.functions.push_back(ArangoServices::readFunction(json_array_get_object_element(items, i)));
         } catch (const std::runtime_error& error) { reading.functionNote = std::string("The AQL function list is unavailable: ") + error.what(); }
         return reading;
+    }
+
+    // Views with the fields and analyzers they index, the analyzers, and every collection's vector indexes (README,
+    // ArangoDB search). A link that indexes all fields is described by the string fields of a sample of 20 documents.
+    ArangoSearch::Reading searchTargets(GCancellable* cancel) const {
+        ArangoSearch::Reading reading;
+        const auto views = request("_api/view", "GET", "", cancel);
+        auto viewList = array(object(views.get()), "result");
+        for (guint i = 0; i < std::min<guint>(json_array_get_length(viewList), 100); ++i) {
+            auto view = object(json_array_get_element(viewList, i));
+            ArangoSearch::View entry{string(view, "name"), string(view, "type"), {}, {}};
+            const auto properties = request("_api/view/" + quote(entry.name) + "/properties", "GET", "", cancel);
+            auto details = object(properties.get());
+            if (entry.type == "arangosearch") {
+                if (auto links = ArangoSearch::member(details, "links")) {
+                    std::unique_ptr<GList, decltype(&g_list_free)> names(json_object_get_members(links), g_list_free);
+                    for (auto item = names.get(); item; item = item->next) {
+                        const std::string collection = static_cast<const char*>(item->data);
+                        entry.collections.push_back(collection);
+                        auto link = ArangoSearch::member(links, collection.c_str());
+                        auto linked = ArangoSearch::linkFields(collection, link);
+                        if (linked.empty() && link && json_object_has_member(link, "includeAllFields") && json_object_get_boolean_member(link, "includeAllFields")) {
+                            const auto analyzer = ArangoSearch::firstAnalyzer(link, "identity");
+                            const auto sampled = runAql("FOR d IN @@c LIMIT 20 FOR a IN ATTRIBUTES(d, true) FILTER IS_STRING(d[a]) RETURN DISTINCT a",
+                                ArangoSearch::Binds().text("@c", collection).done(), cancel);
+                            for (const auto& row : sampled.rows) {
+                                const auto value = parse(row.json);
+                                if (JSON_NODE_HOLDS_VALUE(value.get()) && linked.size() < 20) linked.push_back({collection, json_node_get_string(value.get()), analyzer});
+                            }
+                        }
+                        entry.fields.insert(entry.fields.end(), linked.begin(), linked.end());
+                    }
+                }
+            } else if (entry.type == "search-alias") {
+                if (auto indexes = ArangoSearch::list(details, "indexes")) {
+                    for (guint j = 0; j < json_array_get_length(indexes); ++j) {
+                        auto alias = object(json_array_get_element(indexes, j));
+                        const auto collection = string(alias, "collection"), indexName = string(alias, "index");
+                        entry.collections.push_back(collection);
+                        const auto listed = request("_api/index?collection=" + quote(collection), "GET", "", cancel);
+                        auto items = array(object(listed.get()), "indexes");
+                        for (guint k = 0; k < json_array_get_length(items); ++k) {
+                            auto index = object(json_array_get_element(items, k));
+                            if (string(index, "name") == indexName) {
+                                auto fields = ArangoSearch::invertedFields(collection, index);
+                                entry.fields.insert(entry.fields.end(), fields.begin(), fields.end());
+                            }
+                        }
+                    }
+                }
+            }
+            reading.views.push_back(std::move(entry));
+        }
+        const auto analyzers = request("_api/analyzer", "GET", "", cancel);
+        auto analyzerList = array(object(analyzers.get()), "result");
+        for (guint i = 0; i < std::min<guint>(json_array_get_length(analyzerList), 500); ++i)
+            reading.analyzers.push_back(ArangoSearch::readAnalyzer(object(json_array_get_element(analyzerList, i))));
+        auto known = collections(cancel);
+        if (known.size() > 200) known.resize(200);
+        for (const auto& collection : known) {
+            const auto listed = request("_api/index?collection=" + quote(collection.name), "GET", "", cancel);
+            auto items = array(object(listed.get()), "indexes");
+            for (guint k = 0; k < json_array_get_length(items); ++k)
+                if (auto vector = ArangoSearch::readVector(collection.name, object(json_array_get_element(items, k)))) reading.vectors.push_back(*vector);
+        }
+        if (reading.vectors.empty()) reading.vectorNote = ArangoSearch::vectorFlag;
+        std::ranges::sort(reading.views, {}, &ArangoSearch::View::name);
+        return reading;
+    }
+
+    SearchHits::Search searchHits(const std::string& kind, const std::string& target, const std::string& query, const std::string& measure, bool lower,
+        const std::pair<std::string, std::string>& built, GCancellable* cancel) const {
+        const auto started = g_get_monotonic_time();
+        const auto result = runAql(built.first, built.second, cancel);
+        SearchHits::Search search{kind, target, query, measure, lower, {}, 0};
+        for (const auto& row : result.rows) {
+            const auto document = parse(row.json);
+            if (JSON_NODE_HOLDS_OBJECT(document.get())) search.hits.push_back(ArangoSearch::hit(json_node_get_object(document.get())));
+        }
+        search.milliseconds = SearchHits::since(started);
+        return search;
+    }
+
+    static std::string trimmed(const std::string& text) {
+        const auto first = text.find_first_not_of(" \t\r\n"), last = text.find_last_not_of(" \t\r\n");
+        return first == std::string::npos ? "" : text.substr(first, last - first + 1);
+    }
+
+    // A view searched for words, best BM25 first (README, ArangoDB search).
+    SearchHits::Search searchView(const ArangoSearch::View& view, const std::string& words, int limit, GCancellable* cancel) const {
+        const auto query = trimmed(words);
+        if (query.empty()) throw std::invalid_argument("Enter words to search for.");
+        return searchHits("Text", view.name, query, "BM25", false, ArangoSearch::textQuery(view, query, std::clamp(limit, 1, 100)), cancel);
+    }
+
+    // The documents nearest a vector by a vector index, by its metric (README, ArangoDB search).
+    SearchHits::Search searchVector(const ArangoSearch::VectorIndex& index, const std::string& input, int limit, GCancellable* cancel) const {
+        const auto chosen = ArangoSearch::metric(index.metric);
+        return searchHits("Vector", index.collection + "." + index.field, trimmed(input), chosen.measure, chosen.lowerIsCloser,
+            ArangoSearch::vectorQuery(index, SearchHits::parseVector(input), std::clamp(limit, 1, 100)), cancel);
+    }
+
+    // How an analyzer splits a text, from TOKENS() (README, ArangoDB search).
+    std::vector<std::string> tokens(const std::string& analyzer, const std::string& input, GCancellable* cancel) const {
+        if (input.empty()) throw std::invalid_argument("Enter some text to split.");
+        if (g_utf8_strlen(input.c_str(), -1) > 10'000) throw std::invalid_argument("Try an analyzer on at most 10,000 characters.");
+        const auto result = runAql("RETURN TOKENS(@text, @analyzer)", ArangoSearch::Binds().text("text", input).text("analyzer", analyzer).done(), cancel);
+        std::vector<std::string> split;
+        if (result.rows.empty()) return split;
+        const auto value = parse(result.rows.front().json);
+        if (!JSON_NODE_HOLDS_ARRAY(value.get())) return split;
+        auto items = json_node_get_array(value.get());
+        for (guint i = 0; i < std::min<guint>(json_array_get_length(items), 500); ++i) {
+            auto node = json_array_get_element(items, i);
+            split.push_back(JSON_NODE_HOLDS_VALUE(node) && json_node_get_value_type(node) == G_TYPE_STRING ? json_node_get_string(node) : json(node, false));
+        }
+        return split;
     }
 
     std::vector<Collection> collections(GCancellable* cancel) const {

@@ -4,6 +4,7 @@
 #include "server_overview.hpp"
 #include "redis_memory.hpp"
 #include "redis_modules.hpp"
+#include "redis_search.hpp"
 
 #include <gio/gio.h>
 #include <hiredis/hiredis.h>
@@ -559,6 +560,180 @@ public:
             reading.keys.push_back({display(keys[i]), type, summary});
         }
         return reading;
+    }
+
+    static bool denied(const redisReply* reply) {
+        if (!reply || reply->type != REDIS_REPLY_ERROR) return false;
+        const std::string_view detail(reply->str, reply->len);
+        return detail.starts_with("NOPERM") || detail.find("permission") != std::string_view::npos;
+    }
+
+    static bool failed(const redisReply* reply) { return reply && reply->type == REDIS_REPLY_ERROR; }
+
+    // Search indexes with their fields and vector fields, and the vector sets among a sample of up to 2,000 keys
+    // (README, Redis search). Vector set commands need their own permissions; without them the sets say so.
+    RedisSearch::Reading searchTargets(GCancellable* cancellation) const {
+        Connection connection(*this, cancellation);
+        RedisSearch::Reading reading;
+        const auto info = ServerFacts::parseInfo(std::string(bytes(*connection.call({"INFO", "server"}))));
+        if (info.contains("redis_version")) reading.server = "Redis " + info.at("redis_version");
+        const auto modules = RedisModules::parseModules(std::string(bytes(*connection.call({"INFO", "modules"}))));
+        if (std::ranges::any_of(modules, [](const auto& m) { return m.name == "search"; })) {
+            const auto list = std::move(connection.pipeline({{"FT._LIST"}})[0]);
+            if (denied(list.get())) reading.indexNote = "Listing Search indexes needs the FT._LIST and FT.INFO permissions for this account.";
+            else {
+                if (failed(list.get())) throw std::runtime_error("Redis couldn't list its Search indexes.");
+                std::vector<std::string> names;
+                for (size_t i = 0; i < list->elements; ++i) names.push_back(raw(list->element[i]));
+                std::ranges::sort(names);
+                if (names.size() > 100) names.resize(100);
+                for (const auto& name : names) {
+                    const auto details = std::move(connection.pipeline({{"FT.INFO", name}})[0]);
+                    if (denied(details.get())) {
+                        reading.indexes.clear();
+                        reading.indexNote = "Listing Search indexes needs the FT._LIST and FT.INFO permissions for this account.";
+                        break;
+                    }
+                    if (failed(details.get())) continue;
+                    RedisSearch::Index index{name, "", "", 0, "", {}};
+                    for (size_t i = 0; i + 1 < details->elements; i += 2) {
+                        const auto field = raw(details->element[i]);
+                        const auto value = details->element[i + 1];
+                        if (field == "index_definition") {
+                            for (const auto& [key, item] : pairs(value)) {
+                                if (key == "key_type") index.on = item;
+                                else if (key == "prefixes") index.prefixes = item.size() >= 2 && item.front() == '[' ? item.substr(1, item.size() - 2) : item;
+                            }
+                        } else if (field == "attributes" && value->type == REDIS_REPLY_ARRAY) {
+                            std::vector<std::vector<std::string>> attributes;
+                            for (size_t a = 0; a < value->elements; ++a) {
+                                std::vector<std::string> parts;
+                                const auto item = value->element[a];
+                                for (size_t p = 0; item && p < item->elements; ++p) parts.push_back(text(item->element[p]));
+                                attributes.push_back(std::move(parts));
+                            }
+                            std::tie(index.fields, index.vectors) = RedisSearch::readAttributes(attributes);
+                        } else if (field == "num_docs") index.documents = std::atoll(text(value).c_str());
+                    }
+                    reading.indexes.push_back(std::move(index));
+                }
+            }
+        } else reading.indexNote = "The Search module isn't loaded, so this server has no Search indexes.";
+        std::set<std::string> seen;
+        std::vector<std::string> keys;
+        std::string cursor = "0";
+        int rounds = 0;
+        do {
+            const auto reply = connection.call({"SCAN", cursor, "COUNT", "1000"});
+            const auto& page = scanResponse(*reply, cursor);
+            for (size_t i = 0; i < page.elements; ++i) {
+                const std::string key(bytes(*page.element[i]));
+                if (keys.size() < RedisMemory::sampleSize && seen.insert(key).second) keys.push_back(key);
+            }
+        } while (cursor != "0" && keys.size() < RedisMemory::sampleSize && ++rounds < 200);
+        reading.sampled = keys.size();
+        std::vector<std::vector<std::string>> typeCommands;
+        for (const auto& key : keys) typeCommands.push_back({"TYPE", key});
+        const auto types = keys.empty() ? std::vector<Reply>{} : connection.pipeline(typeCommands);
+        for (size_t i = 0; i < keys.size() && reading.sets.size() < 100; ++i) {
+            if (raw(types[i].get()) != "vectorset") continue;
+            const auto replies = connection.pipeline({{"VCARD", keys[i]}, {"VDIM", keys[i]}, {"VINFO", keys[i]}});
+            if (std::ranges::any_of(replies, [](const auto& r) { return denied(r.get()); })) {
+                reading.sets.clear();
+                reading.setNote = "Reading vector sets needs the VCARD, VDIM, VINFO and VSIM permissions for this account.";
+                break;
+            }
+            if (std::ranges::any_of(replies, [](const auto& r) { return failed(r.get()); })) throw std::runtime_error("Redis couldn't describe the vector set " + display(keys[i]) + ".");
+            std::string quantization;
+            for (const auto& [name, value] : pairs(replies[2].get())) if (name == "quant-type") quantization = value;
+            reading.sets.push_back({display(keys[i]), integer(*replies[0]), integer(*replies[1]), quantization, keys[i]});
+        }
+        std::ranges::sort(reading.sets, {}, &RedisSearch::VectorSet::key);
+        return reading;
+    }
+
+    // FT.SEARCH on a Search index (README, Redis search). Text is a Search query ranked by relevance; a vector in
+    // brackets finds the nearest documents by the index's first VECTOR field, closest first.
+    SearchHits::Search searchIndex(const RedisSearch::Index& index, const std::string& input, int limit, GCancellable* cancellation) const {
+        const auto first = input.find_first_not_of(" \t\r\n"), last = input.find_last_not_of(" \t\r\n");
+        const auto query = first == std::string::npos ? "" : input.substr(first, last - first + 1);
+        if (query.empty()) throw std::invalid_argument("Enter a Search query, or a vector like [0.1, 0.2].");
+        limit = std::clamp(limit, 1, 100);
+        const bool vector = query.front() == '[';
+        const RedisSearch::VectorField* field = nullptr;
+        std::vector<std::string> command;
+        if (vector) {
+            if (index.vectors.empty()) throw std::invalid_argument(index.name + " has no vector field; search it with words instead.");
+            field = &index.vectors.front();
+            command = {"FT.SEARCH", index.name, RedisSearch::knn(*field, limit), "PARAMS", "2", "vector", RedisSearch::blob(*field, SearchHits::parseVector(query)),
+                "SORTBY", "__distance", "ASC", "LIMIT", "0", std::to_string(limit), "DIALECT", "2"};
+        } else command = {"FT.SEARCH", index.name, query, "WITHSCORES", "LIMIT", "0", std::to_string(limit), "DIALECT", "2"};
+        // Search indexes cover database 0, and FT.SEARCH run from another database looks its documents up there,
+        // misses them and leaves the index returning them without fields afterwards. So it always runs on a connection
+        // of its own that never leaves database 0.
+        auto indexed = *this;
+        indexed.database = "0";
+        Connection connection(indexed, cancellation);
+        const auto started = g_get_monotonic_time();
+        const auto reply = std::move(connection.pipeline({command})[0]);
+        if (denied(reply.get())) throw std::runtime_error("Redis declined the read. Check the account’s permissions and database number.");
+        if (failed(reply.get())) throw std::invalid_argument("Redis couldn't run that search: " + std::string(reply->str, reply->len));
+        std::set<std::string> hidden;
+        for (const auto& v : index.vectors) hidden.insert(v.name);
+        SearchHits::Search search{vector ? "Vector" : "Text", index.name, query, vector ? RedisSearch::measure(field->metric) : "relevance", vector, {}, 0};
+        const auto& items = array(*reply);
+        for (size_t i = 1; i < items.elements;) {
+            SearchHits::Hit hit;
+            hit.label = hit.key = display(raw(items.element[i++]));
+            if (!vector && i < items.elements) hit.score = g_ascii_strtod(text(items.element[i++]).c_str(), nullptr);
+            if (i < items.elements && items.element[i]->type == REDIS_REPLY_ARRAY) {
+                for (const auto& [name, value] : pairs(items.element[i++])) {
+                    if (name == "__distance") hit.score = g_ascii_strtod(value.c_str(), nullptr);
+                    else if (!hidden.contains(name)) hit.fields.emplace_back(name, SearchHits::clip(value, 160));
+                }
+            }
+            search.hits.push_back(std::move(hit));
+        }
+        search.milliseconds = SearchHits::since(started);
+        return search;
+    }
+
+    // VSIM on a vector set (README, Redis search): the elements most similar to a vector in brackets, or to one of the
+    // set's own elements by name, with their attributes when they have any.
+    SearchHits::Search searchVectorSet(const RedisSearch::VectorSet& set, const std::string& input, int limit, GCancellable* cancellation) const {
+        const auto first = input.find_first_not_of(" \t\r\n"), last = input.find_last_not_of(" \t\r\n");
+        const auto query = first == std::string::npos ? "" : input.substr(first, last - first + 1);
+        if (query.empty()) throw std::invalid_argument("Enter a vector like [0.1, 0.2], or the name of an element in the set.");
+        limit = std::clamp(limit, 1, 100);
+        std::vector<std::string> command{"VSIM", set.raw};
+        if (query.front() == '[') {
+            const auto values = SearchHits::parseVector(query);
+            if (set.dimensions > 0 && static_cast<long long>(values.size()) != set.dimensions)
+                throw std::invalid_argument(set.key + " holds vectors of " + std::to_string(set.dimensions) + " numbers; this one has " + std::to_string(values.size()) + ".");
+            command.insert(command.end(), {"VALUES", std::to_string(values.size())});
+            for (const auto value : values) command.push_back(SearchHits::roundTrip(value));
+        } else command.insert(command.end(), {"ELE", query});
+        command.insert(command.end(), {"WITHSCORES", "COUNT", std::to_string(limit)});
+        Connection connection(*this, cancellation);
+        const auto started = g_get_monotonic_time();
+        const auto reply = std::move(connection.pipeline({command})[0]);
+        if (denied(reply.get())) throw std::runtime_error("Redis declined the read. Check the account’s permissions and database number.");
+        if (failed(reply.get())) throw std::invalid_argument("Redis couldn't run that search: " + std::string(reply->str, reply->len));
+        SearchHits::Search search{"Vector", set.key, query, "similarity", false, {}, 0};
+        const auto elements = pairs(reply.get());
+        std::vector<std::vector<std::string>> lookups;
+        for (size_t i = 0; i < reply->elements; i += 2) lookups.push_back({"VGETATTR", set.raw, raw(reply->element[i])});
+        const auto attributes = lookups.empty() ? std::vector<Reply>{} : connection.pipeline(lookups);
+        for (size_t i = 0; i < elements.size(); ++i) {
+            SearchHits::Hit hit;
+            hit.label = hit.key = elements[i].first;
+            hit.score = g_ascii_strtod(elements[i].second.c_str(), nullptr);
+            if (i < attributes.size() && attributes[i] && !failed(attributes[i].get()) && attributes[i]->type != REDIS_REPLY_NIL)
+                hit.fields.emplace_back("attributes", text(attributes[i].get()));
+            search.hits.push_back(std::move(hit));
+        }
+        search.milliseconds = SearchHits::since(started);
+        return search;
     }
 
     KeyPage scan(std::string_view pattern, std::string_view cursor, GCancellable* cancellation, bool verifyStandalone = false) const {

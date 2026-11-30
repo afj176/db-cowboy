@@ -488,6 +488,111 @@ struct MySqlWorkspace: Sendable {
         }
     }
 
+    /// FULLTEXT indexes, VECTOR columns with their vector index and distance, and primary keys for labels (README, MySQL search).
+    func searchTargets() throws -> MySqlSearch.Reading {
+        try read { connection in
+            var reading = MySqlSearch.Reading()
+            reading.version = try connection.read("SELECT VERSION()", limit: 1).rows.first?.first ?? ""
+            reading.mariaDb = reading.version.contains("MariaDB")
+            reading.vectorNote = MySqlSearch.vectorSupport(reading.version, mariaDb: reading.mariaDb)
+            reading.fullTexts = try connection.read(MySqlSearch.fullTextQuery, limit: 200, textLimit: .max).rows.map {
+                MySqlSearch.FullText(table: $0[0], index: $0[1], columns: $0[2].components(separatedBy: "\n"))
+            }
+            var created: [String: String] = [:]
+            for row in try connection.read(MySqlSearch.vectorQuery, limit: 200, textLimit: .max).rows {
+                var distance = ""
+                if !row[3].isEmpty {
+                    if created[row[0]] == nil {
+                        created[row[0]] = try connection.read("SHOW CREATE TABLE \(Self.identifier(row[0]))", limit: 1, textLimit: .max).rows.first?[1] ?? ""
+                    }
+                    distance = MySqlSearch.indexDistance(created[row[0]] ?? "", row[3])
+                }
+                reading.vectors.append(MySqlSearch.VectorColumn(table: row[0], column: row[1], dimensions: MySqlSearch.dimensions(row[2]), index: row[3], distance: distance))
+            }
+            for row in try connection.read(MySqlSearch.keyQuery, limit: 10_000, textLimit: .max).rows { reading.keys[row[0]] = row[1].components(separatedBy: "\n") }
+            return reading
+        }
+    }
+
+    private static func elapsed(_ start: ContinuousClock.Instant) -> Double {
+        let duration = start.duration(to: .now)
+        return Double(duration.components.seconds) * 1000 + Double(duration.components.attoseconds) / 1e15
+    }
+
+    /// A hit from a search row: the score first, then the shown columns, then the label columns.
+    private static func hit(_ result: QueryResult, _ index: Int, shown: [String], labels: Int) -> SearchHits.Hit {
+        let row = result.rows[index]
+        func value(_ column: Int) -> String { result.isNull(row: index, column: column) ? "" : row[column] }
+        let fields = shown.enumerated().map { (name: $1, value: SearchHits.clipped(value(1 + $0))) }
+        let label = (0..<labels).map { value(1 + shown.count + $0) }.joined(separator: " · ")
+        return SearchHits.Hit(label: label.count > 60 ? String(label.prefix(60)) + "…" : label, score: Double(row[0]) ?? 0, fields: fields, key: label)
+    }
+
+    /// MATCH … AGAINST on a FULLTEXT index, most relevant first, in natural language mode, or boolean mode when the
+    /// search uses its operators (README, MySQL search). The search text is escaped by the client library.
+    func searchFullText(_ target: MySqlSearch.FullText, key: [String], text: String, limit: Int) throws -> SearchHits.Search {
+        let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty, !query.contains("\0") else { throw Failure("Enter words to search for.") }
+        let labels = key.isEmpty ? [target.columns[0]] : key
+        var shown: [String] = []
+        for column in target.columns + key where !shown.contains(column) && shown.count < 6 { shown.append(column) }
+        let started = ContinuousClock.now
+        let result: QueryResult = try read { connection in
+            let match = "MATCH(\(target.columns.map(Self.identifier).joined(separator: ", "))) AGAINST (\(try connection.quote(query)) \(MySqlSearch.mode(query)))"
+            do {
+                return try connection.read("SELECT \(match) AS `__score`, \((shown + labels).map(Self.identifier).joined(separator: ", ")) FROM \(Self.identifier(target.table)) " +
+                                           "WHERE \(match) ORDER BY `__score` DESC LIMIT \(min(max(limit, 1), 200))", limit: 200)
+            } catch let error as Failure where [1064, 1191, 1214].contains(error.code ?? 0) {
+                throw Failure("The server couldn't run that search: \(error.errorDescription ?? "")")
+            }
+        }
+        return SearchHits.Search(kind: "Text", target: "\(target.table) (\(target.index))", query: query, measure: "relevance", lowerIsCloser: false,
+                                 hits: result.rows.indices.map { Self.hit(result, $0, shown: shown, labels: labels.count) }, milliseconds: Self.elapsed(started))
+    }
+
+    /// The rows nearest a vector on MariaDB, by VEC_DISTANCE_COSINE or VEC_DISTANCE_EUCLIDEAN as the column's vector index
+    /// uses (cosine when it has none), closest first (README, MySQL search).
+    func searchVector(_ reading: MySqlSearch.Reading, _ target: MySqlSearch.VectorColumn, text: String, limit: Int) throws -> SearchHits.Search {
+        if !reading.vectorNote.isEmpty { throw Failure(reading.vectorNote) }
+        let values = try SearchHits.parseVector(text)
+        if target.dimensions > 0 && values.count != target.dimensions {
+            throw Failure("\(target.column) holds vectors of \(SearchHits.grouped(target.dimensions)) numbers; this one has \(SearchHits.grouped(values.count)).")
+        }
+        let distance = target.index.isEmpty ? "cosine" : target.distance
+        let key = reading.keys[target.table] ?? []
+        let started = ContinuousClock.now
+        let (result, shown, labels): (QueryResult, [String], Int) = try read { connection in
+            let others = try connection.read("SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = \(try connection.quote(target.table)) " +
+                                              "AND DATA_TYPE NOT IN ('vector', 'blob', 'longblob', 'mediumblob') ORDER BY ORDINAL_POSITION LIMIT 8", limit: 8).rows.map { $0[0] }
+            let labels = key.isEmpty ? Array(others.prefix(1)) : key
+            let shown = Array(others.prefix(6))
+            let result = try connection.read(
+                "SELECT \(MySqlSearch.distanceFunction(distance))(\(Self.identifier(target.column)), VEC_FromText(\(try connection.quote(SearchHits.vectorText(values))))) AS `__distance`" +
+                (shown + labels).map { ", " + Self.identifier($0) }.joined() + " FROM \(Self.identifier(target.table)) WHERE \(Self.identifier(target.column)) IS NOT NULL " +
+                "ORDER BY `__distance` LIMIT \(min(max(limit, 1), 200))", limit: 200)
+            return (result, shown, labels.count)
+        }
+        return SearchHits.Search(kind: "Vector", target: "\(target.table).\(target.column)", query: text.trimmingCharacters(in: .whitespacesAndNewlines),
+                                 measure: distance + " distance", lowerIsCloser: true,
+                                 hits: result.rows.indices.map { Self.hit(result, $0, shown: shown, labels: labels) }, milliseconds: Self.elapsed(started))
+    }
+
+    /// The Search sheet's read: full-text indexes and vector columns, and a search of the chosen one when there's text.
+    func search(target: String, text: String) throws -> SearchRead {
+        let reading = try searchTargets()
+        let names = reading.fullTexts.map(MySqlSearch.targetName) + reading.vectors.map(MySqlSearch.targetName)
+        let chosen = SearchHits.chosen(names, target)
+        var found: SearchHits.Search?
+        if let chosen, !text.isEmpty {
+            if let fullText = reading.fullTexts.first(where: { MySqlSearch.targetName($0) == chosen }) {
+                found = try searchFullText(fullText, key: reading.keys[fullText.table] ?? [], text: text, limit: SearchHits.defaultLimit)
+            } else if let column = reading.vectors.first(where: { MySqlSearch.targetName($0) == chosen }) {
+                found = try searchVector(reading, column, text: text, limit: SearchHits.defaultLimit)
+            }
+        }
+        return SearchRead(targets: names, target: chosen ?? "", report: MySqlSearch.report(reading, search: found, note: ""))
+    }
+
     func statementDigests() throws -> QueryResult {
         try read { connection in
             do {
@@ -599,6 +704,49 @@ struct MySqlWorkspace: Sendable {
             index += 1
         }
         guard read, depth == 0 else { throw invalid }
+    }
+
+    /// Search: the cowboy_search database (mysql-search.sql) has a FULLTEXT index; MariaDB 11.7+ also has vector tables
+    /// (mariadb-vectors.sql), and anything older says what vectors need.
+    private static func checkSearch(_ uri: String, engine: String) throws {
+        let session = try MySqlWorkspace(address: uri.replacingOccurrences(of: "/cowboy_fixture", with: "/cowboy_search"))
+        let targets = try session.searchTargets()
+        guard targets.fullTexts == [MySqlSearch.FullText(table: "notes", index: "notes_text", columns: ["title", "body"])], targets.keys["notes"] == ["id"] else {
+            throw Failure("\(engine) FULLTEXT indexes were read wrongly: \(targets.fullTexts.map { "\($0.table).\($0.index)" })")
+        }
+        let words = try session.searchFullText(targets.fullTexts[0], key: ["id"], text: "parcel shipment", limit: 10)
+        let must = try session.searchFullText(targets.fullTexts[0], key: ["id"], text: "+customs -harbour", limit: 10)
+        guard words.kind == "Text", words.measure == "relevance", words.hits.count == 3, words.hits[0].label == "4", words.hits.allSatisfy({ $0.score > 0 }),
+              zip(words.hits, words.hits.dropFirst()).allSatisfy({ $0.score >= $1.score }),
+              words.hits[0].fields.contains(where: { $0.name == "title" && $0.value == "Customs" }), must.hits.map(\.label) == ["4"],
+              MySqlSearch.mode("+a -b") == "IN BOOLEAN MODE", MySqlSearch.mode("plain words") == "IN NATURAL LANGUAGE MODE" else {
+            throw Failure("\(engine) full-text search was wrong: \(words.hits.map { "\($0.label)=\($0.score)" }) / \(must.hits.map(\.label))")
+        }
+        if targets.vectorNote.isEmpty {
+            guard targets.vectors == [MySqlSearch.VectorColumn(table: "cargo", column: "embedding", dimensions: 3, index: "cargo_embedding", distance: "cosine"),
+                                      MySqlSearch.VectorColumn(table: "loose", column: "embedding", dimensions: 2, index: "", distance: "")] else {
+                throw Failure("\(engine) vector columns were read wrongly: \(targets.vectors)")
+            }
+            let near = try session.searchVector(targets, targets.vectors[0], text: "[0, 1, 0]", limit: 3)
+            let loose = try session.searchVector(targets, targets.vectors[1], text: "[1, 0.1]", limit: 5)
+            let report = MySqlSearch.report(targets, search: near, note: "")
+            guard near.kind == "Vector", near.measure == "cosine distance", near.lowerIsCloser, near.hits.map(\.label) == ["east", "northeast", "north"],
+                  abs(near.hits[0].score) < 1e-6, near.hits.allSatisfy({ $0.fields.contains { $0.name == "title" } && !$0.fields.contains { $0.name == "embedding" } }),
+                  loose.hits.map(\.label) == ["1", "2"], report.sections[0].table.rows.count == 3, report.sections[2].table.rows.count == 2 else {
+                throw Failure("\(engine) vector search was wrong: \(near.hits.map { "\($0.label)=\($0.score)" }) / \(loose.hits.map(\.label))")
+            }
+            do {
+                _ = try session.searchVector(targets, targets.vectors[0], text: "[1, 0]", limit: 3)
+                throw Failure("A 2-number vector searched a 3-dimensional column.")
+            } catch let error as Failure where error.errorDescription?.contains("3 numbers") == true {}
+        } else if !targets.vectors.isEmpty || !targets.vectorNote.contains(engine == "MariaDB" ? "MariaDB 11.7" : "MySQL") {
+            throw Failure("\(engine) without vectors was reported wrongly: \(targets.vectorNote)")
+        }
+        guard MySqlSearch.dimensions("vector(768)") == 768, MySqlSearch.indexDistance("  VECTOR KEY `v` (`e`) `DISTANCE`='cosine'", "v") == "cosine",
+              MySqlSearch.indexDistance("  VECTOR KEY `v` (`e`) `M`=8", "v") == "euclidean", MySqlSearch.vectorSupport("11.8.2-MariaDB", mariaDb: true).isEmpty,
+              MySqlSearch.vectorSupport("11.4.5-MariaDB", mariaDb: true).contains("11.7"), MySqlSearch.vectorSupport("9.1.0", mariaDb: false).contains("HeatWave") else {
+            throw Failure("MySQL vector metadata was read wrongly.")
+        }
     }
 
     static func check() throws {
@@ -742,6 +890,7 @@ struct MySqlWorkspace: Sendable {
               pluginReport.figure != nil, pluginReport.sections.contains(where: { $0.title == "Available" }) == maria else {
             throw Failure("MySQL or MariaDB plugins were read wrongly.")
         }
+        try checkSearch(uri, engine: engine)
         // Redundant indexes: a leading prefix is covered; uniqueness is kept; of two identical indexes the later name goes.
         func indexColumn(_ index: String, _ unique: Bool, _ position: Int, _ name: String) -> MySqlHealth.IndexColumn {
             MySqlHealth.IndexColumn(schema: "s", table: "t", index: index, unique: unique, position: position, column: name, subPart: 0, type: "BTREE")

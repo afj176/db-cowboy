@@ -6,6 +6,7 @@
 #include "redis_workspace.hpp"
 #include "server_window.hpp"
 #include "insight_window.hpp"
+#include "search_window.hpp"
 
 #include <gtk/gtk.h>
 
@@ -623,6 +624,35 @@ public:
             if (!view->session) return;
             InsightWindow::open(GTK_WINDOW(view->window), "Redis modules", "Modules, Search indexes and module keys",
                 [current = view->session](GCancellable* cancel) { return RedisModules::report(current->modules(cancel)); });
+        }), this);
+        // Search: Search indexes with FT.SEARCH and KNN, and vector sets with VSIM (README, Redis search).
+        auto searchButton = gtk_button_new_with_label("Search");
+        gtk_widget_add_css_class(searchButton, "flat");
+        gtk_widget_set_tooltip_text(searchButton, "Search indexes and vector sets: full-text queries with FT.SEARCH, nearest neighbours with KNN and VSIM");
+        gtk_box_append(GTK_BOX(sidebar), searchButton);
+        g_signal_connect_swapped(searchButton, "clicked", G_CALLBACK(+[](RedisView* view) {
+            if (!view->session) return;
+            SearchWindow::open(GTK_WINDOW(view->window), "Redis search", "Search indexes and vector sets", "Index or vector set",
+                "cold @kind:{fresh}   or   [0.1, 0.2, 0.3]",
+                [current = view->session](GCancellable* cancel, const std::string& target, const std::string& text, bool run, std::vector<std::string>& targets) {
+                    const auto reading = current->searchTargets(cancel);
+                    for (const auto& index : reading.indexes) targets.push_back(RedisSearch::targetName(index));
+                    for (const auto& set : reading.sets) targets.push_back(RedisSearch::targetName(set));
+                    const auto chosen = std::ranges::find(targets, target) != targets.end() ? target : targets.empty() ? "" : targets.front();
+                    if (run && !chosen.empty()) {
+                        for (const auto& index : reading.indexes)
+                            if (RedisSearch::targetName(index) == chosen) {
+                                const auto found = current->searchIndex(index, text, SearchHits::defaultLimit, cancel);
+                                return RedisSearch::report(reading, &found, "");
+                            }
+                        for (const auto& set : reading.sets)
+                            if (RedisSearch::targetName(set) == chosen) {
+                                const auto found = current->searchVectorSet(set, text, SearchHits::defaultLimit, cancel);
+                                return RedisSearch::report(reading, &found, "");
+                            }
+                    }
+                    return RedisSearch::report(reading, nullptr, "");
+                });
         }), this);
         // Memory: a sample of keys measured with MEMORY USAGE, grouped by prefix (README, Redis memory).
         auto memoryButton = gtk_button_new_with_label("Memory");

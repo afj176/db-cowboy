@@ -71,6 +71,69 @@ int runSqliteCheck() {
                 SqliteCapabilities::moduleOf("CREATE VIRTUAL TABLE docs USING FTS5(body)") == "fts5" &&
                 SqliteCapabilities::readable(capable, "fts5") == "Yes" && SqliteCapabilities::readable(capable, "vec0").starts_with("Needs"),
                 "SQLite capabilities were read wrongly.");
+            // Full-text search: a separate file with an FTS5 table (external content), an FTS4 table and a contentless one.
+            {
+                const auto searchFile = std::filesystem::path(isolated.get()) / "fts.db";
+                struct Removed { std::filesystem::path path; ~Removed() { std::error_code error; std::filesystem::remove(path, error); } } removed{searchFile};
+                sqlite3* seed = nullptr;
+                require(sqlite3_open(searchFile.c_str(), &seed) == SQLITE_OK, "Could not create the SQLite full-text fixture.");
+                const auto made = sqlite3_exec(seed, R"sql(
+                    CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT, body TEXT);
+                    INSERT INTO notes (title, body) VALUES
+                      ('Harbour delay', 'The parcel shipment waits at the harbour for customs.'),
+                      ('Rail freight', 'A shipment of parcels left by rail; the parcel count matched.'),
+                      ('Warehouse', 'Nothing to report from the warehouse.'),
+                      ('Customs', 'Customs cleared the parcel shipment after a shipment check and a parcel check.');
+                    CREATE VIRTUAL TABLE "note ""search""" USING fts5(title, body, content='notes', content_rowid='id', tokenize = 'porter unicode61');
+                    INSERT INTO "note ""search""" (rowid, title, body) SELECT id, title, body FROM notes;
+                    CREATE VIRTUAL TABLE old_search USING fts4(body);
+                    CREATE VIRTUAL TABLE bare USING fts5(body, content='');
+                )sql", nullptr, nullptr, nullptr);
+                sqlite3_close(seed);
+                require(made == SQLITE_OK, "Could not fill the SQLite full-text fixture.");
+                auto bytes = [](const std::filesystem::path& path) {
+                    std::ifstream in(path, std::ios::binary);
+                    return std::string(std::istreambuf_iterator<char>(in), {});
+                };
+                const auto searchBefore = bytes(searchFile);
+                const SqliteWorkspace searching(searchFile);
+                const auto fts = searching.searchTables(nullptr);
+                const auto noted = std::ranges::find(fts.tables, std::string("note \"search\""), &SqliteSearch::Table::name);
+                require(fts.fts5 && fts.tables.size() == 3 && noted != fts.tables.end() && noted->module == "fts5" && noted->tokenizer == "porter unicode61" &&
+                    noted->content == std::optional<std::string>("notes") && noted->rows == 4 && noted->columns == std::vector<std::string>{"title", "body"} &&
+                    std::ranges::any_of(fts.tables, [](const auto& t) { return t.name == "old_search" && t.module == "fts4" && t.tokenizer == "simple" && !t.content; }) &&
+                    std::ranges::any_of(fts.tables, [](const auto& t) { return t.name == "bare" && t.content == std::optional<std::string>(""); }),
+                    "SQLite full-text tables were read wrongly.");
+                // Porter stemming finds "parcels" for "parcel"; the customs note mentions both words most, so it ranks first.
+                const auto found = searching.fullText("note \"search\"", "parcel shipment", 20, nullptr);
+                const auto searchReport = SqliteSearch::report(fts, &found, "");
+                require(found.hits.size() == 3 && found.hits[0].label == "Customs" && std::ranges::all_of(found.hits, [](const auto& h) { return h.score < 0; }) &&
+                    found.hits[0].score <= found.hits[1].score && found.hits[1].score <= found.hits[2].score &&
+                    std::ranges::any_of(found.hits, [](const auto& h) { return h.label == "Rail freight"; }) &&
+                    found.hits[0].snippet.find("[parcel]") != std::string::npos &&
+                    std::ranges::any_of(found.hits[0].fields, [](const auto& f) { return f.first == "body" && f.second.starts_with("Customs cleared"); }) &&
+                    searchReport.sections.at(0).title == "Matches" && searchReport.sections[0].table.rows.size() == 3 &&
+                    std::ranges::count_if(searchReport.figure->marks, [](const auto& m) { return m.kind == "Rect" && (m.role == "accent" || m.role == "teal"); }) == 3 &&
+                    searchReport.caption.find("bm25") != std::string::npos,
+                    "SQLite full-text search was wrong.");
+                const auto title = searching.fullText("note \"search\"", "title:warehouse", 20, nullptr);
+                require(title.hits.size() == 1 && title.hits[0].label == "Warehouse" && searching.fullText("note \"search\"", "zebra", 20, nullptr).hits.empty(),
+                    "SQLite full-text column filters or empty searches were wrong.");
+                try {
+                    (void)searching.fullText("note \"search\"", "AND OR (", 20, nullptr);
+                    throw std::logic_error("SQLite accepted a malformed full-text search.");
+                } catch (const std::invalid_argument& error) {
+                    if (!std::string_view(error.what()).starts_with("SQLite couldn't read that search")) throw;
+                }
+                require(SearchHits::parseVector("[1, -2.5e-1, 3]") == std::vector<double>{1, -0.25, 3} && SearchHits::parseVector("0.5 0.25").size() == 2 &&
+                    SearchHits::vectorText({0.5, -1}) == "[0.5,-1]" && SearchHits::float32({1.0}) == std::string("\0\0\x80\x3f", 4),
+                    "Pasted vectors were read wrongly.");
+                for (const char* bad : {"", "[1, x]", "[1, NaN]"}) {
+                    try { (void)SearchHits::parseVector(bad); throw std::logic_error(std::string("A malformed vector was accepted: ") + bad); }
+                    catch (const std::runtime_error&) {}
+                }
+                require(bytes(searchFile) == searchBefore, "Searching changed the SQLite file.");
+            }
             const auto table = std::ranges::find(overview.relations, "ship\"ments", &SqliteWorkspace::Relation::name);
             require(table != overview.relations.end(), "SQLite did not find the quoted table.");
             const auto columns = sqlite.structure(*table, nullptr);

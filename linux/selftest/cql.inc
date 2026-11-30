@@ -85,7 +85,47 @@ int runCqlCheck() {
                     throw std::runtime_error("The CQL data model was read wrongly.");
                 const auto trace = cql.trace("SELECT * FROM shipments WHERE depot = 'western' LIMIT 5", nullptr);
                 if (trace.events.empty() || trace.durationMicros <= 0 || !CqlTrace::report(trace).figure) throw std::runtime_error("The CQL trace was empty.");
-                std::cout << cql.engine << " table discovery, key metadata, paging, typed values, server status, data model and tracing passed.\n";
+                // Search: Cassandra's cowboy_search keyspace (cql-search.cql) has SAI indexes and vector columns; ScyllaDB 6 has
+                // neither, so its fixture keyspace lists the ordinary index on note and explains vectors.
+                const auto plainSearch = cql.searchTargets(nullptr);
+                if (!plainSearch.vectors.empty() ||
+                    std::ranges::none_of(plainSearch.indexes, [](const auto& i) { return i.table == "shipments" && i.target == "note" && !CqlSearch::sai(i.className); }) ||
+                    CqlSearch::report(plainSearch, nullptr, "").caption != CqlSearch::noVectors)
+                    throw std::runtime_error(cql.engine + " indexes were read wrongly.");
+                if (cql.engine == "Cassandra") {
+                    std::string searchAddress = address;
+                    const auto at = searchAddress.rfind("/cowboy_cql_fixture");
+                    if (at == std::string::npos) throw std::runtime_error("The CQL fixture URI doesn't name cowboy_cql_fixture.");
+                    searchAddress.replace(at, std::string("/cowboy_cql_fixture").size(), "/cowboy_search");
+                    const CqlWorkspace searching(searchAddress);
+                    const auto targets = searching.searchTargets(nullptr);
+                    const auto attached = std::ranges::count_if(targets.indexes, [](const auto& i) { return CqlSearch::sai(i.className); });
+                    if (targets.vectors.size() != 2 || targets.vectors[0].table != "cargo" || targets.vectors[0].column != "embedding" ||
+                        targets.vectors[0].dimensions != 3 || targets.vectors[0].index != "cargo_embedding" || targets.vectors[0].similarity != "COSINE" ||
+                        targets.vectors[1].table != "loose" || targets.vectors[1].dimensions != 2 || !targets.vectors[1].index.empty() || attached != 2 ||
+                        targets.keys.at("cargo") != std::vector<std::string>{"id"} || targets.others.at("cargo") != std::vector<std::string>{"kind", "title"})
+                        throw std::runtime_error("Cassandra vector columns were read wrongly.");
+                    const auto near = searching.searchVector(targets, targets.vectors[0], "[0, 1, 0]", 3, nullptr);
+                    const auto nearReport = CqlSearch::report(targets, &near, "");
+                    std::vector<std::string> labels;
+                    for (const auto& hit : near.hits) labels.push_back(hit.label);
+                    if (near.kind != "Vector" || near.measure != "similarity cosine" || near.lowerIsCloser ||
+                        labels != std::vector<std::string>{"east", "northeast", "north"} || std::abs(near.hits[0].score - 1) > 1e-4 ||
+                        near.hits[2].score >= near.hits[1].score ||
+                        std::ranges::none_of(near.hits[0].fields, [](const auto& f) { return f.first == "title" && f.second == "dry crate east"; }) ||
+                        nearReport.sections.at(0).table.rows.size() != 3 || nearReport.sections.at(1).table.rows.size() != 2)
+                        throw std::runtime_error("Cassandra vector search was wrong.");
+                    for (const auto& column : {targets.vectors[0], targets.vectors[1]}) {
+                        try { (void)searching.searchVector(targets, column, "[1, 0]", 3, nullptr); throw std::logic_error("Cassandra accepted an impossible search on " + column.table + "."); }
+                        catch (const std::invalid_argument&) {}
+                    }
+                }
+                if (CqlSearch::dimensions("vector<float, 768>") != 768 || CqlSearch::dimensions("list<float>") != 0 ||
+                    CqlSearch::scoreFunction("DOT_PRODUCT") != "similarity_dot_product" || CqlSearch::literal({1, -0.5}) != "[1, -0.5]" ||
+                    CqlSearch::options("{class_name: sai, similarity_function: COSINE, target: embedding}") !=
+                        std::map<std::string, std::string>{{"class_name", "sai"}, {"similarity_function", "COSINE"}, {"target", "embedding"}})
+                    throw std::runtime_error("CQL vector helpers were wrong.");
+                std::cout << cql.engine << " table discovery, key metadata, paging, typed values, server status, data model, tracing and search passed.\n";
             } else std::cout << "CQL read-only statement guard passed.\n";
             return 0;
         } catch (const std::exception& error) {
