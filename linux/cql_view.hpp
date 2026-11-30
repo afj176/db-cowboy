@@ -125,6 +125,10 @@ class CqlView : public EnginePage {
     void showCatalogue(CqlWorkspace::Catalogue value) {
         const auto previous = table();
         catalogue = std::move(value.tables);
+        if (queries) {
+            queries->catalog.clear();
+            for (const auto& row : catalogue.rows) queries->catalog.push_back({row[0], row[0], "Table"});
+        }
         auto labels = gtk_string_list_new(nullptr);
         guint selected = catalogue.rows.empty() ? GTK_INVALID_LIST_POSITION : 0;
         for (size_t index = 0; index < catalogue.rows.size(); ++index) {

@@ -221,7 +221,8 @@ struct ArangoView: View {
             }
             VStack(alignment: .leading, spacing: 10) {
                 EngineQueryBox(engine: .arango, identity: session.identity, language: .aql, text: $aql.text,
-                               parameters: $aql.parameters, height: 160, editable: operation == nil, report: { status = $0 })
+                               parameters: $aql.parameters, height: 160, editable: operation == nil, report: { status = $0 },
+                               catalog: collections.map { .init(label: $0.name, insertion: $0.name, kind: $0.edge ? "Edge collection" : "Collection") })
                 TextField("Bind parameters (JSON)", text: $aql.parameters, prompt: Text(#"{"state": "received"}"#))
                     .trailField(mono: true)
                     .accessibilityLabel("AQL bind parameters")

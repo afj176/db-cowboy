@@ -274,7 +274,8 @@ struct MySqlView: View {
                         }
                         .disabled(sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         EngineQueryBox(engine: .mysql, identity: session.identity, language: .mysql, text: $sql,
-                                       editable: operation == nil, report: { status = $0 })
+                                       editable: operation == nil, report: { status = $0 },
+                                       catalog: (overview?.relations ?? []).map { .init(label: $0.name, insertion: $0.name, kind: $0.kind == "VIEW" ? "View" : "Table") })
                     }
                     TrailCaps(heading)
                     if let plan, plan.result == output.presentationID {

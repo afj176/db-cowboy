@@ -251,7 +251,8 @@ struct SqliteView: View {
                     }
                     .disabled(sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     EngineQueryBox(engine: .sqlite, identity: session.file.path, language: .sqlite, text: $sql,
-                                   editable: operation == nil, report: { status = $0 })
+                                   editable: operation == nil, report: { status = $0 },
+                                   catalog: (overview?.objects ?? []).map { .init(label: $0.name, insertion: $0.name, kind: $0.kind == "view" ? "View" : "Table") })
                 }
                 TrailCaps(heading)
                 if let plan, plan.result == output.presentationID {

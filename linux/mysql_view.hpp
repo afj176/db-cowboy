@@ -171,6 +171,10 @@ class MySqlView : public EnginePage {
         updating = true;
         while (auto child = gtk_widget_get_first_child(list)) gtk_list_box_remove(GTK_LIST_BOX(list), child);
         relations = std::move(overview.relations);
+        if (queries) {
+            queries->catalog.clear();
+            for (const auto& relation : relations) queries->catalog.push_back({relation.name, relation.name, relation.kind == "VIEW" ? "View" : "Table"});
+        }
         for (size_t index = 0; index < relations.size(); ++index) {
             const auto& relation = relations[index];
             auto item = label((relation.name + " · " + relation.kind).c_str());

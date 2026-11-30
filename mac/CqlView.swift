@@ -234,7 +234,8 @@ struct CqlView: View {
                             .disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                     EngineQueryBox(engine: .cql, identity: session.identity, language: .cql, text: $query,
-                                   editable: operation == nil, report: { status = $0 })
+                                   editable: operation == nil, report: { status = $0 },
+                                   catalog: tables.map { .init(label: $0.name, insertion: $0.name, kind: "Table") })
                 }
                 if !activeSource.isEmpty { TrailCaps(resultTitle) }
                 SqlResultTable(output: result.rows, options: $gridOptions)

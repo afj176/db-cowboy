@@ -2,15 +2,67 @@
 
 #include "engine_connections.hpp"
 #include "sql_highlighter.hpp"
+#include "aql_language.hpp"
 #include "ui_helpers.hpp"
 
 #include <adwaita.h>
 #include <gtk/gtk.h>
 
+#include <cstring>
 #include <functional>
+#include <optional>
+#include <set>
 #include <memory>
 #include <string>
 #include <vector>
+
+// Completion for the engine editors (README, Query editors): the word at the caret completed from the workspace's
+// tables or collections and the language's keywords. Nothing is offered inside strings, comments or quoted names.
+namespace EngineCompletion {
+struct Item { std::string label, insertion, kind; };
+
+inline const std::set<std::string>& keywords(QueryLanguage language) {
+    switch (language) {
+        case QueryLanguage::aql: return AqlLanguage::keywords;
+        case QueryLanguage::mysql: return SqlDialects::mysql.keywords;
+        case QueryLanguage::sqlite: return SqlDialects::sqlite.keywords;
+        case QueryLanguage::cql: return SqlDialects::cql.keywords;
+        case QueryLanguage::sql: break;
+    }
+    return SQLLanguage::keywords;
+}
+
+// Whether a highlighted span still runs on at its end: a line comment, or a string or quoted name without its closing quote.
+inline bool unclosed(std::string_view span, SQLLanguage::Syntax syntax) {
+    if (syntax == SQLLanguage::Syntax::comment) return !span.ends_with("*/");
+    return span.size() < 2 || span.back() != (span.front() == '[' ? ']' : span.front());
+}
+
+// The byte where the word at the caret starts, and what to offer there; nothing inside a string, comment or quoted name.
+inline std::optional<std::pair<size_t, std::vector<Item>>> complete(std::string_view text, size_t caret, QueryLanguage language,
+                                                                    const std::vector<Item>& catalog) {
+    caret = std::min(caret, text.size());
+    for (const auto& span : highlightQuery(text, language))
+        if (span.syntax != SQLLanguage::Syntax::keyword && span.syntax != SQLLanguage::Syntax::number && span.start < caret &&
+            // A line comment or an unclosed string runs to the caret; a closed block comment or string ends before it.
+            (caret < span.end || (caret == span.end && unclosed(text.substr(span.start, span.end - span.start), span.syntax))))
+            return std::nullopt;
+    auto word = [](unsigned char c) { return g_ascii_isalnum(c) || c == '_' || c == '$' || c >= 0x80; };
+    size_t start = caret;
+    while (start > 0 && word(static_cast<unsigned char>(text[start - 1]))) --start;
+    const auto prefix = std::string(text.substr(start, caret - start));
+    auto matches = [&](const std::string& label) { return label.size() >= prefix.size() && g_ascii_strncasecmp(label.c_str(), prefix.c_str(), prefix.size()) == 0; };
+    std::vector<Item> items;
+    if (start > 0 && text[start - 1] == '.') return std::pair{start, items};   // members of a table aren't in the catalog
+    for (const auto& item : catalog) if (matches(item.label)) items.push_back(item);
+    std::ranges::sort(items, [](const Item& a, const Item& b) { return g_ascii_strcasecmp(a.label.c_str(), b.label.c_str()) < 0; });
+    std::vector<Item> words;
+    for (const auto& keyword : keywords(language)) if (matches(keyword)) words.push_back({keyword, keyword, "Keyword"});
+    items.insert(items.end(), words.begin(), words.end());
+    if (items.size() > 30) items.resize(30);
+    return std::pair{start, items};
+}
+}  // namespace EngineCompletion
 
 // What every engine workspace's query editor shares (README, Query editors): coloring in the engine's own language,
 // Ctrl+Enter to run, recent queries for the connection and queries saved by name for the engine. The workspace keeps
@@ -22,6 +74,8 @@ class EngineQueryLibrary {
     std::vector<EngineQuery> recentItems;
     std::vector<EngineSavedQuery> savedItems;
     bool loading = false, enabled = true;
+    QueryLanguage language;
+    GtkWidget* completions{};
 
     static std::string bufferText(GtkWidget* view) {
         GtkTextIter start, end;
@@ -112,7 +166,7 @@ public:
 
     EngineQueryLibrary(EngineConnectionLibrary* connections, std::string engine, GtkWidget* editor, QueryLanguage language,
                        std::function<void()> run, GtkWidget* parameters = nullptr)
-        : connections(connections), engine(std::move(engine)), editor(editor), parameters(parameters) {
+        : connections(connections), engine(std::move(engine)), editor(editor), parameters(parameters), language(language) {
         auto styles = adw_style_manager_get_default();
         auto buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
         if (!SQLHighlighter::forBuffer(buffer))
@@ -206,6 +260,11 @@ public:
         }, new std::function<void()>(std::move(run)), +[](gpointer data) { delete static_cast<std::function<void()>*>(data); });
         gtk_shortcut_controller_add_shortcut(GTK_SHORTCUT_CONTROLLER(shortcut),
             gtk_shortcut_new(gtk_shortcut_trigger_parse_string("<Control>Return"), action));
+        gtk_shortcut_controller_add_shortcut(GTK_SHORTCUT_CONTROLLER(shortcut),
+            gtk_shortcut_new(gtk_shortcut_trigger_parse_string("<Control>space"), gtk_callback_action_new(+[](GtkWidget*, GVariant*, gpointer data) -> gboolean {
+                static_cast<EngineQueryLibrary*>(data)->complete();
+                return true;
+            }, this, nullptr)));
         gtk_widget_add_controller(editor, shortcut);
         loadSaved("");
         loadRecent();
@@ -213,6 +272,74 @@ public:
 
     EngineQueryLibrary(const EngineQueryLibrary&) = delete;
     EngineQueryLibrary& operator=(const EngineQueryLibrary&) = delete;
+
+    // Tables or collections offered by completion; the workspace sets them after reading its catalog.
+    std::vector<EngineCompletion::Item> catalog;
+
+    // Completes the word at the caret (Ctrl+Space) in a popover under it.
+    void complete() {
+        if (!enabled) return;
+        auto buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
+        GtkTextIter caret, start;
+        gtk_text_buffer_get_iter_at_mark(buffer, &caret, gtk_text_buffer_get_insert(buffer));
+        gtk_text_buffer_get_start_iter(buffer, &start);
+        std::unique_ptr<char, decltype(&g_free)> before(gtk_text_buffer_get_text(buffer, &start, &caret, false), g_free);
+        const auto text = bufferText(editor);
+        const auto offset = std::strlen(before.get());
+        const auto found = EngineCompletion::complete(text, offset, language, catalog);
+        if (!found) { if (report) report("Completion isn't offered inside a string, comment or quoted name."); return; }
+        if (completions) gtk_popover_popdown(GTK_POPOVER(completions));
+        completions = gtk_popover_new();
+        gtk_widget_set_parent(completions, editor);
+        // The popover leaves the editor when it closes, so nothing is left parented to it.
+        g_signal_connect(completions, "closed", G_CALLBACK(+[](GtkPopover* popover, gpointer data) {
+            auto self = static_cast<EngineQueryLibrary*>(data);
+            if (self->completions == GTK_WIDGET(popover)) self->completions = nullptr;
+            g_idle_add_full(G_PRIORITY_DEFAULT, +[](gpointer widget) -> gboolean {
+                if (gtk_widget_get_parent(GTK_WIDGET(widget))) gtk_widget_unparent(GTK_WIDGET(widget));
+                g_object_unref(widget);
+                return G_SOURCE_REMOVE;
+            }, g_object_ref(popover), nullptr);
+        }), this);
+        GdkRectangle location;
+        gtk_text_view_get_iter_location(GTK_TEXT_VIEW(editor), &caret, &location);
+        int x = 0, y = 0;
+        gtk_text_view_buffer_to_window_coords(GTK_TEXT_VIEW(editor), GTK_TEXT_WINDOW_WIDGET, location.x, location.y, &x, &y);
+        location.x = x; location.y = y;
+        gtk_popover_set_pointing_to(GTK_POPOVER(completions), &location);
+        auto list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+        gtk_accessible_update_property(GTK_ACCESSIBLE(list), GTK_ACCESSIBLE_PROPERTY_LABEL, "Completions", -1);
+        if (found->second.empty()) gtk_box_append(GTK_BOX(list), gtk_label_new("No matches."));
+        const auto wordStart = g_utf8_pointer_to_offset(text.c_str(), text.c_str() + found->first);
+        for (const auto& item : found->second) {
+            auto button = gtk_button_new_with_label((item.label + "  ·  " + item.kind).c_str());
+            gtk_widget_add_css_class(button, "flat");
+            gtk_widget_set_halign(gtk_button_get_child(GTK_BUTTON(button)), GTK_ALIGN_START);
+            g_object_set_data_full(G_OBJECT(button), "insertion", g_strdup(item.insertion.c_str()), g_free);
+            g_object_set_data(G_OBJECT(button), "start", GINT_TO_POINTER(static_cast<int>(wordStart)));
+            g_signal_connect(button, "clicked", G_CALLBACK(+[](GtkButton* button, gpointer data) {
+                auto self = static_cast<EngineQueryLibrary*>(data);
+                auto buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(self->editor));
+                GtkTextIter from;
+                GtkTextIter to;
+                gtk_text_buffer_get_iter_at_offset(buffer, &from, GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "start")));
+                gtk_text_buffer_get_iter_at_mark(buffer, &to, gtk_text_buffer_get_insert(buffer));
+                gtk_text_buffer_begin_user_action(buffer);
+                gtk_text_buffer_delete(buffer, &from, &to);
+                gtk_text_buffer_insert(buffer, &from, static_cast<const char*>(g_object_get_data(G_OBJECT(button), "insertion")), -1);
+                gtk_text_buffer_end_user_action(buffer);
+                gtk_popover_popdown(GTK_POPOVER(self->completions));
+                gtk_widget_grab_focus(self->editor);
+            }), this);
+            gtk_box_append(GTK_BOX(list), button);
+        }
+        auto scroll = gtk_scrolled_window_new();
+        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), list);
+        gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scroll), 280);
+        gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scroll), true);
+        gtk_popover_set_child(GTK_POPOVER(completions), scroll);
+        gtk_popover_popup(GTK_POPOVER(completions));
+    }
 
     // The recent and saved queries row, for the workspace to place beside its Run buttons.
     GtkWidget* widget() const { return row; }

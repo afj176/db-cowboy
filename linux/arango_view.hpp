@@ -253,6 +253,10 @@ class ArangoView : public EnginePage {
         changing = true;
         clear(collections);
         collectionEntries = std::move(data);
+        if (queries) {
+            queries->catalog.clear();
+            for (const auto& item : collectionEntries) queries->catalog.push_back({item.name, item.name, item.edge ? "Edge collection" : "Collection"});
+        }
         for (const auto& item : collectionEntries)
             gtk_list_box_append(GTK_LIST_BOX(collections), caption(item.name + (item.edge ? " · Edges" : " · Documents")));
         changing = false;

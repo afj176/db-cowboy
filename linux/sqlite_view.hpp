@@ -130,6 +130,10 @@ class SqliteView : public EnginePage {
         const auto prior = selected() ? selected()->name : "";
         while (auto child = gtk_widget_get_first_child(relationList)) gtk_list_box_remove(GTK_LIST_BOX(relationList), child);
         relations = std::move(overview.relations);
+        if (queries) {
+            queries->catalog.clear();
+            for (const auto& relation : relations) queries->catalog.push_back({relation.name, relation.name, relation.kind == "view" ? "View" : "Table"});
+        }
         for (size_t i = 0; i < relations.size(); ++i) {
             auto item = label(relations[i].name + " · " + relations[i].kind);
             gtk_label_set_ellipsize(GTK_LABEL(item), PANGO_ELLIPSIZE_END);

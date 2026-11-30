@@ -47,6 +47,21 @@ int runArangoCheck() {
                 kinds("SELECT [a b], \"c\" -- x\nFROM t", QueryLanguage::sqlite) == "KIICK" &&
                 kinds("SELECT $$x$$ FROM t // y\nWHERE k = 1", QueryLanguage::cql) == "KSKCKN",
                 "Engine SQL dialects were not highlighted by their own rules.");
+            // Completion in the engine editors: catalog names first, then the language's keywords; nothing inside strings
+            // or comments, and nothing after "table." since columns aren't in the catalog.
+            const std::vector<EngineCompletion::Item> names{{"shipments", "shipments", "Collection"}, {"ships", "ships", "Collection"}};
+            const auto offered = EngineCompletion::complete("FOR s IN sh", 11, QueryLanguage::aql, names);
+            const auto keyword = EngineCompletion::complete("FOR s IN shipments RET", 22, QueryLanguage::aql, names);
+            const auto mysql = EngineCompletion::complete("sel", 3, QueryLanguage::mysql, {});
+            require(offered && offered->first == 9 && offered->second.size() == 3 && offered->second[0].label == "shipments" &&
+                offered->second[1].label == "ships" && offered->second[2].label == "SHORTEST_PATH" &&
+                keyword && keyword->second.size() == 1 && keyword->second[0].label == "RETURN" &&
+                mysql && mysql->second.size() == 1 && mysql->second[0].label == "SELECT" &&
+                !EngineCompletion::complete("RETURN 'sh", 10, QueryLanguage::aql, names) &&
+                !EngineCompletion::complete("RETURN 1 // sh", 14, QueryLanguage::aql, names) &&
+                EngineCompletion::complete("RETURN /* x */ sh", 17, QueryLanguage::aql, names)->second.size() == 3 &&
+                EngineCompletion::complete("SELECT t.sh", 11, QueryLanguage::sqlite, names)->second.empty(),
+                "Engine editor completion offered the wrong words.");
             const auto address = g_getenv("DBCOWBOY_TEST_ARANGO_URI");
             if (!address) throw std::runtime_error("Set DBCOWBOY_TEST_ARANGO_URI to the disposable ArangoDB fixture.");
             const ArangoWorkspace arango(address);

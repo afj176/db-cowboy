@@ -13,12 +13,15 @@ struct EngineQueryBox: View {
     var height: CGFloat = 96
     var editable = true
     var report: (String) -> Void = { _ in }
+    /// Tables or collections that ⌃Space offers, with the language's keywords.
+    var catalog: [EngineCompletion.Item] = []
 
     @ObservedObject private var library = EngineConnectionLibrary.shared
     @State private var selection = NSRange(location: 0, length: 0)
     @State private var naming = false
     @State private var name = ""
     @State private var problem = ""
+    @State private var completion: (start: Int, items: [EngineCompletion.Item])?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -26,6 +29,13 @@ struct EngineQueryBox: View {
                 .frame(height: height)
                 .trailPanel()
                 .accessibilityLabel("\(language.name) query")
+                .popover(isPresented: Binding(get: { completion != nil }, set: { if !$0 { completion = nil } }), arrowEdge: .bottom) {
+                    completionList
+                }
+                .background {
+                    // ⌃Space completes the word at the caret.
+                    Button("Complete", action: complete).keyboardShortcut(.space, modifiers: .control).hidden().disabled(!editable)
+                }
             HStack(spacing: 8) {
                 let recent = identity.map { library.history(engine, identity: $0) } ?? []
                 let saved = library.saved(engine)
@@ -66,6 +76,51 @@ struct EngineQueryBox: View {
             .controlSize(.small)
             .id(library.queryRevision)
         }
+    }
+
+    private var completionList: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            if let completion, completion.items.isEmpty {
+                Text("No matches.").foregroundStyle(.secondary).padding(8)
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(completion?.items ?? []) { item in
+                        Button { insert(item) } label: {
+                            HStack {
+                                Text(item.label).font(.trailMono(12.5))
+                                Spacer()
+                                Text(item.kind).font(.trail(11)).foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 10).padding(.vertical, 4)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .frame(maxHeight: 280)
+        }
+        .frame(width: 300)
+        .padding(.vertical, 6)
+        .accessibilityLabel("Completions")
+    }
+
+    private func complete() {
+        guard let found = EngineCompletion.complete(text, caret: selection.location, language: language, catalog: catalog) else {
+            report("Completion isn't offered inside a string, comment or quoted name.")
+            return
+        }
+        completion = found
+    }
+
+    private func insert(_ item: EngineCompletion.Item) {
+        guard let start = completion?.start else { return }
+        let source = text as NSString
+        let end = min(max(start, selection.location), source.length)
+        text = source.replacingCharacters(in: NSRange(location: start, length: end - start), with: item.insertion)
+        selection = NSRange(location: start + (item.insertion as NSString).length, length: 0)
+        completion = nil
     }
 
     private var namingForm: some View {
