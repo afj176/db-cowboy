@@ -109,12 +109,15 @@ public sealed partial class MainWindow
         }
 
         ServerPane server = null!;
+        Button? memoryOpen = null;
+        Action? hidePanes = null;
 
         void UpdateControls()
         {
             var key = SelectedKey();
             bool idle = redisOperation is null, connected = redisSession is not null, selected = key is not null;
             if (server is not null) server.Open.IsEnabled = idle && connected;
+            if (memoryOpen is not null) memoryOpen.IsEnabled = idle && connected;
             address.IsEnabled = idle;
             connectRedis.Content = connected ? "Switch connection" : "Connect";
             connectRedis.IsEnabled = idle && !string.IsNullOrWhiteSpace(address.Password);
@@ -190,10 +193,10 @@ public sealed partial class MainWindow
                 (page.Limited ? " · Preview limited. Narrow the key pattern." : "");
         }
 
-        async Task Work(string message, Func<CancellationToken, Task> action)
+        async Task Work(string message, Func<CancellationToken, Task> action, int seconds = 15)
         {
             if (redisOperation is not null) return;
-            using var token = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            using var token = new CancellationTokenSource(TimeSpan.FromSeconds(seconds));
             redisOperation = token;
             notice.Text = message;
             UpdateControls();
@@ -305,6 +308,7 @@ public sealed partial class MainWindow
         });
         disconnectRedis.Click += (_, _) =>
         {
+            hidePanes?.Invoke();
             redisSession?.Dispose();
             redisSession = null;
             address.Password = "";
@@ -352,6 +356,8 @@ public sealed partial class MainWindow
         keyList.SelectionChanged += async (_, _) =>
         {
             if (changedList) return;
+            // A chosen key shows in the inspector, so the Server or Memory view steps aside.
+            if (keyList.SelectedItem is not null) hidePanes?.Invoke();
             ClearInspection();
             fieldPattern.Text = "*";
             UpdateControls();
@@ -419,10 +425,33 @@ public sealed partial class MainWindow
         server.Open.Click += async (_, _) => await ReadServer();
         server.RefreshRequested += async () => await ReadServer();
         server.Activity.Inspect += InspectCell;
-        var hintRow = Row(server.Open, commandHint);
+        // Memory: a sample of keys measured with MEMORY USAGE, grouped by prefix (README, Redis memory).
+        var memory = new InsightPane(server.Over(), "Memory", "Show where this Redis database's memory goes",
+            "A treemap of key prefixes by memory, the biggest keys, and their encodings, from a sample of keys");
+        memoryOpen = memory.Open;
+        hidePanes = () => { memory.Hide(); server.Hide(); };
+        Task ReadMemory() => Work("Measuring keys…", async token =>
+        {
+            if (redisSession is not { } current) return;
+            var sample = await current.Memory(token);
+            token.ThrowIfCancellationRequested();
+            memory.Show(RedisMemory.Report(sample));
+            notice.Text = $"{sample.Keys.Count:N0} keys measured";
+        }, seconds: 60);
+        memory.Open.Click += async (_, _) => await ReadMemory();
+        memory.RefreshRequested += async () => await ReadMemory();
+        memory.Figure.Picked += async prefix =>
+        {
+            // A prefix lists its keys.
+            memory.Hide();
+            server.Hide();
+            keyPattern.Text = RedisMemory.Pattern(prefix);
+            await Search(RedisPageMove.First);
+        };
+        var hintRow = Row(server.Open, memory.Open, commandHint);
         Grid.SetColumn(hintRow, 1); viewRow.Children.Add(hintRow);
         details.Visibility = Visibility.Collapsed;
-        var page = EnginePage(strip, header.Root, viewRow, notice, server.Over());
+        var page = EnginePage(strip, header.Root, viewRow, notice, memory.Over());
         RenderRedisInspector();
         UpdateControls();
         return page;

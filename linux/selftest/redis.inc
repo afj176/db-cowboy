@@ -101,7 +101,22 @@ int runRedisCheck() {
             auto hasFact = [](const ServerOverview& overview, const char* name) { return std::ranges::any_of(overview.facts, [&](const auto& fact) { return fact.name == name && !fact.value.empty(); }); };
             const auto status = redis.serverStatus(nullptr);
             require(hasFact(status, "Version") && hasFact(status, "Memory in use") && !status.activity.rows.empty(), "Redis server status failed.");
-            std::cout << "Redis endpoint, bounded SCAN, field filtering, binary preview, TTL, data type and server status checks passed.\n";
+            // Memory: every key in the fixture database is measured, grouped by prefix, with its type, encoding and expiry.
+            const auto memory = redis.memory(nullptr);
+            const auto memoryReport = RedisMemory::report(memory);
+            std::map<std::string, std::vector<const RedisMemory::Key*>> prefixes;
+            for (const auto& key : memory.keys) prefixes[key.prefix].push_back(&key);
+            require(memory.complete && static_cast<long long>(memory.keys.size()) == memory.databaseSize && memory.databaseSize > 280 && !memory.lfu &&
+                prefixes["scan"].size() == 280 && std::ranges::all_of(prefixes["scan"], [](const auto* key) {
+                    return key->type == "string" && key->encoding == "embstr" && key->bytes > 0 && key->ttlMilliseconds == -1 && key->idle >= 0; }) &&
+                std::ranges::any_of(prefixes["shipment"], [](const auto* key) { return key->display == "shipment:2048" && key->type == "hash" && key->ttlMilliseconds > 0; }) &&
+                std::ranges::any_of(prefixes["page"], [](const auto* key) { return key->display == "page:stream" && key->type == "stream"; }) &&
+                std::ranges::none_of(memory.keys, [](const auto& key) { return key.display == "unrelated"; }) &&
+                memoryReport.figure && std::ranges::any_of(memoryReport.figure->marks, [](const auto& mark) { return mark.kind == "Rect" && mark.key == "scan"; }) &&
+                memoryReport.sections.at(0).table.rows.size() == prefixes.size(), "The Redis memory sample was wrong.");
+            require(RedisMemory::pattern("a*b?[c]") == R"(a\*b\?\[c\]:*)" && RedisMemory::prefixOf("user:1:name") == "user" &&
+                RedisMemory::prefixOf(":lead").empty() && RedisMemory::prefixOf("plain").empty(), "Redis prefix patterns were not escaped.");
+            std::cout << "Redis endpoint, bounded SCAN, field filtering, binary preview, TTL, data type, server status and memory checks passed.\n";
             return 0;
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';

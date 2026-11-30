@@ -133,4 +133,17 @@ var serverStatus = await workspace.ServerStatus(token.Token);
 Require(serverStatus.Facts.Any(fact => fact.Name == "Version" && fact.Value.Length > 0) &&
     serverStatus.Facts.Any(fact => fact.Name == "Memory in use") && serverStatus.Activity.Rows.Count >= 1,
     "Redis server status or client list failed.");
-Console.WriteLine("Redis endpoint, bounded SCAN, field filtering, binary preview, TTL, data type and server status checks passed.");
+// Memory: every key in the fixture database is measured, grouped by prefix, with its type, encoding and expiry.
+var memory = await workspace.Memory(token.Token);
+var memoryReport = RedisMemory.Report(memory);
+var prefixes = memory.Keys.GroupBy(key => key.Prefix).ToDictionary(group => group.Key, group => group.ToList());
+Require(memory.Complete && memory.Keys.Count == memory.DatabaseSize && memory.DatabaseSize > 280 && !memory.Lfu &&
+    prefixes["scan"].Count == 280 && prefixes["scan"].All(key => key is { Type: "string", Encoding: "embstr", Bytes: > 0, TtlMilliseconds: -1, Idle: >= 0 }) &&
+    prefixes["shipment"].Any(key => key is { Display: "shipment:2048", Type: "hash", TtlMilliseconds: > 0 }) &&
+    prefixes["page"].Any(key => key is { Display: "page:stream", Type: "stream" }) && !memory.Keys.Any(key => key.Display == "unrelated") &&
+    memoryReport.Figure!.Marks.Any(mark => mark.Kind == "Rect" && mark.Key == "scan") &&
+    memoryReport.Sections[0].Table.Rows.Count == prefixes.Count && memoryReport.Facts.Any(fact => fact.Name == "Keys with an expiry"),
+    $"The Redis memory sample was wrong: {memory.Keys.Count} of {memory.DatabaseSize}, {string.Join(", ", prefixes.Keys)}");
+Require(RedisMemory.Pattern("a*b?[c]") == @"a\*b\?\[c\]:*" && RedisMemory.PrefixOf("user:1:name") == "user" && RedisMemory.PrefixOf(":lead") == "" &&
+    RedisMemory.PrefixOf("plain") == "", "Redis prefix patterns were not escaped.");
+Console.WriteLine("Redis endpoint, bounded SCAN, field filtering, binary preview, TTL, data type, server status and memory checks passed.");

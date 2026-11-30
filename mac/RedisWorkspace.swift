@@ -98,6 +98,28 @@ private final class RedisWire {
         return reply
     }
 
+    /// Sends several commands at once and reads their replies in order. Error replies are returned as they are, for
+    /// the caller to treat as unavailable; the frame budget covers the whole batch.
+    func pipeline(_ commands: [[Data]]) async throws -> [RedisReply] {
+        var encoded = Data()
+        for parts in commands {
+            encoded.append(contentsOf: "*\(parts.count)\r\n".utf8)
+            for part in parts {
+                encoded.append(contentsOf: "$\(part.count)\r\n".utf8)
+                encoded.append(part)
+                encoded.append(contentsOf: [13, 10])
+            }
+        }
+        try Task.checkCancellation()
+        try await transport.send(encoded)
+        received = 0
+        frameBudget = 12_000 + commands.count * 4
+        var replies: [RedisReply] = []
+        replies.reserveCapacity(commands.count)
+        for _ in commands { replies.append(try await readFrame(depth: 0)) }
+        return replies
+    }
+
     private func readFrame(depth: Int) async throws -> RedisReply {
         guard depth < 8, frameBudget > 0 else { throw RedisFailure("The Redis response exceeded the preview limit.") }
         frameBudget -= 1
@@ -363,6 +385,61 @@ struct RedisWorkspace: Sendable {
         }
     }
 
+    /// A sample of up to RedisMemory.sampleSize keys from SCAN, each measured with MEMORY USAGE and described by TYPE,
+    /// OBJECT ENCODING, OBJECT IDLETIME (OBJECT FREQ under an LFU policy) and PTTL, sent in batches so the sample costs
+    /// few round trips. Keys that vanish while being read are left out (README, Redis memory).
+    func memory() async throws -> RedisMemory.Sample {
+        try await withConnection { wire in
+            var text = ""
+            if case .data(let bytes) = try await wire.command("INFO") { text = String(decoding: bytes, as: UTF8.self) }
+            let info = ServerFacts.parseInfo(text)
+            let lfu = info["maxmemory_policy"]?.contains("lfu") == true
+            let size = try await wire.command("DBSIZE").count()
+            var seen = Set<Data>()
+            var keys: [Data] = []
+            var cursor = "0"
+            var rounds = 0
+            repeat {
+                let (next, members) = try Self.scanParts(try await wire.command("SCAN", cursor, "COUNT", "1000"))
+                for member in members {
+                    let key = try member.bytes()
+                    if keys.count < RedisMemory.sampleSize, seen.insert(key).inserted { keys.append(key) }
+                }
+                cursor = next
+                rounds += 1
+            } while cursor != "0" && keys.count < RedisMemory.sampleSize && rounds < 200
+            let scanned = cursor == "0"
+            var measured: [RedisMemory.Key] = []
+            func number(_ reply: RedisReply) -> Int64 { if case .number(let value) = reply { return value }; return -1 }
+            func string(_ reply: RedisReply) -> String { if case .data(let value) = reply { return String(decoding: value, as: UTF8.self) }; return "" }
+            for start in stride(from: 0, to: keys.count, by: 200) {
+                try Task.checkCancellation()
+                let batch = Array(keys[start..<min(keys.count, start + 200)])
+                var commands: [[Data]] = []
+                for key in batch {
+                    commands.append([Data("MEMORY".utf8), Data("USAGE".utf8), key, Data("SAMPLES".utf8), Data("5".utf8)])
+                    commands.append([Data("TYPE".utf8), key])
+                    commands.append([Data("OBJECT".utf8), Data("ENCODING".utf8), key])
+                    commands.append([Data("OBJECT".utf8), Data((lfu ? "FREQ" : "IDLETIME").utf8), key])
+                    commands.append([Data("PTTL".utf8), key])
+                }
+                let replies = try await wire.pipeline(commands)
+                for (offset, key) in batch.enumerated() {
+                    let at = offset * 5
+                    let usage = number(replies[at])
+                    guard usage >= 0 else { continue }
+                    let shown = Self.display(key)
+                    let age = number(replies[at + 3])
+                    let type = string(replies[at + 1])
+                    measured.append(RedisMemory.Key(display: shown, prefix: RedisMemory.prefixOf(shown), type: type.isEmpty ? "none" : type,
+                                                    encoding: string(replies[at + 2]), bytes: usage, idle: lfu ? -1 : age,
+                                                    frequency: lfu ? age : -1, ttlMilliseconds: number(replies[at + 4])))
+                }
+            }
+            return RedisMemory.Sample(databaseSize: size, keys: measured, complete: scanned && measured.count == keys.count, lfu: lfu, info: info)
+        }
+    }
+
     func scan(_ pattern: String, cursor: String, verifyStandalone: Bool = false) async throws -> Keys {
         try Self.checkCursor(cursor)
         return try await withConnection(verifyStandalone: verifyStandalone) { wire in
@@ -623,6 +700,10 @@ struct RedisWorkspace: Sendable {
                         "redis://localhost:0", "redis://cowboy@localhost"] {
             guard (try? parse(invalid)) == nil else { throw RedisFailure("An invalid Redis URI was accepted.") }
         }
+        guard RedisMemory.pattern("a*b?[c]") == #"a\*b\?\[c\]:*"#, RedisMemory.prefixOf("user:1:name") == "user",
+              RedisMemory.prefixOf(":lead").isEmpty, RedisMemory.prefixOf("plain").isEmpty else {
+            throw RedisFailure("Redis prefix patterns were not escaped.")
+        }
         try await checkInspectionChanges()
         try await checkTopology()
         guard let uri = ProcessInfo.processInfo.environment["DBCOWBOY_TEST_REDIS_URI"] else { return }
@@ -680,6 +761,20 @@ struct RedisWorkspace: Sendable {
             guard reset.entries.first?.name == first.entries.first?.name else {
                 throw RedisFailure("A Redis continuation for a different data type must restart at the first page.")
             }
+        }
+        // Memory: every key in the fixture database is measured, grouped by prefix, with its type, encoding and expiry.
+        let memory = try await session.memory()
+        let memoryReport = RedisMemory.report(memory)
+        let prefixes = Dictionary(grouping: memory.keys, by: \.prefix)
+        guard memory.complete, Int64(memory.keys.count) == memory.databaseSize, memory.databaseSize > 280, !memory.lfu,
+              prefixes["scan"]?.count == 280,
+              prefixes["scan"]?.allSatisfy({ $0.type == "string" && $0.encoding == "embstr" && $0.bytes > 0 && $0.ttlMilliseconds == -1 && $0.idle >= 0 }) == true,
+              prefixes["shipment"]?.contains(where: { $0.display == "shipment:2048" && $0.type == "hash" && $0.ttlMilliseconds > 0 }) == true,
+              prefixes["page"]?.contains(where: { $0.display == "page:stream" && $0.type == "stream" }) == true,
+              !memory.keys.contains(where: { $0.display == "unrelated" }),
+              memoryReport.figure?.marks.contains(where: { $0.kind == "Rect" && $0.key == "scan" }) == true,
+              memoryReport.sections.first?.table.rows.count == prefixes.count else {
+            throw RedisFailure("The Redis memory sample was wrong.")
         }
     }
 }

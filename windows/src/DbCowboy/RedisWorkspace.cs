@@ -191,6 +191,56 @@ internal sealed class RedisWorkspace : IDisposable
         return new ServerOverview(facts, activity, note);
     }
 
+    /// <summary>
+    /// A sample of up to <see cref="RedisMemory.SampleSize"/> keys from SCAN, each measured with MEMORY USAGE and
+    /// described by TYPE, OBJECT ENCODING, OBJECT IDLETIME (OBJECT FREQ under an LFU policy) and PTTL, sent together so
+    /// the sample costs few round trips. Keys that vanish while being read are left out.
+    /// </summary>
+    public async Task<RedisMemory.Sample> Memory(CancellationToken token)
+    {
+        var server = connection.GetServer(connection.GetEndPoints()[0]);
+        var info = ParseInfo(await server.InfoRawAsync().WaitAsync(token).ConfigureAwait(false) ?? "");
+        var lfu = info.TryGetValue("maxmemory_policy", out var policy) && policy.Contains("lfu", StringComparison.Ordinal);
+        var size = (long)await Execute("DBSIZE", token).ConfigureAwait(false);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var keys = new List<byte[]>();
+        string cursor = "0";
+        int rounds = 0;
+        do
+        {
+            var (next, found) = ReadScan(await Execute("SCAN", token, cursor, "COUNT", 1000).ConfigureAwait(false));
+            foreach (var key in found.Select(Bytes))
+                if (keys.Count < RedisMemory.SampleSize && seen.Add(Convert.ToBase64String(key))) keys.Add(key);
+            cursor = next;
+        } while (cursor != "0" && keys.Count < RedisMemory.SampleSize && ++rounds < 200);
+        var complete = cursor == "0";
+        var measured = new List<RedisMemory.Key>();
+        foreach (var batch in keys.Chunk(200))
+        {
+            token.ThrowIfCancellationRequested();
+            var reads = batch.Select(raw =>
+            {
+                RedisKey key = raw;
+                Task<RedisResult> Safe(string command, params object[] arguments) =>
+                    database.ExecuteAsync(command, arguments).ContinueWith(task => task.IsCompletedSuccessfully ? task.Result : RedisResult.Create(RedisValue.Null),
+                        TaskScheduler.Default);
+                return (Raw: raw, Usage: Safe("MEMORY", "USAGE", key, "SAMPLES", 5), Type: Safe("TYPE", key), Encoding: Safe("OBJECT", "ENCODING", key),
+                    Age: Safe("OBJECT", lfu ? "FREQ" : "IDLETIME", key), Ttl: Safe("PTTL", key));
+            }).ToList();
+            await Task.WhenAll(reads.SelectMany(r => new[] { r.Usage, r.Type, r.Encoding, r.Age, r.Ttl })).WaitAsync(token).ConfigureAwait(false);
+            foreach (var read in reads)
+            {
+                var usage = read.Usage.Result;
+                if (usage.IsNull) continue;
+                var display = Display(read.Raw);
+                long Number(RedisResult result) => result.IsNull ? -1 : (long)result;
+                measured.Add(new(display, RedisMemory.PrefixOf(display), (string?)read.Type.Result ?? "none", (string?)read.Encoding.Result ?? "",
+                    (long)usage, lfu ? -1 : Number(read.Age.Result), lfu ? Number(read.Age.Result) : -1, Number(read.Ttl.Result)));
+            }
+        }
+        return new RedisMemory.Sample(size, measured, complete && measured.Count == keys.Count, lfu, info);
+    }
+
     Task<RedisResult> Execute(string command, CancellationToken token, params object[] arguments)
     {
         token.ThrowIfCancellationRequested();
