@@ -395,12 +395,21 @@ struct SqliteWorkspace: Sendable {
         // Space: dbstat and the page walk agree on every b-tree, and the dropped scratch table left free pages.
         let measured = try session.space(), counted = try session.space(countPages: true)
         let spaceReport = SqliteSpace.report(measured)
-        guard measured.measured, counted.measured, measured.freePages > 50, measured.items.count == counted.items.count,
-              measured.items.allSatisfy({ item in counted.items.contains { $0.name == item.name && $0.pages == item.pages && $0.unused == item.unused && $0.payload == item.payload } }),
-              measured.items.contains(where: { $0.name == "shipment\"sort" && $0.kind == "index" && $0.table == "ship\"ments" }),
-              spaceReport.figure?.marks.contains(where: { $0.kind == "Rect" && $0.role == "accent" }) == true,
-              spaceReport.caption.contains("VACUUM"), spaceReport.sections.first?.table.rows.count == measured.items.count else {
-            throw Failure("The SQLite page walk disagreed with dbstat, or the space report was incomplete.")
+        func describe(_ items: [SqliteSpace.Item]) -> String {
+            items.map { "\($0.name):\($0.pages)/\($0.unused)/\($0.payload)" }.joined(separator: ", ")
+        }
+        guard measured.measured, counted.measured, measured.items.count == counted.items.count,
+              measured.items.allSatisfy({ item in counted.items.contains { $0.name == item.name && $0.pages == item.pages && $0.unused == item.unused && $0.payload == item.payload } }) else {
+            throw Failure("The SQLite page walk disagreed with dbstat. dbstat: \(describe(measured.items)); walk: \(describe(counted.items)); reserved bytes may differ.")
+        }
+        guard measured.items.contains(where: { $0.name == "shipment\"sort" && $0.kind == "index" && $0.table == "ship\"ments" }),
+              spaceReport.sections.first?.table.rows.count == measured.items.count else {
+            throw Failure("The SQLite space report lost a table or index: \(describe(measured.items))")
+        }
+        // The dropped scratch table leaves free pages, unless the system sqlite3 that made the fixture vacuums automatically.
+        guard measured.autoVacuum != "None" || (measured.freePages > 50 && spaceReport.caption.contains("VACUUM") &&
+              spaceReport.figure?.marks.contains(where: { $0.kind == "Rect" && $0.role == "accent" }) == true) else {
+            throw Failure("The SQLite fixture's free pages weren't reported: \(measured.freePages) free of \(measured.pageCount), auto-vacuum \(measured.autoVacuum).")
         }
         // Capabilities: the build's features, the file's settings, and clean quick and foreign-key checks.
         let capable = try session.capabilities()
