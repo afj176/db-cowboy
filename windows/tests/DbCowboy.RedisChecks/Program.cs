@@ -166,7 +166,8 @@ if (modules.Modules.Any(m => m.Name == "ReJSON"))
         temps.Count == 2 && temps.Entries[0].Name == "2023-11-14 22:14:20.000Z" && temps.Entries[0].Value == "4.25" &&
         seen.Entries.Any(e => e.Name == "Capacity"), "Redis module keys did not open in the inspector.");
 }
-else Require(modules.Modules.Count == 0 && modules.Keys.Count == 0 && modulesReport.FigureCaption.Contains("no modules"), "A server without modules reported some.");
+// Without JSON (Homebrew Redis loads only vector sets, Redis 7 loads nothing) the fixture adds no module keys.
+else Require(modules.Keys.Count == 0 && (modules.Indexes ?? []).Count == 0 && (modules.Modules.Count > 0 || modulesReport.FigureCaption.Contains("no modules")), "A server without JSON reported module keys.");
 Require(RedisModules.ParseModules("# Modules\r\nmodule:name=search,ver=80001,api=1,filters=0,usedby=[],using=[ReJSON|x],options=[handle-io-errors]\r\n")
         is [{ Name: "search", Version: "8.0.1", UsedBy: "", Using: "ReJSON, x" }] &&
     RedisModules.FlattenJson("""[{"a b":[],"c":{}}]""", 10).Leaves.SequenceEqual([("$[\"a b\"]", "[]"), ("$.c", "{}")]),

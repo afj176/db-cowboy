@@ -137,8 +137,9 @@ int runRedisCheck() {
                 require(leaves == std::vector<std::string>{"$.name=\"Durango\"", "$.stops[0]=1", "$.stops[1]=2", "$.cold=true", "$.route.from=\"Boise\""} &&
                     temps.count == 2 && temps.entries.at(0).name == "2023-11-14 22:14:20.000Z" && temps.entries.at(0).value == "4.25" &&
                     std::ranges::any_of(seen.entries, [](const auto& e) { return e.name == "Capacity"; }), "Redis module keys did not open in the inspector.");
-            } else require(modules.modules.empty() && modules.keys.empty() && modulesReport.caption.find("no modules") != std::string::npos,
-                "A server without modules reported some.");
+            } else require(modules.keys.empty() && (!modules.indexes || modules.indexes->empty()) &&
+                (!modules.modules.empty() || modulesReport.caption.find("no modules") != std::string::npos),
+                "A server without JSON reported module keys.");  // Homebrew Redis loads only vector sets; Redis 7 loads nothing
             const auto listed = RedisModules::parseModules("# Modules\r\nmodule:name=search,ver=80001,api=1,filters=0,usedby=[],using=[ReJSON|x],options=[handle-io-errors]\r\n");
             const auto flat = RedisModules::flattenJson(R"([{"a b":[],"c":{}}])", 10).first;
             require(listed.size() == 1 && listed[0].name == "search" && listed[0].version == "8.0.1" && listed[0].usedBy.empty() && listed[0].uses == "ReJSON, x" &&

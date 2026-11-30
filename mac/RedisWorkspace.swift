@@ -903,8 +903,9 @@ struct RedisWorkspace: Sendable {
                 throw RedisFailure("Redis module keys did not open in the inspector.")
             }
         } else {
-            guard modules.modules.isEmpty, modules.keys.isEmpty, modulesReport.caption.contains("no modules") else {
-                throw RedisFailure("A server without modules reported some.")
+            // Without JSON (Homebrew Redis loads only vector sets, Redis 7 loads nothing) the fixture adds no module keys.
+            guard modules.keys.isEmpty, (modules.indexes ?? []).isEmpty, !modules.modules.isEmpty || modulesReport.caption.contains("no modules") else {
+                throw RedisFailure("A server without JSON reported module keys.")
             }
         }
         guard RedisModules.parseModules("# Modules\r\nmodule:name=search,ver=80001,api=1,filters=0,usedby=[],using=[ReJSON|x],options=[handle-io-errors]\r\n")
