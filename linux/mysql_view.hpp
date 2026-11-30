@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine_page.hpp"
+#include "engine_query.hpp"
 #include "workspace_shortcut.hpp"
 #include "sql_language.hpp"
 
@@ -14,6 +15,7 @@ class MySqlView : public EnginePage {
     GtkWindow* window;
     GApplication* app;
     GtkWidget *address{}, *identity{}, *notice{}, *list{}, *editor{}, *table{}, *heading{};
+    std::unique_ptr<EngineQueryLibrary> queries;
     GtkWidget *comparisonPanel{}, *pairPicker{}, *comparisonNote{}, *comparisonTable{};
     GtkWidget *connect{}, *disconnect{}, *refresh{}, *rows{}, *columns{}, *history{}, *run{}, *plan{}, *digests{}, *previous{}, *next{}, *copy{}, *cancel{};
     GtkWidget *exportCsv{}, *exportJson{};
@@ -71,6 +73,7 @@ class MySqlView : public EnginePage {
         gtk_button_set_label(GTK_BUTTON(connect), connected ? "Switch connection" : "Connect");
         gtk_widget_set_sensitive(connect, idle && *text(address));
         for (auto widget : {disconnect, refresh, list, editor, digests}) gtk_widget_set_sensitive(widget, idle && connected);
+        if (queries) queries->setSensitive(idle && connected);
         gtk_widget_set_sensitive(pairPicker, idle && !historyPairs.empty());
         for (auto widget : {rows, columns}) gtk_widget_set_sensitive(widget, idle && connected && selected);
         const bool hasTableMetadata = connected && selected && relations.at(selection()).hasTableMetadata();
@@ -192,6 +195,7 @@ class MySqlView : public EnginePage {
             gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), "", 0);
             gtk_list_box_unselect_all(GTK_LIST_BOX(list));
             const auto engine = data->overview.engine;
+            if (queries) queries->connect(session->identity());
             showSchema(std::move(data->overview));
             announceConnected(endpoint, engine + " · " + session->identity());
         });
@@ -236,10 +240,13 @@ class MySqlView : public EnginePage {
     void query(bool explain) {
         if (!session) return;
         auto data = std::make_shared<Result>();
-        work(explain ? "Planning query…" : "Running query…", [current = session, source = sql(), explain, data](GCancellable* cancel) {
+        const auto source = sql();
+        const auto started = g_get_monotonic_time();
+        work(explain ? "Planning query…" : "Running query…", [current = session, source, explain, data](GCancellable* cancel) {
             *data = current->query(source, explain, cancel);
-        }, [this, data, explain] {
+        }, [this, data, explain, source, started] {
             paging = false;
+            if (!explain && queries) queries->record(source, "", data->rows.size(), (g_get_monotonic_time() - started) / 1000);
             showResult(std::move(*data), explain ? "Query plan" : "Query results");
             set(notice, std::to_string(result.rows.size()) + " rows" + (result.truncated ? " · Preview limited" : ""));
         });
@@ -422,6 +429,7 @@ public:
             view->session.reset();
             gtk_editable_set_text(GTK_EDITABLE(view->address), "");
             gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(view->editor)), "", 0);
+            if (view->queries) view->queries->connect("");
             view->showSchema({});
             view->announceDisconnected();
             view->controls();
@@ -482,6 +490,13 @@ public:
         plan = button(execution, "Explain plan", G_CALLBACK(+[](MySqlView* view) { view->query(true); }));
         digests = button(execution, "Statement digests", G_CALLBACK(+[](MySqlView* view) { view->statementDigests(); }));
         for (auto tool : {plan, digests}) gtk_widget_add_css_class(tool, "tool");
+        queries = std::make_unique<EngineQueryLibrary>(connectionLibrary(), "mysql", editor, QueryLanguage::mysql,
+            [this] { if (gtk_widget_is_sensitive(run)) query(false); });
+        queries->report = [this](const std::string& message) { set(notice, message); };
+        auto spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+        gtk_widget_set_hexpand(spacer, true);
+        gtk_box_append(GTK_BOX(execution), spacer);
+        gtk_box_append(GTK_BOX(execution), queries->widget());
         gtk_box_append(GTK_BOX(desk), execution);
         auto paging = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         heading = label("Results");

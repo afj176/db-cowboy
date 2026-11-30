@@ -35,6 +35,8 @@ Across every database:
 
 - **Saved connections** with a name, a password kept in your system credential store, for the session, or asked for
   each time, and a **Production** flag that keeps a warning in view. Paste a connection string and the fields fill in.
+- **A query editor for every engine** that colors its own language (SQL dialects, CQL and AQL), runs with Ctrl Enter
+  (⌘Return on macOS), keeps recent queries for each connection and saves queries by name.
 - **Read-only by default.** Turn on editing for a session when you mean it. PostgreSQL changes are shown in full and
   confirmed before they run; the other engines are read-only.
 - **SSH tunnels** for PostgreSQL. The first time you reach a bastion, DB Cowboy shows its key fingerprint and waits

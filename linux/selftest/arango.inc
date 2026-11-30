@@ -37,6 +37,16 @@ int runArangoCheck() {
                 !ArangoWorkspace::queryError(500, R"({"errorNum":1501,"errorMessage":"x"})") &&
                 !ArangoWorkspace::queryError(404, R"({"errorNum":1228,"errorMessage":"database not found"})"),
                 "ArangoDB query errors were not reported with the server's message.");
+            // The other engines' dialects: MySQL backticks and # comments, SQLite brackets, CQL $$ strings and // comments.
+            auto kinds = [](const std::string& text, QueryLanguage language) {
+                std::string result;
+                for (const auto& span : highlightQuery(text, language)) result += "KSCNI"[static_cast<int>(span.syntax)];
+                return result;
+            };
+            require(kinds("SELECT `a b`, 'it\\'s' # note\nFROM t", QueryLanguage::mysql) == "KISCK" &&
+                kinds("SELECT [a b], \"c\" -- x\nFROM t", QueryLanguage::sqlite) == "KIICK" &&
+                kinds("SELECT $$x$$ FROM t // y\nWHERE k = 1", QueryLanguage::cql) == "KSKCKN",
+                "Engine SQL dialects were not highlighted by their own rules.");
             const auto address = g_getenv("DBCOWBOY_TEST_ARANGO_URI");
             if (!address) throw std::runtime_error("Set DBCOWBOY_TEST_ARANGO_URI to the disposable ArangoDB fixture.");
             const ArangoWorkspace arango(address);

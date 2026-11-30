@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine_page.hpp"
+#include "engine_query.hpp"
 #include "workspace_shortcut.hpp"
 
 #include "arango_workspace.hpp"
@@ -28,11 +29,11 @@ class ArangoView : public EnginePage {
     bool changing = false;
     unsigned page = 0;
     // AQL view (README, ArangoDB): editor, bind parameters, and the last result or plan.
-    GtkWidget *views{}, *aqlPanel{}, *aqlEditor{}, *aqlParameters{}, *runAqlButton{}, *explainAqlButton{}, *recent{};
+    GtkWidget *views{}, *aqlPanel{}, *aqlEditor{}, *aqlParameters{}, *runAqlButton{}, *explainAqlButton{};
+    std::unique_ptr<EngineQueryLibrary> queries;
     GtkWidget *aqlSummary{}, *aqlRows{}, *aqlJson{}, *aqlCopy{}, *resultSplit{}, *planScroll{}, *planList{};
-    bool aqlMode = false, loadingRecent = false;
+    bool aqlMode = false;
     ArangoWorkspace::AqlResult aqlResult;
-    std::vector<EngineQuery> recentQueries;
 
     static GtkWidget* caption(const std::string& text) {
         auto widget = gtk_label_new(text.c_str());
@@ -90,7 +91,7 @@ class ArangoView : public EnginePage {
         const bool written = aqlText().find_first_not_of(" \t\r\n") != std::string::npos;
         for (auto item : {runAqlButton, explainAqlButton}) gtk_widget_set_sensitive(item, idle && live && written);
         for (auto item : {aqlEditor, aqlParameters}) gtk_widget_set_sensitive(item, idle && live);
-        gtk_widget_set_sensitive(recent, idle && live && !recentQueries.empty());
+        if (queries) queries->setSensitive(idle && live);
         gtk_widget_set_sensitive(aqlCopy, idle && selected(aqlRows) >= 0);
         gtk_widget_set_sensitive(views, live);
     }
@@ -123,25 +124,6 @@ class ArangoView : public EnginePage {
         } else announceObject({});
         controls();
         if (query) gtk_widget_grab_focus(aqlEditor);
-    }
-
-    void showRecent() {
-        loadingRecent = true;
-        std::vector<std::string> titles{"Recent queries"};
-        for (const auto& item : recentQueries) {
-            std::string line;
-            for (char c : item.text) line += (c == '\n' || c == '\r' || c == '\t') ? ' ' : c;
-            if (g_utf8_strlen(line.c_str(), -1) > 80) line = line.substr(0, static_cast<size_t>(g_utf8_offset_to_pointer(line.c_str(), 80) - line.c_str())) + "…";
-            titles.push_back(std::move(line));
-        }
-        std::vector<const char*> pointers;
-        for (const auto& title : titles) pointers.push_back(title.c_str());
-        pointers.push_back(nullptr);
-        auto model = gtk_string_list_new(pointers.data());
-        gtk_drop_down_set_model(GTK_DROP_DOWN(recent), G_LIST_MODEL(model));
-        g_object_unref(model);
-        gtk_drop_down_set_selected(GTK_DROP_DOWN(recent), 0);
-        loadingRecent = false;
     }
 
     void showAqlRow() {
@@ -252,14 +234,7 @@ class ArangoView : public EnginePage {
             for (const auto& warning : aqlResult.warnings) summary += " · Warning: " + warning;
             set(aqlSummary, summary);
             set(notice, "Query finished.");
-            if (auto library = connectionLibrary(); library && session) {
-                std::string trimmed = parameters;
-                trimmed.erase(0, trimmed.find_first_not_of(" \t\r\n"));
-                trimmed.erase(trimmed.find_last_not_of(" \t\r\n") + 1);
-                recentQueries = library->record({"arango", session->name(), query, trimmed, g_get_real_time(),
-                    static_cast<int64_t>(aqlResult.rows.size()), (g_get_monotonic_time() - started) / 1000});
-                showRecent();
-            }
+            if (queries) queries->record(query, parameters, aqlResult.rows.size(), (g_get_monotonic_time() - started) / 1000);
         });
     }
 
@@ -344,8 +319,7 @@ class ArangoView : public EnginePage {
                 if (starter != collectionEntries.end())
                     setAqlText("FOR doc IN " + starter->name + "\n  SORT doc._key\n  LIMIT 20\n  RETURN doc");
             }
-            if (auto library = connectionLibrary()) recentQueries = library->history("arango", session->name());
-            showRecent();
+            if (queries) queries->connect(session->name());
             announceConnected(endpoint, session->name());
             if (aqlMode) announceAql();
         });
@@ -622,7 +596,7 @@ public:
         setAqlText("FOR s IN shipments FILTER s.state == @state RETURN s._key");
         gtk_editable_set_text(GTK_EDITABLE(aqlParameters), R"({"state": "received"})");
         if (!click(runAqlButton) || aqlResult.rows.size() != 1 || aqlResult.rows.front().title != "001" ||
-            recentQueries.empty() || recentQueries.front().text != aqlText()) return false;
+            !queries || queries->recent().empty() || queries->recent().front().text != aqlText()) return false;
         setAqlText("FOR s IN shipments REMOVE s IN shipments");
         if (!click(runAqlButton) || !g_str_has_prefix(gtk_label_get_text(GTK_LABEL(notice)), "This query changes data.") ||
             aqlResult.rows.size() != 1) return false;
@@ -676,8 +650,7 @@ public:
             view->aqlResult = {};
             clear(view->aqlRows);
             view->showAqlRow();
-            view->recentQueries.clear();
-            view->showRecent();
+            if (view->queries) view->queries->connect("");
             view->aqlMode = false;
             selectSegment(view->views, 0);
             view->announceDisconnected();
@@ -818,11 +791,6 @@ public:
         gtk_text_view_set_monospace(GTK_TEXT_VIEW(aqlEditor), true);
         gtk_widget_add_css_class(aqlEditor, "sql-editor");
         gtk_accessible_update_property(GTK_ACCESSIBLE(aqlEditor), GTK_ACCESSIBLE_PROPERTY_LABEL, "AQL query", -1);
-        {
-            auto styles = adw_style_manager_get_default();
-            SQLHighlighter::attach(gtk_text_view_get_buffer(GTK_TEXT_VIEW(aqlEditor)), adw_style_manager_get_dark(styles),
-                                   adw_style_manager_get_high_contrast(styles), true);
-        }
         auto editorScroll = gtk_scrolled_window_new();
         gtk_widget_add_css_class(editorScroll, "editor-frame");
         gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(editorScroll), 130);
@@ -837,10 +805,10 @@ public:
         runAqlButton = button(aqlTools, "Run", G_CALLBACK(+[](ArangoView* view) { view->runAql(false); }));
         gtk_widget_add_css_class(runAqlButton, "suggested-action");
         explainAqlButton = button(aqlTools, "Explain", G_CALLBACK(+[](ArangoView* view) { view->runAql(true); }));
-        const char* none[] = {"Recent queries", nullptr};
-        recent = gtk_drop_down_new_from_strings(none);
-        gtk_accessible_update_property(GTK_ACCESSIBLE(recent), GTK_ACCESSIBLE_PROPERTY_LABEL, "Recent AQL queries", -1);
-        gtk_box_append(GTK_BOX(aqlTools), recent);
+        queries = std::make_unique<EngineQueryLibrary>(connectionLibrary(), "arango", aqlEditor, QueryLanguage::aql,
+            [this] { if (gtk_widget_is_sensitive(runAqlButton)) runAql(false); }, aqlParameters);
+        queries->report = [this](const std::string& message) { set(notice, message); };
+        gtk_box_append(GTK_BOX(aqlTools), queries->widget());
         gtk_box_append(GTK_BOX(aqlPanel), aqlTools);
         aqlSummary = caption("Run a query to see its results here. ArangoDB checks each query, and one that would change data is refused.");
         gtk_label_set_wrap(GTK_LABEL(aqlSummary), true);
@@ -884,25 +852,7 @@ public:
         g_signal_connect_swapped(gtk_text_view_get_buffer(GTK_TEXT_VIEW(aqlEditor)), "changed",
             G_CALLBACK(+[](ArangoView* view) { view->controls(); }), this);
         g_signal_connect_swapped(aqlRows, "row-selected", G_CALLBACK(+[](ArangoView* view) { view->showAqlRow(); }), this);
-        g_signal_connect_swapped(recent, "notify::selected", G_CALLBACK(+[](ArangoView* view) {
-            const auto index = gtk_drop_down_get_selected(GTK_DROP_DOWN(view->recent));
-            if (view->loadingRecent || index == 0 || index == GTK_INVALID_LIST_POSITION || index > view->recentQueries.size()) return;
-            const auto entry = view->recentQueries.at(index - 1);
-            view->setAqlText(entry.text);
-            gtk_editable_set_text(GTK_EDITABLE(view->aqlParameters), entry.parameters.c_str());
-            view->loadingRecent = true;
-            gtk_drop_down_set_selected(GTK_DROP_DOWN(view->recent), 0);
-            view->loadingRecent = false;
-        }), this);
-        auto runKey = gtk_shortcut_controller_new();
-        gtk_shortcut_controller_add_shortcut(GTK_SHORTCUT_CONTROLLER(runKey), gtk_shortcut_new(
-            gtk_shortcut_trigger_parse_string("<Control>Return"),
-            gtk_callback_action_new(+[](GtkWidget*, GVariant*, gpointer data) -> gboolean {
-                auto view = static_cast<ArangoView*>(data);
-                if (gtk_widget_is_sensitive(view->runAqlButton)) view->runAql(false);
-                return true;
-            }, this, nullptr)));
-        gtk_widget_add_controller(aqlEditor, runKey);
+
         auto layout = details;
         for (auto entry : {address, field, filter})
             g_signal_connect_swapped(entry, "changed", G_CALLBACK(+[](ArangoView* view) { view->controls(); }), this);

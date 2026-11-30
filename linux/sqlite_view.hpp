@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine_page.hpp"
+#include "engine_query.hpp"
 #include "workspace_shortcut.hpp"
 
 #include "sqlite_workspace.hpp"
@@ -16,6 +17,7 @@ class SqliteView : public EnginePage {
     GtkWindow* window;
     GApplication* app;
     GtkWidget *identity{}, *status{}, *relationList{}, *editor{}, *grid{}, *title{};
+    std::unique_ptr<EngineQueryLibrary> queries;
     GtkWidget *choose{}, *close{}, *refresh{}, *browse{}, *columns{}, *definition{}, *previous{}, *next{};
     GtkWidget *indexes{}, *foreignKeys{};
     GtkWidget *runQuery{}, *plan{}, *integrity{}, *cancel{}, *exportCsv{}, *exportJson{};
@@ -66,6 +68,7 @@ class SqliteView : public EnginePage {
         const bool idle = !operation, loaded = session != nullptr, relation = selected() != nullptr;
         gtk_widget_set_sensitive(choose, idle);
         for (auto widget : {close, refresh, relationList, editor, integrity}) gtk_widget_set_sensitive(widget, idle && loaded);
+        if (queries) queries->setSensitive(idle && loaded);
         for (auto widget : {browse, columns, definition}) gtk_widget_set_sensitive(widget, idle && relation);
         for (auto widget : {indexes, foreignKeys}) gtk_widget_set_sensitive(widget, idle && relation && selected()->kind == "table");
         const bool canQuery = idle && loaded && !SQLLanguage::trim(queryText()).empty();
@@ -147,6 +150,7 @@ class SqliteView : public EnginePage {
             session = std::move(file->workspace);
             gtk_list_box_unselect_all(GTK_LIST_BOX(relationList));
             gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), "", 0);
+            if (queries) queries->connect(path);
             showSchema(std::move(file->overview));
             announceConnected(path, session->name());
         });
@@ -173,11 +177,14 @@ class SqliteView : public EnginePage {
     void query(bool explain) {
         if (!session) return;
         auto data = std::make_shared<Result>();
+        const auto source = queryText();
+        const auto started = g_get_monotonic_time();
         work(explain ? "Planning SQLite query…" : "Running SQLite query…",
-            [current = session, sql = queryText(), explain, data](GCancellable* cancel) {
+            [current = session, sql = source, explain, data](GCancellable* cancel) {
                 *data = current->query(sql, explain, cancel);
-            }, [this, data, explain] {
+            }, [this, data, explain, source, started] {
                 paging = false;
+                if (!explain && queries) queries->record(source, "", data->rows.size(), (g_get_monotonic_time() - started) / 1000);
                 showRows(std::move(*data), explain ? "SQLite query plan" : "SQLite query results");
                 set(status, std::to_string(output.rows.size()) + " rows" + (output.truncated ? " · Preview limited" : ""));
             });
@@ -411,6 +418,7 @@ public:
             view->relations.clear();
             view->replacing = view->paging = false;
             gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(view->editor)), "", 0);
+            if (view->queries) view->queries->connect("");
             view->showRows({}, "Results");
             set(view->identity, "No file open");
             set(view->status, "Open a local SQLite database file.");
@@ -482,6 +490,10 @@ public:
         gtk_widget_add_css_class(runQuery, "suggested-action");
         plan = button(execution, "Explain plan", G_CALLBACK(+[](SqliteView* view) { view->query(true); }));
         gtk_widget_add_css_class(plan, "tool");
+        queries = std::make_unique<EngineQueryLibrary>(connectionLibrary(), "sqlite", editor, QueryLanguage::sqlite,
+            [this] { if (gtk_widget_is_sensitive(runQuery)) query(false); });
+        queries->report = [this](const std::string& message) { set(status, message); };
+        gtk_box_append(GTK_BOX(root), queries->widget());
         title = label("Results");
         gtk_widget_add_css_class(title, "fact-caption");
         gtk_widget_set_hexpand(title, true);

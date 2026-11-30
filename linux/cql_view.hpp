@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine_page.hpp"
+#include "engine_query.hpp"
 #include "workspace_shortcut.hpp"
 #include "sql_language.hpp"
 
@@ -18,6 +19,7 @@ class CqlView : public EnginePage {
     GtkWidget *address, *status, *title, *connectButton, *disconnect, *picker, *refresh, *read, *structure;
     GtkWidget *indexes;
     GtkWidget *run, *previous, *next, *cancel, *copy, *exportCsv, *exportJson, *editor, *grid, *resultTitle;
+    std::unique_ptr<EngineQueryLibrary> queries;
     GCancellable* operation = nullptr;
     std::shared_ptr<const CqlWorkspace> session;
     Result catalogue;
@@ -60,6 +62,7 @@ class CqlView : public EnginePage {
         gtk_button_set_label(GTK_BUTTON(connectButton), live ? "Switch connection" : "Connect");
         gtk_widget_set_sensitive(connectButton, idle && !input().empty());
         for (auto widget : {disconnect, picker, refresh, editor}) gtk_widget_set_sensitive(widget, idle && live);
+        if (queries) queries->setSensitive(idle && live);
         for (auto widget : {read, structure, indexes}) gtk_widget_set_sensitive(widget, idle && live && !table().empty());
         const auto text = idle && live ? query() : std::string{};
         gtk_widget_set_sensitive(run, idle && live && !SQLLanguage::trim(text).empty());
@@ -146,6 +149,7 @@ class CqlView : public EnginePage {
             gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), "", 0);
             gtk_drop_down_set_selected(GTK_DROP_DOWN(picker), GTK_INVALID_LIST_POSITION);
             gtk_label_set_text(GTK_LABEL(title), (session->engine + " · " + session->identity()).c_str());
+            if (queries) queries->connect(session->identity());
             showCatalogue(std::move(pending->catalogue));
             announceConnected(source, session->engine + " · " + session->identity());
         });
@@ -174,6 +178,7 @@ class CqlView : public EnginePage {
                 break;
         }
         auto pending = std::make_shared<CqlWorkspace::Page>();
+        const auto started = g_get_monotonic_time();
         work("Reading CQL…", [pending, current = session, source, mode, token](GCancellable* cancel) {
             switch (mode) {
                 case Mode::rows: *pending = current->browse(source, token, cancel); break;
@@ -181,7 +186,9 @@ class CqlView : public EnginePage {
                 case Mode::indexes: *pending = current->indexes(source, token, cancel); break;
                 case Mode::query: *pending = current->query(source, token, cancel); break;
             }
-        }, [this, pending, source, mode, move, token] {
+        }, [this, pending, source, mode, move, token, started] {
+            if (mode == Mode::query && move == PageMove::first && queries)
+                queries->record(source, "", pending->rows.rows.size(), (g_get_monotonic_time() - started) / 1000);
             switch (move) {
                 case PageMove::first:
                     previousStarts.clear();
@@ -354,6 +361,7 @@ public:
             self->catalogue = {};
             gtk_drop_down_set_model(GTK_DROP_DOWN(self->picker), nullptr);
             gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(self->editor)), "", 0);
+            if (self->queries) self->queries->connect("");
             self->resetResults();
             gtk_label_set_text(GTK_LABEL(self->title), "Cassandra and ScyllaDB · Not connected");
             self->message("Enter a CQL connection URI.");
@@ -393,6 +401,10 @@ public:
         gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(queryScroll), 80);
         gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(queryScroll), editor);
         gtk_box_append(GTK_BOX(panel), queryScroll);
+        queries = std::make_unique<EngineQueryLibrary>(connectionLibrary(), "cql", editor, QueryLanguage::cql,
+            [this] { if (gtk_widget_is_sensitive(run)) fetch(Mode::query); });
+        queries->report = [this](const std::string& value) { message(value); };
+        gtk_box_append(GTK_BOX(panel), queries->widget());
         auto tools = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         gtk_box_append(GTK_BOX(panel), tools);
         run = button(tools, "Run SELECT", G_CALLBACK(+[](CqlView* self) { self->fetch(Mode::query); }), this);
