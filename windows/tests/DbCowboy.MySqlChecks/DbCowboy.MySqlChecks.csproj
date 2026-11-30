@@ -10,6 +10,8 @@
     <PackageReference Include="MySqlConnector" Version="2.6.2" />
     <Compile Include="../../src/DbCowboy/MySqlWorkspace.cs" Link="MySqlWorkspace.cs" />
     <Compile Include="../../src/DbCowboy/ServerOverview.cs" Link="ServerOverview.cs" />
+    <Compile Include="../../src/DbCowboy/MySqlHealth.cs" Link="MySqlHealth.cs" />
+    <Compile Include="../../src/DbCowboy/Figures.cs" Link="Figures.cs" />
     <Compile Include="../../src/DbCowboy/PlanSteps.cs" Link="PlanSteps.cs" />
     <Compile Include="../../src/DbCowboy/EngineAddress.cs" Link="EngineAddress.cs" />
   </ItemGroup>

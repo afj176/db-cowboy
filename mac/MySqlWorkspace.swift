@@ -401,6 +401,69 @@ struct MySqlWorkspace: Sendable {
         }
     }
 
+    /// Reads the server's health instrumentation (README, MySQL and MariaDB health). Each part is read on its own, so a
+    /// missing privilege or a server with performance_schema off costs only that part, with the reason in its note.
+    func health() throws -> MySqlHealth.Reading {
+        try read { connection in
+            var reading = MySqlHealth.Reading()
+            func part(_ read: () throws -> Void) -> String {
+                do { try read(); return "" }
+                catch let error as Failure {
+                    // 1044, 1142, 1143: no access to the database, table or column; 1227: a privilege such as PROCESS is missing.
+                    let message = error.errorDescription ?? ""
+                    return [1044, 1142, 1143, 1227].contains(error.code ?? 0) ? "This account can't read it: \(message)" : message
+                } catch { return error.localizedDescription }
+            }
+            for row in try connection.read("""
+                SHOW GLOBAL STATUS WHERE Variable_name IN ('Innodb_buffer_pool_read_requests','Innodb_buffer_pool_reads','Select_scan',
+                  'Select_full_join','Created_tmp_tables','Created_tmp_disk_tables','Slow_queries')
+                """, limit: 20).rows where row.count == 2 {
+                reading.status[row[0].lowercased()] = row[1]
+            }
+            let enabled = try connection.read("SELECT @@performance_schema", limit: 1).rows.first?.first
+            reading.performanceSchema = enabled == "1" || enabled == "ON"
+            let off = "performance_schema is off on this server, so there are no statement or index statistics. Start the server with performance_schema=ON to collect them."
+            func number(_ text: String) -> Double { Double(text) ?? 0 }
+            if reading.performanceSchema {
+                reading.digestNote = part {
+                    reading.digests = try connection.read(MySqlHealth.digestQuery, limit: 50, textLimit: 20_000).rows.map { row in
+                        MySqlHealth.Digest(schema: row[0], text: row[1], count: Int64(number(row[2])), total: number(row[3]), average: number(row[4]),
+                                           examined: Int64(number(row[5])), sent: Int64(number(row[6])), noIndex: Int64(number(row[7])),
+                                           noGoodIndex: Int64(number(row[8])), tmpDisk: Int64(number(row[9])))
+                    }
+                }
+                reading.unusedNote = part { reading.unused = try connection.read(MySqlHealth.unusedIndexQuery, limit: 200) }
+                reading.tableIoNote = part {
+                    var table = Figures.table(["Schema", "Table", "Reads", "Writes", "Time"])
+                    for row in try connection.read(MySqlHealth.tableIoQuery, limit: 25).rows {
+                        table.rows.append([row[0], row[1], MySqlHealth.grouped(Int64(number(row[2]))), MySqlHealth.grouped(Int64(number(row[3]))),
+                                           MySqlHealth.picos(number(row[4]))])
+                        table.nullColumns.append([])
+                    }
+                    reading.tableIo = table
+                }
+            } else {
+                reading.digestNote = off; reading.unusedNote = off; reading.tableIoNote = off
+            }
+            reading.indexNote = part {
+                reading.indexes = try connection.read(MySqlHealth.indexColumnsQuery, limit: 20_000).rows.map { row in
+                    MySqlHealth.IndexColumn(schema: row[0], table: row[1], index: row[2], unique: row[3] == "0", position: Int(row[4]) ?? 0,
+                                            column: row[5], subPart: Int64(row[6]) ?? 0, type: row[7])
+                }
+            }
+            let version = try connection.read("SELECT VERSION()", limit: 1).rows.first?.first ?? ""
+            reading.lockNote = part {
+                reading.lockWaits = try connection.read(version.contains("MariaDB") ? MySqlHealth.mariaDbLockWaitQuery : MySqlHealth.mySqlLockWaitQuery, limit: 50)
+            }
+            reading.innodbNote = part {
+                let status = try connection.read("SHOW ENGINE INNODB STATUS", limit: 1, textLimit: 1_000_000)
+                if let row = status.rows.first, row.count > 2 { reading.innodbStatus = row[2] }
+            }
+            if !reading.innodbNote.isEmpty { reading.innodbNote = "The latest deadlock needs the PROCESS privilege. " + reading.innodbNote }
+            return reading
+        }
+    }
+
     func statementDigests() throws -> QueryResult {
         try read { connection in
             do {
@@ -618,6 +681,42 @@ struct MySqlWorkspace: Sendable {
                 _ = try session.statementDigests()
                 throw Failure("A server with Performance Schema disabled reported digest rows.")
             } catch let error as Failure where error.localizedDescription.contains("Performance Schema is disabled") {}
+        }
+        // Health: redundant indexes come from information_schema, so every account sees them; statement statistics need
+        // performance_schema (off on MariaDB by default) and a grant this account lacks.
+        let health = try session.health()
+        let covered = MySqlHealth.redundant(health.indexes ?? [])
+        let disabled = environment["DBCOWBOY_TEST_MYSQL_DIGEST_DISABLED"] == "1"
+        guard covered.contains(where: { $0.table == "lanes" && $0.redundant == "lanes_zone" && $0.covering.hasPrefix("PRIMARY") }),
+              health.digests == nil, !health.digestNote.isEmpty, health.status["select_scan"] != nil,
+              disabled ? (!health.performanceSchema && health.digestNote.contains("performance_schema is off"))
+                       : (health.performanceSchema && health.digestNote.contains("can't read")),
+              MySqlHealth.report(health).sections.count == 7 else {
+            throw Failure("MySQL health notes or redundant indexes were wrong: \(health.digestNote) / \(health.indexNote)")
+        }
+        if let digestURI = environment["DBCOWBOY_TEST_MYSQL_DIGEST_URI"] {
+            // Health with statement and index statistics: the digest reader may read them, though not InnoDB status.
+            let healthy = try MySqlWorkspace(address: digestURI).health()
+            guard healthy.performanceSchema, let found = healthy.digests, !found.isEmpty, found.contains(where: { $0.text.contains("shipments") }),
+                  !found.contains(where: { $0.text.contains("outside_digest_probe") }), healthy.unused != nil, healthy.tableIo != nil,
+                  healthy.lockWaits != nil, healthy.innodbNote.contains("PROCESS"), MySqlHealth.report(healthy).figure != nil,
+                  MySqlHealth.report(healthy).sections.first?.table.rows.count == found.count else {
+                throw Failure("MySQL health with statement statistics failed.")
+            }
+        }
+        // Redundant indexes: a leading prefix is covered; uniqueness is kept; of two identical indexes the later name goes.
+        func indexColumn(_ index: String, _ unique: Bool, _ position: Int, _ name: String) -> MySqlHealth.IndexColumn {
+            MySqlHealth.IndexColumn(schema: "s", table: "t", index: index, unique: unique, position: position, column: name, subPart: 0, type: "BTREE")
+        }
+        let rules = MySqlHealth.redundant([indexColumn("PRIMARY", true, 1, "a"), indexColumn("PRIMARY", true, 2, "b"), indexColumn("by_a", false, 1, "a"),
+                                           indexColumn("unique_a", true, 1, "a"), indexColumn("by_b", false, 1, "b"), indexColumn("copy_b", false, 1, "b"),
+                                           indexColumn("by_ba", false, 1, "b"), indexColumn("by_ba", false, 2, "a")])
+        guard rules.map({ "\($0.redundant)>\($0.covering)" }).sorted() == ["by_a>PRIMARY (a, b)", "by_b>by_ba (b, a)", "copy_b>by_ba (b, a)"] else {
+            throw Failure("Redundant index rules were wrong.")
+        }
+        guard MySqlHealth.latestDeadlock("x\n------------------------\nLATEST DETECTED DEADLOCK\n------------------------\n2026-11-30 10:00:00 0x1\n*** (1) TRANSACTION:\n------------\nTRANSACTIONS\n") ==
+                "2026-11-30 10:00:00 0x1\n*** (1) TRANSACTION:", MySqlHealth.latestDeadlock("no deadlock here").isEmpty else {
+            throw Failure("The latest deadlock was not cut from InnoDB status.")
         }
     }
 }

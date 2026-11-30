@@ -63,10 +63,13 @@ public sealed partial class MainWindow
         bool changingRelations = false, paging = false, more = false;
 
         ServerPane server = null!;
+        Button? healthOpen = null;
+        Action? hideHealth = null;
 
         void ShowResult(DataTable table)
         {
             server?.Hide();
+            hideHealth?.Invoke();
             historySnapshot = null;
             comparisonPanel.Visibility = Visibility.Collapsed;
             versionPair.ItemsSource = null;
@@ -94,6 +97,7 @@ public sealed partial class MainWindow
             connect.IsEnabled = idle && !string.IsNullOrWhiteSpace(endpoint.Password);
             disconnect.IsEnabled = refresh.IsEnabled = schema.IsEnabled = digests.IsEnabled = idle && connected;
             if (server is not null) server.Open.IsEnabled = idle && connected;
+            if (healthOpen is not null) healthOpen.IsEnabled = idle && connected;
             editor.IsEnabled = idle && connected;
             browse.IsEnabled = columns.IsEnabled = idle && selected;
             indexes.IsEnabled = foreignKeys.IsEnabled = idle && connected && schema.SelectedItem is MySqlWorkspace.Relation { HasTableMetadata: true };
@@ -225,6 +229,33 @@ public sealed partial class MainWindow
         server.Open.Click += async (_, _) => await ReadServer();
         server.RefreshRequested += async () => await ReadServer();
         server.Activity.Inspect += InspectCell;
+
+        // Health: statement digests, full scans, unused and redundant indexes, table I/O, lock waits and the latest
+        // deadlock, from the server's own instrumentation (README, MySQL and MariaDB health).
+        var health = new InsightPane(server.Over(), "Health", "Show the MySQL or MariaDB server's health",
+            "The slowest statements, full scans, unused and redundant indexes, lock waits and the latest deadlock");
+        healthOpen = health.Open;
+        hideHealth = health.Hide;
+        MySqlHealth.Reading? healthReading = null;
+        Task ReadHealth() => Work("Reading server health…", async token =>
+        {
+            if (mySqlSession is not { } current) return;
+            var reading = await current.Health(token);
+            token.ThrowIfCancellationRequested();
+            healthReading = reading;
+            health.Show(MySqlHealth.Report(reading));
+            notice.Text = reading.PerformanceSchema ? $"{reading.Digests?.Count ?? 0:N0} statement digests read" : "performance_schema is off on this server";
+        });
+        health.Open.Click += async (_, _) => await ReadHealth();
+        health.RefreshRequested += async () => await ReadHealth();
+        health.Figure.Picked += key =>
+        {
+            // A statement's bar copies its digest into the editor, with ? where its values were.
+            if (healthReading?.Digests is not { } digests || !int.TryParse(key, out var index) || index >= digests.Count) return;
+            health.Hide();
+            editor.Text = digests[index].Text;
+            notice.Text = "Statement copied into the editor. Replace each ? with a value before running or explaining it.";
+        };
         endpoint.PasswordChanged += (_, _) => Controls();
         history.Click += async (_, _) => await Work("Reading row versions…", async token =>
         {
@@ -285,6 +316,7 @@ public sealed partial class MainWindow
         {
             mySqlSession = null;
             server.Hide();
+            health.Hide();
             endpoint.Password = "";
             schema.ItemsSource = null;
             editor.Text = "";
@@ -345,9 +377,9 @@ public sealed partial class MainWindow
         engineConnectionStrips[MySqlRoute] = strip;
         var views = SegmentedButtons(0, browse, columns, indexes, foreignKeys, history);
         var modeRow = CommandRow([views], [chartToggle, previous, next, copyCsv, export]);
-        var queryCard = Surface(Stack(editor.Editor, CommandRow([run, plan, digests, server.Open, cancel], [editor.Library])), 14);
+        var queryCard = Surface(Stack(editor.Editor, CommandRow([run, plan, digests, server.Open, health.Open, cancel], [editor.Library])), 14);
         heading.Visibility = Visibility.Collapsed;
-        var layout = EnginePage(strip, header.Root, modeRow, queryCard, notice, server.Over());
+        var layout = EnginePage(strip, header.Root, modeRow, queryCard, notice, health.Over());
         Controls();
         return layout;
     }

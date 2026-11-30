@@ -155,13 +155,43 @@ if (Environment.GetEnvironmentVariable("DBCOWBOY_TEST_MYSQL_DIGEST_URI") is { } 
         rows.All(row => !((string)row[0]).Contains("outside_digest_probe")),
         "Statement digests lost normalization, timing metadata, or schema isolation.");
     await ExpectDigestError("cannot read statement digests");
+    // Health with statement and index statistics: the digest reader may read them, though not InnoDB status.
+    var healthy = await new MySqlWorkspace(digestURI).Health(deadline.Token);
+    var report = MySqlHealth.Report(healthy);
+    Require(healthy.PerformanceSchema && healthy.Digests is { Count: > 0 } found && found.Any(d => d.Text.Contains("shipments")) &&
+        found.All(d => !d.Text.Contains("outside_digest_probe")) && healthy.Unused is not null && healthy.TableIo is not null &&
+        healthy.LockWaits is not null && healthy.InnoDbNote.Contains("PROCESS") && report.Figure is not null &&
+        report.Sections.Single(section => section.Title == "Top statements").Table.Rows.Count == found.Count,
+        $"MySQL health with statement statistics failed: {healthy.DigestNote} {healthy.UnusedNote} {healthy.TableIoNote} {healthy.LockNote}");
 }
 else if (Environment.GetEnvironmentVariable("DBCOWBOY_TEST_MYSQL_DIGEST_DISABLED") == "1")
     await ExpectDigestError("Performance Schema is disabled");
+// Health: redundant indexes come from information_schema, so every account sees them; statement statistics need
+// performance_schema (off on MariaDB by default) and a grant this account lacks.
+var health = await session.Health(deadline.Token);
+var redundant = MySqlHealth.Redundant(health.Indexes ?? []);
+Require(redundant.Any(item => item is { Table: "lanes", Redundant: "lanes_zone" } && item.Covering.StartsWith("PRIMARY", StringComparison.Ordinal)) &&
+    health.Digests is null && health.DigestNote.Length > 0 && health.Status.ContainsKey("Select_scan") &&
+    (Environment.GetEnvironmentVariable("DBCOWBOY_TEST_MYSQL_DIGEST_DISABLED") == "1"
+        ? !health.PerformanceSchema && health.DigestNote.Contains("performance_schema is off")
+        : health.PerformanceSchema && health.DigestNote.Contains("can't read")) &&
+    MySqlHealth.Report(health).Sections.Count == 7,
+    $"MySQL health notes or redundant indexes were wrong: {health.DigestNote} / {health.IndexNote} / {string.Join(", ", redundant)}");
+// Redundant indexes: a leading prefix is covered; uniqueness is kept; of two identical indexes the later name goes.
+MySqlHealth.IndexColumn Column(string index, bool unique, int position, string column) => new("s", "t", index, unique, position, column, 0, "BTREE");
+var rules = MySqlHealth.Redundant([Column("PRIMARY", true, 1, "a"), Column("PRIMARY", true, 2, "b"), Column("by_a", false, 1, "a"),
+    Column("unique_a", true, 1, "a"), Column("by_b", false, 1, "b"), Column("copy_b", false, 1, "b"), Column("by_ba", false, 1, "b"), Column("by_ba", false, 2, "a")]);
+Require(rules.Select(item => item.Redundant + ">" + item.Covering).OrderBy(item => item, StringComparer.Ordinal).SequenceEqual(
+        ["by_a>PRIMARY (a, b)", "by_b>by_ba (b, a)", "copy_b>by_ba (b, a)"]),
+    $"Redundant index rules were wrong: {string.Join(" / ", rules)}");
+var innodbStatus = string.Join('\n', "x", "------------------------", "LATEST DETECTED DEADLOCK", "------------------------",
+    "2026-11-30 10:00:00 0x1", "*** (1) TRANSACTION:", "------------", "TRANSACTIONS", "");
+Require(MySqlHealth.LatestDeadlock(innodbStatus) == "2026-11-30 10:00:00 0x1" + '\n' + "*** (1) TRANSACTION:" &&
+    MySqlHealth.LatestDeadlock("no deadlock here") == "", "The latest deadlock was not cut from InnoDB status.");
 // Server status: the version and connections, and at least this account's own running statement.
 var serverStatus = await session.ServerStatus(deadline.Token);
 Require(serverStatus.Facts.Any(fact => fact.Name == "Version" && fact.Value.Length > 0) &&
     serverStatus.Facts.Any(fact => fact.Name == "Connections") &&
     serverStatus.Activity.Columns.Contains("Statement") && serverStatus.Activity.Rows.Count >= 1,
     "MySQL or MariaDB server status or activity failed.");
-Console.WriteLine($"{expected} schema browsing, paging, generated columns, read-only SQL, query plans and server status passed.");
+Console.WriteLine($"{expected} schema browsing, paging, generated columns, read-only SQL, query plans, server status and health passed.");

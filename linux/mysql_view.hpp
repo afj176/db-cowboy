@@ -4,6 +4,7 @@
 #include "engine_query.hpp"
 #include "plan_steps.hpp"
 #include "server_window.hpp"
+#include "insight_window.hpp"
 #include "result_chart.hpp"
 #include "workspace_shortcut.hpp"
 #include "sql_language.hpp"
@@ -482,6 +483,32 @@ public:
         g_signal_connect_swapped(serverButton, "clicked", G_CALLBACK(+[](MySqlView* view) {
             if (!view->session) return;
             ServerWindow::open(GTK_WINDOW(view->window), "MySQL and MariaDB", [current = view->session](GCancellable* cancel) { return current->serverStatus(cancel); });
+        }), this);
+        // Health: statement digests, full scans, unused and redundant indexes, table I/O, lock waits and the latest
+        // deadlock, from the server's own instrumentation (README, MySQL and MariaDB health).
+        auto healthButton = gtk_button_new_with_label("Health");
+        gtk_widget_add_css_class(healthButton, "flat");
+        gtk_widget_set_tooltip_text(healthButton, "The slowest statements, full scans, unused and redundant indexes, lock waits and the latest deadlock");
+        gtk_box_append(GTK_BOX(schemaTools), healthButton);
+        g_signal_connect_swapped(healthButton, "clicked", G_CALLBACK(+[](MySqlView* view) {
+            if (!view->session) return;
+            auto reading = std::make_shared<MySqlHealth::Reading>();
+            InsightWindow::open(GTK_WINDOW(view->window), "MySQL and MariaDB health", "Health of this database",
+                [current = view->session, reading](GCancellable* cancel) {
+                    auto read = current->health(cancel);
+                    auto report = MySqlHealth::report(read);
+                    *reading = std::move(read);
+                    return report;
+                },
+                [view, reading](const std::shared_ptr<InsightWindow::State>& state, const std::string& key) {
+                    // A statement's bar copies its digest into the editor, with ? where its values were.
+                    const auto index = static_cast<size_t>(std::atoi(key.c_str()));
+                    if (!reading->digests || index >= reading->digests->size()) return;
+                    gtk_window_destroy(GTK_WINDOW(state->window));
+                    const auto& text = reading->digests->at(index).text;
+                    gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(view->editor)), text.c_str(), -1);
+                    set(view->notice, "Statement copied into the editor. Replace each ? with a value before running or explaining it.");
+                });
         }), this);
         gtk_box_append(GTK_BOX(explorer), schemaTools);
         sidebarRoot = explorer;

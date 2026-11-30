@@ -7,6 +7,8 @@ struct MySqlView: View {
     @State private var endpoint = ""
     @State private var objectSearch = ""
     @State private var editingConnection = false
+    /// The last health reading, so a click on a statement can copy it into the editor.
+    @State private var healthDigests: [MySqlHealth.Digest] = []
     @Binding private var session: MySqlWorkspace?
     @Binding private var overview: MySqlWorkspace.Overview?
     @Binding private var selected: String?
@@ -225,6 +227,21 @@ struct MySqlView: View {
                               title: relation?.name ?? sessionName ?? productName, type: headerBadge,
                               meta: relation == nil ? nil : "\(output.rows.count)\(output.truncated ? "+" : "") rows in this read") {
                 EngineServerButton(title: "MySQL and MariaDB", load: { [session] in try await Task.detached { try session.serverStatus() }.value })
+                InsightButton(label: "Health", systemImage: "stethoscope",
+                              help: "The slowest statements, full scans, unused and redundant indexes, lock waits and the latest deadlock",
+                              title: "Show the MySQL or MariaDB server's health", subtitle: "Health of this database",
+                              load: { [session] in
+                                  let reading = try await Task.detached { try session.health() }.value
+                                  await MainActor.run { healthDigests = reading.digests ?? [] }
+                                  return MySqlHealth.report(reading)
+                              },
+                              picked: { key in
+                                  // A statement's bar copies its digest into the editor, with ? where its values were.
+                                  guard let index = Int(key), healthDigests.indices.contains(index) else { return false }
+                                  sql = healthDigests[index].text
+                                  status = "Statement copied into the editor. Replace each ? with a value before running or explaining it."
+                                  return true
+                              })
                 EngineReadOnlyPill(engine: .mysql)
             }
             TrailViewBar {

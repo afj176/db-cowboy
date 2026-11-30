@@ -22,5 +22,7 @@ CREATE TABLE `lane``notes` (
   zone int NOT NULL, code int NOT NULL,
   CONSTRAINT lane_lookup FOREIGN KEY (zone, code) REFERENCES lanes (zone, code) ON UPDATE CASCADE ON DELETE RESTRICT
 ) ENGINE=InnoDB;
+-- Covered by the primary key (zone, code): the health view reports it as redundant.
+CREATE INDEX lanes_zone ON lanes (zone);
 CREATE USER 'cowboy_reader'@'%' IDENTIFIED BY 'cowboy-mysql-fixture';
 GRANT SELECT, SHOW VIEW ON cowboy_fixture.* TO 'cowboy_reader'@'%';

@@ -132,15 +132,44 @@ int runMySqlCheck() {
                         return row[0].find("outside_digest_probe") != std::string::npos;
                     }), "Statement digests lost normalization, timing metadata, or schema isolation.");
                 requireDigestError("cannot read statement digests");
+                // Health with statement and index statistics: the digest reader may read them, though not InnoDB status.
+                const auto healthy = MySqlWorkspace(digestAddress).health(nullptr);
+                const auto healthReport = MySqlHealth::report(healthy);
+                require(healthy.performanceSchema && healthy.digests && !healthy.digests->empty() &&
+                    std::ranges::any_of(*healthy.digests, [](const auto& digest) { return digest.text.find("shipments") != std::string::npos; }) &&
+                    std::ranges::none_of(*healthy.digests, [](const auto& digest) { return digest.text.find("outside_digest_probe") != std::string::npos; }) &&
+                    healthy.unused && healthy.tableIo && healthy.lockWaits && healthy.innodbNote.find("PROCESS") != std::string::npos &&
+                    healthReport.figure && healthReport.sections.at(0).table.rows.size() == healthy.digests->size(),
+                    "MySQL health with statement statistics failed.");
             } else if (g_strcmp0(g_getenv("DBCOWBOY_TEST_MYSQL_DIGEST_DISABLED"), "1") == 0) {
                 requireDigestError("Performance Schema is disabled");
             }
+            // Health: redundant indexes come from information_schema, so every account sees them; statement statistics
+            // need performance_schema (off on MariaDB by default) and a grant this account lacks.
+            const auto health = mysql.health(nullptr);
+            const auto covered = MySqlHealth::redundant(health.indexes.value_or(std::vector<MySqlHealth::IndexColumn>{}));
+            const bool disabled = g_strcmp0(g_getenv("DBCOWBOY_TEST_MYSQL_DIGEST_DISABLED"), "1") == 0;
+            require(std::ranges::any_of(covered, [](const auto& item) { return item.table == "lanes" && item.redundant == "lanes_zone" && item.covering.starts_with("PRIMARY"); }) &&
+                !health.digests && !health.digestNote.empty() && health.status.contains("select_scan") &&
+                (disabled ? !health.performanceSchema && health.digestNote.find("performance_schema is off") != std::string::npos
+                          : health.performanceSchema && health.digestNote.find("can't read") != std::string::npos) &&
+                MySqlHealth::report(health).sections.size() == 7, "MySQL health notes or redundant indexes were wrong.");
+            // Redundant indexes: a leading prefix is covered; uniqueness is kept; of two identical indexes the later name goes.
+            auto indexColumn = [](const char* index, bool unique, int position, const char* name) { return MySqlHealth::IndexColumn{"s", "t", index, unique, position, name, 0, "BTREE"}; };
+            const auto rules = MySqlHealth::redundant({indexColumn("PRIMARY", true, 1, "a"), indexColumn("PRIMARY", true, 2, "b"), indexColumn("by_a", false, 1, "a"),
+                indexColumn("unique_a", true, 1, "a"), indexColumn("by_b", false, 1, "b"), indexColumn("copy_b", false, 1, "b"), indexColumn("by_ba", false, 1, "b"), indexColumn("by_ba", false, 2, "a")});
+            std::vector<std::string> ruled;
+            for (const auto& item : rules) ruled.push_back(item.redundant + ">" + item.covering);
+            std::ranges::sort(ruled);
+            require(ruled == std::vector<std::string>{"by_a>PRIMARY (a, b)", "by_b>by_ba (b, a)", "copy_b>by_ba (b, a)"}, "Redundant index rules were wrong.");
+            require(MySqlHealth::latestDeadlock("x\n------------------------\nLATEST DETECTED DEADLOCK\n------------------------\n2026-11-30 10:00:00 0x1\n*** (1) TRANSACTION:\n------------\nTRANSACTIONS\n") ==
+                "2026-11-30 10:00:00 0x1\n*** (1) TRANSACTION:" && MySqlHealth::latestDeadlock("no deadlock here").empty(), "The latest deadlock was not cut from InnoDB status.");
             // Server status: the version and connections, and at least this account's own running statement.
             auto hasFact = [](const ServerOverview& overview, const char* name) { return std::ranges::any_of(overview.facts, [&](const auto& fact) { return fact.name == name && !fact.value.empty(); }); };
             const auto status = mysql.serverStatus(nullptr);
             require(hasFact(status, "Version") && hasFact(status, "Connections") && !status.activity.rows.empty() &&
                 std::ranges::find(status.activity.columns, "Statement") != status.activity.columns.end(), "MySQL or MariaDB server status failed.");
-            std::cout << expected << " schema browsing, paging, generated columns, read-only SQL, query plans and server status passed.\n";
+            std::cout << expected << " schema browsing, paging, generated columns, read-only SQL, query plans, server status and health passed.\n";
             return 0;
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';
