@@ -114,6 +114,15 @@ jobs:
           --health-interval 5s
           --health-timeout 4s
           --health-retries 12
+      atlas:
+        image: mongodb/mongodb-atlas-local:8.2
+        ports:
+          - 27017/tcp
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand({ping:1}).ok'"
+          --health-interval 5s
+          --health-timeout 4s
+          --health-retries 24
       redis:
         image: redis:8.0
         ports:
@@ -135,7 +144,7 @@ jobs:
           --health-timeout 5s
           --health-retries 18
       mariadb:
-        image: mariadb:11.4
+        image: mariadb:11.8
         env:
           MARIADB_ROOT_PASSWORD: cowboy-root-fixture
         ports:
@@ -180,6 +189,8 @@ jobs:
           PGPORT: ${{ job.services.postgres.ports[5432] }}
           MONGOPORT: ${{ job.services.mongo.ports[27017] }}
           MONGOCONTAINER: ${{ job.services.mongo.id }}
+          ATLASPORT: ${{ job.services.atlas.ports[27017] }}
+          ATLASCONTAINER: ${{ job.services.atlas.id }}
           REDISPORT: ${{ job.services.redis.ports[6379] }}
           REDISCONTAINER: ${{ job.services.redis.id }}
           MYSQLPORT: ${{ job.services.mysql.ports[3306] }}
@@ -193,7 +204,10 @@ jobs:
           tests=windows/tests
           docker cp .github/fixtures/mongo.js "$MONGOCONTAINER:/tmp/cowboy-mongo-fixture.js"
           docker exec "$MONGOCONTAINER" mongosh --quiet -u cowboy_root -p cowboy-root-fixture --authenticationDatabase admin /tmp/cowboy-mongo-fixture.js
+          docker cp .github/fixtures/mongo-search.js "$ATLASCONTAINER:/tmp/cowboy-mongo-search.js"
+          docker exec "$ATLASCONTAINER" mongosh --quiet /tmp/cowboy-mongo-search.js
           DBCOWBOY_MONGO_TEST_URI="mongodb://cowboy_reader:cowboy-mongo-fixture@127.0.0.1:$MONGOPORT/cowboy_mongo_fixture" \
+            DBCOWBOY_MONGO_SEARCH_URI="mongodb://cowboy_reader:cowboy-mongo-fixture@127.0.0.1:$ATLASPORT/cowboy_search?directConnection=true" \
             dotnet run --project $tests/DbCowboy.MongoChecks -c Release -p:RestoreLockedMode=true
           docker exec "$REDISCONTAINER" redis-cli CONFIG SET requirepass cowboy-redis-fixture-root
           docker cp .github/fixtures/redis.sh "$REDISCONTAINER:/tmp/cowboy-redis-fixture.sh"
@@ -208,6 +222,12 @@ jobs:
           docker exec -e MYSQL_PWD=cowboy-root-fixture "$MARIACONTAINER" mariadb -uroot -e 'source /tmp/cowboy-history.sql'
           docker cp .github/fixtures/mysql-digests.sql "$MYSQLCONTAINER:/tmp/cowboy-digests.sql"
           docker exec -e MYSQL_PWD=cowboy-root-fixture "$MYSQLCONTAINER" mysql -uroot -e 'source /tmp/cowboy-digests.sql'
+          docker cp .github/fixtures/mysql-search.sql "$MYSQLCONTAINER:/tmp/cowboy-search.sql"
+          docker cp .github/fixtures/mysql-search.sql "$MARIACONTAINER:/tmp/cowboy-search.sql"
+          docker cp .github/fixtures/mariadb-vectors.sql "$MARIACONTAINER:/tmp/cowboy-vectors.sql"
+          docker exec -e MYSQL_PWD=cowboy-root-fixture "$MYSQLCONTAINER" mysql -uroot -e 'source /tmp/cowboy-search.sql'
+          docker exec -e MYSQL_PWD=cowboy-root-fixture "$MARIACONTAINER" mariadb -uroot -e 'source /tmp/cowboy-search.sql'
+          docker exec -e MYSQL_PWD=cowboy-root-fixture "$MARIACONTAINER" mariadb -uroot -e 'source /tmp/cowboy-vectors.sql'
           (
             export DBCOWBOY_TEST_MYSQL_URI="mysql://cowboy_reader:cowboy-mysql-fixture@127.0.0.1:$MYSQLPORT/cowboy_fixture"
             export DBCOWBOY_TEST_MYSQL_DIGEST_URI="mysql://cowboy_digest_reader:cowboy-mysql-fixture@127.0.0.1:$MYSQLPORT/cowboy_fixture"
@@ -222,8 +242,27 @@ jobs:
           docker cp .github/fixtures/arango.js "$ARANGOCONTAINER:/tmp/cowboy-arango-fixture.js"
           docker exec "$ARANGOCONTAINER" arangosh --server.endpoint tcp://127.0.0.1:8529 --server.username root \
             --server.password cowboy-root-fixture --quiet --javascript.execute /tmp/cowboy-arango-fixture.js
+          docker cp .github/fixtures/arango-search.js "$ARANGOCONTAINER:/tmp/cowboy-arango-search.js"
+          docker exec "$ARANGOCONTAINER" arangosh --server.endpoint tcp://127.0.0.1:8529 --server.username root \
+            --server.password cowboy-root-fixture --quiet --javascript.execute /tmp/cowboy-arango-search.js
           DBCOWBOY_TEST_ARANGO_URI="http://cowboy_reader:cowboy-arango-fixture@127.0.0.1:$ARANGOPORT/cowboy_arango_fixture" \
             dotnet run --project $tests/DbCowboy.ArangoChecks -c Release
+          # Vector indexes need ArangoDB started with --vector-index, which a service container can't be given.
+          arangovec=$(docker run --detach --rm --publish 127.0.0.1::8529 -e ARANGO_ROOT_PASSWORD=cowboy-root-fixture arangodb:3.12 --vector-index)
+          for attempt in $(seq 1 60); do
+            if docker exec "$arangovec" arangosh --server.endpoint tcp://127.0.0.1:8529 --server.username root --server.password cowboy-root-fixture \
+              --quiet --javascript.execute-string 'print(db._version())' >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          for script in arango.js arango-search.js; do
+            docker cp ".github/fixtures/$script" "$arangovec:/tmp/$script"
+            docker exec "$arangovec" arangosh --server.endpoint tcp://127.0.0.1:8529 --server.username root \
+              --server.password cowboy-root-fixture --quiet --javascript.execute "/tmp/$script"
+          done
+          ARANGOVECPORT=$(docker port "$arangovec" 8529/tcp | head -n 1 | sed 's/.*://')
+          DBCOWBOY_TEST_ARANGO_URI="http://cowboy_reader:cowboy-arango-fixture@127.0.0.1:$ARANGOVECPORT/cowboy_arango_fixture" \
+            dotnet run --project $tests/DbCowboy.ArangoChecks -c Release
+          docker stop "$arangovec" >/dev/null
           export PGPASSWORD=cowboy-fixture
           psql -h 127.0.0.1 -p "$PGPORT" -U postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE dbcowboy_windows_fixture'
           DBCOWBOY_CHECK_CONNECTION="Host=127.0.0.1;Port=$PGPORT;Database=dbcowboy_windows_fixture;Username=postgres;Password=cowboy-fixture;SSL Mode=Disable" \
@@ -423,6 +462,15 @@ jobs:
           --health-interval 5s
           --health-timeout 4s
           --health-retries 12
+      atlas:
+        image: mongodb/mongodb-atlas-local:8.2
+        ports:
+          - 27017/tcp
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand({ping:1}).ok'"
+          --health-interval 5s
+          --health-timeout 4s
+          --health-retries 24
       redis:
         image: redis:8.0
         ports:
@@ -444,7 +492,7 @@ jobs:
           --health-timeout 5s
           --health-retries 18
       mariadb:
-        image: mariadb:11.4
+        image: mariadb:11.8
         env:
           MARIADB_ROOT_PASSWORD: cowboy-root-fixture
         ports:
@@ -487,6 +535,8 @@ jobs:
           PGCONTAINER: ${{ job.services.postgres.id }}
           MONGOPORT: ${{ job.services.mongo.ports[27017] }}
           MONGOCONTAINER: ${{ job.services.mongo.id }}
+          ATLASPORT: ${{ job.services.atlas.ports[27017] }}
+          ATLASCONTAINER: ${{ job.services.atlas.id }}
           REDISPORT: ${{ job.services.redis.ports[6379] }}
           REDISCONTAINER: ${{ job.services.redis.id }}
           MYSQLPORT: ${{ job.services.mysql.ports[3306] }}
@@ -502,8 +552,11 @@ jobs:
           cpack --config linux/artifacts/CPackConfig.cmake -B linux/artifacts
           docker cp .github/fixtures/mongo.js "$MONGOCONTAINER:/tmp/cowboy-mongo-fixture.js"
           docker exec "$MONGOCONTAINER" mongosh --quiet -u cowboy_root -p cowboy-root-fixture --authenticationDatabase admin /tmp/cowboy-mongo-fixture.js
+          docker cp .github/fixtures/mongo-search.js "$ATLASCONTAINER:/tmp/cowboy-mongo-search.js"
+          docker exec "$ATLASCONTAINER" mongosh --quiet /tmp/cowboy-mongo-search.js
           export DBCOWBOY_TEST_MONGO_URI="mongodb://cowboy_reader:cowboy-mongo-fixture@127.0.0.1:$MONGOPORT/cowboy_mongo_fixture"
-          linux/artifacts/dbcowboy --check-mongo
+          DBCOWBOY_MONGO_SEARCH_URI="mongodb://cowboy_reader:cowboy-mongo-fixture@127.0.0.1:$ATLASPORT/cowboy_search?directConnection=true" \
+            linux/artifacts/dbcowboy --check-mongo
           docker exec "$REDISCONTAINER" redis-cli CONFIG SET requirepass cowboy-redis-fixture-root
           docker cp .github/fixtures/redis.sh "$REDISCONTAINER:/tmp/cowboy-redis-fixture.sh"
           docker exec "$REDISCONTAINER" sh /tmp/cowboy-redis-fixture.sh
@@ -526,6 +579,12 @@ jobs:
           docker exec -e MYSQL_PWD=cowboy-root-fixture "$MARIACONTAINER" mariadb -uroot -e 'source /tmp/cowboy-history.sql'
           docker cp .github/fixtures/mysql-digests.sql "$MYSQLCONTAINER:/tmp/cowboy-digests.sql"
           docker exec -e MYSQL_PWD=cowboy-root-fixture "$MYSQLCONTAINER" mysql -uroot -e 'source /tmp/cowboy-digests.sql'
+          docker cp .github/fixtures/mysql-search.sql "$MYSQLCONTAINER:/tmp/cowboy-search.sql"
+          docker cp .github/fixtures/mysql-search.sql "$MARIACONTAINER:/tmp/cowboy-search.sql"
+          docker cp .github/fixtures/mariadb-vectors.sql "$MARIACONTAINER:/tmp/cowboy-vectors.sql"
+          docker exec -e MYSQL_PWD=cowboy-root-fixture "$MYSQLCONTAINER" mysql -uroot -e 'source /tmp/cowboy-search.sql'
+          docker exec -e MYSQL_PWD=cowboy-root-fixture "$MARIACONTAINER" mariadb -uroot -e 'source /tmp/cowboy-search.sql'
+          docker exec -e MYSQL_PWD=cowboy-root-fixture "$MARIACONTAINER" mariadb -uroot -e 'source /tmp/cowboy-vectors.sql'
           (
             export DBCOWBOY_TEST_MYSQL_URI="mysql://cowboy_reader:cowboy-mysql-fixture@127.0.0.1:$MYSQLPORT/cowboy_fixture"
             export DBCOWBOY_TEST_MYSQL_DIGEST_URI="mysql://cowboy_digest_reader:cowboy-mysql-fixture@127.0.0.1:$MYSQLPORT/cowboy_fixture"
@@ -540,8 +599,27 @@ jobs:
           docker cp .github/fixtures/arango.js "$ARANGOCONTAINER:/tmp/cowboy-arango-fixture.js"
           docker exec "$ARANGOCONTAINER" arangosh --server.endpoint tcp://127.0.0.1:8529 --server.username root \
             --server.password cowboy-root-fixture --quiet --javascript.execute /tmp/cowboy-arango-fixture.js
+          docker cp .github/fixtures/arango-search.js "$ARANGOCONTAINER:/tmp/cowboy-arango-search.js"
+          docker exec "$ARANGOCONTAINER" arangosh --server.endpoint tcp://127.0.0.1:8529 --server.username root \
+            --server.password cowboy-root-fixture --quiet --javascript.execute /tmp/cowboy-arango-search.js
           export DBCOWBOY_TEST_ARANGO_URI="http://cowboy_reader:cowboy-arango-fixture@127.0.0.1:$ARANGOPORT/cowboy_arango_fixture"
           linux/artifacts/dbcowboy --check-arango
+          # Vector indexes need ArangoDB started with --vector-index, which a service container can't be given.
+          arangovec=$(docker run --detach --rm --publish 127.0.0.1::8529 -e ARANGO_ROOT_PASSWORD=cowboy-root-fixture arangodb:3.12 --vector-index)
+          for attempt in $(seq 1 60); do
+            if docker exec "$arangovec" arangosh --server.endpoint tcp://127.0.0.1:8529 --server.username root --server.password cowboy-root-fixture \
+              --quiet --javascript.execute-string 'print(db._version())' >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          for script in arango.js arango-search.js; do
+            docker cp ".github/fixtures/$script" "$arangovec:/tmp/$script"
+            docker exec "$arangovec" arangosh --server.endpoint tcp://127.0.0.1:8529 --server.username root \
+              --server.password cowboy-root-fixture --quiet --javascript.execute "/tmp/$script"
+          done
+          ARANGOVECPORT=$(docker port "$arangovec" 8529/tcp | head -n 1 | sed 's/.*://')
+          DBCOWBOY_TEST_ARANGO_URI="http://cowboy_reader:cowboy-arango-fixture@127.0.0.1:$ARANGOVECPORT/cowboy_arango_fixture" \
+            linux/artifacts/dbcowboy --check-arango
+          docker stop "$arangovec" >/dev/null
           export DBCOWBOY_TEST_URL="postgresql://postgres:cowboy-fixture@127.0.0.1:$PGPORT/postgres?sslmode=disable"
           export DBCOWBOY_TEST_PROFILE_PASSWORD=cowboy-fixture
           export DBCOWBOY_TEST_VECTOR=1

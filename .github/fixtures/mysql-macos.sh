@@ -47,6 +47,8 @@ check_server() {
     sleep 1
   done
   "$prefix/bin/$client" --no-defaults --protocol=socket --socket="$socket" -uroot <"$root/.github/fixtures/mysql.sql"
+  # The FULLTEXT search fixture; Homebrew's MariaDB 11.4 has no vectors, so the check expects the note about 11.7.
+  "$prefix/bin/$client" --no-defaults --protocol=socket --socket="$socket" -uroot <"$root/.github/fixtures/mysql-search.sql"
   local reader="$scheme://cowboy_reader:cowboy-mysql-fixture@127.0.0.1:$port/cowboy_fixture"
   if [[ "$scheme" == mysql ]]; then
     "$prefix/bin/$client" --no-defaults --protocol=socket --socket="$socket" -uroot <"$root/.github/fixtures/mysql-digests.sql"
