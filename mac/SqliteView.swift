@@ -185,7 +185,7 @@ struct SqliteView: View {
                               help: "A treemap of every table and index by the pages it uses, and the free pages a VACUUM would give back",
                               title: "Show where the space in this SQLite file goes",
                               subtitle: "\(session.file.lastPathComponent) · where the space goes",
-                              load: { try await Task.detached { try session.space() }.value },
+                              load: { SqliteSpace.report(try await Task.detached { try session.space() }.value) },
                               picked: { table in
                                   // A table's tile opens that table.
                                   guard overview?.objects.contains(where: { $0.id == table }) == true else { return false }
