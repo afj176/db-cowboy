@@ -2,6 +2,8 @@
 
 #include "engine_page.hpp"
 #include "engine_query.hpp"
+#include "plan_steps.hpp"
+#include "result_chart.hpp"
 #include "workspace_shortcut.hpp"
 #include "sql_language.hpp"
 
@@ -18,7 +20,7 @@ class MySqlView : public EnginePage {
     std::unique_ptr<EngineQueryLibrary> queries;
     GtkWidget *comparisonPanel{}, *pairPicker{}, *comparisonNote{}, *comparisonTable{};
     GtkWidget *connect{}, *disconnect{}, *refresh{}, *rows{}, *columns{}, *history{}, *run{}, *plan{}, *digests{}, *previous{}, *next{}, *copy{}, *cancel{};
-    GtkWidget *exportCsv{}, *exportJson{};
+    GtkWidget *exportCsv{}, *exportJson{}, *chart{};
     GtkWidget *indexes{}, *foreignKeys{};
     std::unique_ptr<GCancellable, decltype(&g_object_unref)> operation{nullptr, g_object_unref};
     std::shared_ptr<const MySqlWorkspace> session;
@@ -87,6 +89,7 @@ class MySqlView : public EnginePage {
         gtk_widget_set_sensitive(previous, idle && selected && paging && page > 0);
         gtk_widget_set_sensitive(next, idle && selected && paging && result.truncated);
         for (auto button : {copy, exportCsv, exportJson}) gtk_widget_set_sensitive(button, idle && !result.columns.empty());
+        gtk_widget_set_sensitive(chart, idle && !result.rows.empty());
         gtk_widget_set_visible(cancel, !idle);
     }
 
@@ -249,6 +252,15 @@ class MySqlView : public EnginePage {
             if (!explain && queries) queries->record(source, "", data->rows.size(), (g_get_monotonic_time() - started) / 1000);
             showResult(std::move(*data), explain ? "Query plan" : "Query results");
             set(notice, std::to_string(result.rows.size()) + " rows" + (result.truncated ? " · Preview limited" : ""));
+            if (explain && !result.rows.empty() && !result.rows.front().empty()) {
+                const auto steps = PlanSteps::mySql(result.rows.front().front());
+                if (!steps.empty()) {
+                    if (auto previous = gtk_widget_get_first_child(table)) gtk_box_remove(GTK_BOX(table), previous);
+                    gtk_box_append(GTK_BOX(table), PlanSteps::widget(steps, PlanSteps::summary(steps)));
+                    const bool scans = std::ranges::any_of(steps, &PlanStep::fullScan);
+                    set(notice, "Plan with " + std::to_string(steps.size()) + " steps" + (scans ? " · includes a full table scan" : ""));
+                }
+            }
         });
     }
 
@@ -511,6 +523,11 @@ public:
         }));
         exportCsv = button(paging, "Export CSV", G_CALLBACK(+[](MySqlView* view) { view->exportResults(false); }));
         exportJson = button(paging, "Export JSON", G_CALLBACK(+[](MySqlView* view) { view->exportResults(true); }));
+        chart = button(paging, "Chart", G_CALLBACK(+[](MySqlView* view) {
+            ResultChart::open(GTK_WINDOW(view->window), view->gridOptions.projected(view->result));
+        }));
+        gtk_widget_set_tooltip_text(chart, "Chart the rows on this page: bar, line, area, scatter, donut or a single number");
+        gtk_widget_add_css_class(chart, "tool");
         for (auto tool : {previous, next, copy, exportCsv, exportJson}) gtk_widget_add_css_class(tool, "tool");
         gtk_box_append(GTK_BOX(desk), paging);
         table = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);

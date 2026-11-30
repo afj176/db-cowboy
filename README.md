@@ -26,8 +26,8 @@ or query in its own tab, and an inspector for the row or document you picked. Ne
 | **PostgreSQL** | Browse and filter rows, columns, indexes, foreign keys and a relationship diagram. Write SQL in tabs with completion, formatting, history, saved queries, estimated plans and charts. Stage row edits and apply them in one reviewed transaction. Install and manage extensions, and explore pgvector embeddings in Vector Lab. |
 | **MongoDB** | Browse collections and views, filter with Extended JSON, page through documents, preview aggregation pipelines stage by stage, and inspect typed BSON, indexes and validation rules. |
 | **Redis** | Scan keys grouped by prefix and inspect hashes, lists, sets, sorted sets, streams and strings, with TTL and type. Standalone servers. |
-| **SQLite** | Open a local file, browse tables and views, run read-only SQL and query plans, and check file integrity. |
-| **MySQL and MariaDB** | Browse tables and views, run read-only SQL, view JSON query plans, indexes and foreign keys, MySQL statement digests and MariaDB row history. |
+| **SQLite** | Open a local file, browse tables and views, run read-only SQL, see query plans drawn as steps with full scans marked, and check file integrity. |
+| **MySQL and MariaDB** | Browse tables and views, run read-only SQL, see query plans drawn as steps with full table scans marked, view indexes and foreign keys, MySQL statement digests and MariaDB row history. |
 | **ArangoDB** | Browse document and edge collections, filter by field, inspect named graphs and follow edges to their documents. Write AQL with bind parameters and recent queries, and see each plan as readable steps that point out full collection scans. ArangoDB parses every query first, and one that would change data is refused. |
 | **Cassandra and ScyllaDB** | Browse keyspaces and tables with partition and clustering keys, TTL and indexes, and page through CQL `SELECT` results. |
 
@@ -43,7 +43,8 @@ Across every database:
   for you to trust it before sending a password or key. Keys already in your own `known_hosts` are trusted.
 - **Verified TLS** for remote servers, with your own CA, client certificate and key where you need them.
 - **Command search** (Ctrl K, ⌘K on macOS) for actions, tables, connections and saved queries.
-- **Export** SQL and CQL results as CSV or JSON, and PostgreSQL charts as PNG or SVG.
+- **Charts** of any SQL or CQL result: bar, line, area, scatter, donut or a single number, exported as PNG or SVG.
+- **Export** SQL and CQL results as CSV or JSON.
 - **Light and dark** appearance that follows your system.
 
 <table>

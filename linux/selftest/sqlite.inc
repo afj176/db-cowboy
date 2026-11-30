@@ -79,6 +79,13 @@ int runSqliteCheck() {
             require(read.rows.size() == 1 && read.rows[0][1] == "Shipment 2" && read.columns[0] == read.columns[1],
                 "SQLite read query failed.");
             require(sqlite.query("SELECT * FROM outbound WHERE id = 9", true, nullptr).rows.size() == 1, "SQLite query plan failed.");
+            // The drawn plan: a rowid read is a lookup; a filter on an unindexed column scans the table and sorts.
+            const auto lookupSteps = PlanSteps::sqlite(sqlite.query("SELECT * FROM outbound WHERE id = 9", true, nullptr));
+            const auto scanSteps = PlanSteps::sqlite(sqlite.query("SELECT id FROM \"ship\"\"ments\" WHERE packet IS NULL ORDER BY copy", true, nullptr));
+            require(lookupSteps.size() == 1 && lookupSteps[0].label == "Index lookup" &&
+                std::ranges::any_of(scanSteps, [](const auto& step) { return step.label == "Full table scan" && step.fullScan; }) &&
+                std::ranges::any_of(scanSteps, [](const auto& step) { return step.label == "Sort with a temporary b-tree"; }),
+                "SQLite plan steps were wrong.");
             for (const auto text : {"DELETE FROM \"ship\"\"ments\"", "ATTACH ':memory:' AS other", "SELECT load_extension('disabled')",
                 "PRAGMA query_only=OFF", "PRAGMA main.integrity_check", "SELECT 1; SELECT 2"}) {
                 try { sqlite.query(text, false, nullptr); }

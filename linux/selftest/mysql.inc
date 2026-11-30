@@ -102,6 +102,17 @@ int runMySqlCheck() {
             require(result.rows.size() == 1 && result.rows[0][1] == "Shipment 2" && result.columns[0] == result.columns[1] &&
                 plan.rows.size() == 1 && plan.rows[0][0].find("query_block") != std::string::npos,
                 "MySQL read-only SQL or JSON plans failed.");
+            // The drawn plan: a primary-key read is a lookup; a filter on an unindexed column scans the whole table.
+            const auto lookupSteps = PlanSteps::mySql(plan.rows[0][0]);
+            const auto scanSteps = PlanSteps::mySql(mysql.query("SELECT id FROM shipments WHERE note_copy = 'Shipment 2 copy'", true, nullptr).rows[0][0]);
+            require(!lookupSteps.empty() && lookupSteps.front().label.starts_with("Query block") &&
+                std::ranges::none_of(lookupSteps, &PlanStep::fullScan) &&
+                std::ranges::any_of(scanSteps, [](const auto& step) { return step.fullScan && step.detail.starts_with("shipments"); }),
+                "MySQL or MariaDB plan steps were wrong.");
+            const auto joined = PlanSteps::mySql(R"({"query_block":{"select_id":1,"nested_loop":[{"table":{"table_name":"a","access_type":"ALL","rows":12}},{"table":{"table_name":"b","access_type":"eq_ref","key":"PRIMARY","rows":1}}]}})");
+            require(joined.size() == 4 && joined[1].label == "Nested loop join" && joined[2].fullScan && joined[2].rows == 12.0 &&
+                joined[3].label == "Index lookup" && joined[3].detail == "b · key PRIMARY" && joined[3].depth == 2 &&
+                PlanSteps::summary(joined).front() == "Full scans: a.", "A recorded MySQL join plan was not read as steps.");
             const auto requireDigestError = [&](std::string_view expectedError) {
                 try { mysql.statementDigests(nullptr); }
                 catch (const std::runtime_error& error) {

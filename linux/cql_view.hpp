@@ -2,6 +2,8 @@
 
 #include "engine_page.hpp"
 #include "engine_query.hpp"
+#include "plan_steps.hpp"
+#include "result_chart.hpp"
 #include "workspace_shortcut.hpp"
 #include "sql_language.hpp"
 
@@ -18,7 +20,7 @@ class CqlView : public EnginePage {
     GApplication* app;
     GtkWidget *address, *status, *title, *connectButton, *disconnect, *picker, *refresh, *read, *structure;
     GtkWidget *indexes;
-    GtkWidget *run, *previous, *next, *cancel, *copy, *exportCsv, *exportJson, *editor, *grid, *resultTitle;
+    GtkWidget *run, *previous, *next, *cancel, *copy, *exportCsv, *exportJson, *editor, *grid, *resultTitle, *chart{};
     std::unique_ptr<EngineQueryLibrary> queries;
     GCancellable* operation = nullptr;
     std::shared_ptr<const CqlWorkspace> session;
@@ -70,6 +72,7 @@ class CqlView : public EnginePage {
         gtk_widget_set_sensitive(previous, canPage && !previousStarts.empty());
         gtk_widget_set_sensitive(next, canPage && !results.next.empty());
         for (auto widget : {copy, exportCsv, exportJson}) gtk_widget_set_sensitive(widget, idle && !results.rows.columns.empty());
+        if (chart) gtk_widget_set_sensitive(chart, idle && !results.rows.rows.empty());
         gtk_widget_set_visible(cancel, !idle);
     }
     void work(const char* name, std::function<void(GCancellable*)> runJob, std::function<void()> show) {
@@ -423,6 +426,11 @@ public:
         }), this);
         exportCsv = button(tools, "Export CSV", G_CALLBACK(+[](CqlView* self) { self->exportResults(false); }), this);
         exportJson = button(tools, "Export JSON", G_CALLBACK(+[](CqlView* self) { self->exportResults(true); }), this);
+        chart = button(tools, "Chart", G_CALLBACK(+[](CqlView* self) {
+            ResultChart::open(GTK_WINDOW(gtk_widget_get_root(self->grid)), self->gridOptions.projected(self->results.rows));
+        }), this);
+        gtk_widget_set_tooltip_text(chart, "Chart the rows on this page: bar, line, area, scatter, donut or a single number");
+        gtk_widget_add_css_class(chart, "tool");
         cancel = button(tools, "Cancel", G_CALLBACK(+[](CqlView* self) { g_cancellable_cancel(self->operation); }), this);
         for (auto tool : {previous, next, copy, exportCsv, exportJson, cancel}) gtk_widget_add_css_class(tool, "tool");
         cancelButton = cancel;

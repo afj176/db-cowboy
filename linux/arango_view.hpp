@@ -2,6 +2,8 @@
 
 #include "engine_page.hpp"
 #include "engine_query.hpp"
+#include "plan_steps.hpp"
+#include "result_chart.hpp"
 #include "workspace_shortcut.hpp"
 
 #include "arango_workspace.hpp"
@@ -135,62 +137,18 @@ class ArangoView : public EnginePage {
 
     void showPlan(const ArangoWorkspace::AqlPlan& plan) {
         while (auto child = gtk_widget_get_first_child(planList)) gtk_box_remove(GTK_BOX(planList), child);
-        auto title = capsLabel("Execution plan · steps in the order the server runs them");
-        gtk_box_append(GTK_BOX(planList), title);
-        for (const auto& step : plan.steps) {
-            auto row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-            gtk_widget_set_margin_start(row, 12 + step.depth * 20);
-            gtk_widget_set_margin_top(row, 6);
-            gtk_widget_set_margin_bottom(row, 6);
-            auto labels = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
-            gtk_widget_set_hexpand(labels, true);
-            auto name = caption(step.label);
-            gtk_widget_add_css_class(name, "heading");
-            if (step.fullScan) gtk_widget_add_css_class(name, "accent");
-            gtk_box_append(GTK_BOX(labels), name);
-            if (!step.detail.empty()) {
-                auto detail = caption(step.detail);
-                gtk_widget_add_css_class(detail, "dim-label");
-                gtk_box_append(GTK_BOX(labels), detail);
-            }
-            if (step.fullScan) {
-                auto advice = caption("Reads every document. An index on the filtered fields would avoid this.");
-                gtk_widget_add_css_class(advice, "dim-label");
-                gtk_box_append(GTK_BOX(labels), advice);
-            }
-            gtk_box_append(GTK_BOX(row), labels);
-            auto items = caption(std::to_string(static_cast<int64_t>(std::llround(step.items))) + " items");
-            std::unique_ptr<char, decltype(&g_free)> costText(g_strdup_printf("cost %.1f", step.cost), g_free);
-            auto cost = caption(costText.get());
-            for (auto label : {items, cost}) {
-                gtk_widget_add_css_class(label, "dim-label");
-                gtk_widget_set_size_request(label, 100, -1);
-                gtk_label_set_xalign(GTK_LABEL(label), 1);
-                gtk_box_append(GTK_BOX(row), label);
-            }
-            const auto accessName = step.label + (step.detail.empty() ? "" : ", " + step.detail);
-            gtk_accessible_update_property(GTK_ACCESSIBLE(row), GTK_ACCESSIBLE_PROPERTY_LABEL, accessName.c_str(), -1);
-            gtk_box_append(GTK_BOX(planList), row);
-            gtk_box_append(GTK_BOX(planList), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
-        }
-        std::unique_ptr<char, decltype(&g_free)> total(g_strdup_printf("Estimated cost %.1f", plan.cost), g_free);
-        std::vector<std::string> facts{total.get()};
+        std::vector<PlanStep> steps;
+        for (const auto& step : plan.steps) steps.push_back({step.depth, step.label, step.detail, step.items, step.cost, step.fullScan, ""});
         auto join = [](const std::vector<std::string>& items) {
             std::string text;
             for (const auto& item : items) text += (text.empty() ? "" : ", ") + item;
             return text;
         };
-        facts.push_back(plan.indexes.empty() ? "No index is used." : "Indexes used: " + join(plan.indexes));
-        facts.push_back(plan.rules.empty() ? "No optimizer rules applied." : "Optimizer rules: " + join(plan.rules));
+        std::unique_ptr<char, decltype(&g_free)> total(g_strdup_printf("Estimated cost %.1f", plan.cost), g_free);
+        std::vector<std::string> facts{total.get(), plan.indexes.empty() ? "No index is used." : "Indexes used: " + join(plan.indexes),
+                                       plan.rules.empty() ? "No optimizer rules applied." : "Optimizer rules: " + join(plan.rules)};
         for (const auto& warning : plan.warnings) facts.push_back("Warning: " + warning);
-        gtk_box_append(GTK_BOX(planList), capsLabel("Summary"));
-        for (const auto& fact : facts) {
-            auto label = caption(fact);
-            gtk_label_set_wrap(GTK_LABEL(label), true);
-            gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_NONE);
-            gtk_widget_add_css_class(label, "dim-label");
-            gtk_box_append(GTK_BOX(planList), label);
-        }
+        gtk_box_append(GTK_BOX(planList), PlanSteps::widget(steps, facts, "items"));
         gtk_widget_set_visible(resultSplit, false);
         gtk_widget_set_visible(planScroll, true);
     }

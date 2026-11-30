@@ -2,6 +2,8 @@
 
 #include "engine_page.hpp"
 #include "engine_query.hpp"
+#include "plan_steps.hpp"
+#include "result_chart.hpp"
 #include "workspace_shortcut.hpp"
 
 #include "sqlite_workspace.hpp"
@@ -20,7 +22,7 @@ class SqliteView : public EnginePage {
     std::unique_ptr<EngineQueryLibrary> queries;
     GtkWidget *choose{}, *close{}, *refresh{}, *browse{}, *columns{}, *definition{}, *previous{}, *next{};
     GtkWidget *indexes{}, *foreignKeys{};
-    GtkWidget *runQuery{}, *plan{}, *integrity{}, *cancel{}, *exportCsv{}, *exportJson{};
+    GtkWidget *runQuery{}, *plan{}, *integrity{}, *cancel{}, *exportCsv{}, *exportJson{}, *chart{};
     std::unique_ptr<GCancellable, decltype(&g_object_unref)> operation{nullptr, g_object_unref};
     std::shared_ptr<const SqliteWorkspace> session;
     std::vector<SqliteWorkspace::Relation> relations;
@@ -76,6 +78,7 @@ class SqliteView : public EnginePage {
         gtk_widget_set_sensitive(previous, idle && paging && page > 0);
         gtk_widget_set_sensitive(next, idle && paging && output.truncated);
         for (auto button : {exportCsv, exportJson}) gtk_widget_set_sensitive(button, idle && !output.columns.empty());
+        gtk_widget_set_sensitive(chart, idle && !output.rows.empty());
         gtk_widget_set_visible(cancel, !idle);
     }
 
@@ -187,6 +190,15 @@ class SqliteView : public EnginePage {
                 if (!explain && queries) queries->record(source, "", data->rows.size(), (g_get_monotonic_time() - started) / 1000);
                 showRows(std::move(*data), explain ? "SQLite query plan" : "SQLite query results");
                 set(status, std::to_string(output.rows.size()) + " rows" + (output.truncated ? " · Preview limited" : ""));
+                if (explain) {
+                    const auto steps = PlanSteps::sqlite(output);
+                    if (!steps.empty()) {
+                        if (auto previous = gtk_widget_get_first_child(grid)) gtk_box_remove(GTK_BOX(grid), previous);
+                        gtk_box_append(GTK_BOX(grid), PlanSteps::widget(steps, PlanSteps::summary(steps)));
+                        const bool scans = std::ranges::any_of(steps, &PlanStep::fullScan);
+                        set(status, "Plan with " + std::to_string(steps.size()) + " steps" + (scans ? " · includes a full table scan" : ""));
+                    }
+                }
             });
     }
 
@@ -503,6 +515,11 @@ public:
         next = button(execution, "Next page", G_CALLBACK(+[](SqliteView* view) { view->read(view->page + 1, false); }));
         exportCsv = button(execution, "Export CSV", G_CALLBACK(+[](SqliteView* view) { view->exportResults(false); }));
         exportJson = button(execution, "Export JSON", G_CALLBACK(+[](SqliteView* view) { view->exportResults(true); }));
+        chart = button(execution, "Chart", G_CALLBACK(+[](SqliteView* view) {
+            ResultChart::open(GTK_WINDOW(view->window), view->gridOptions.projected(view->output));
+        }));
+        gtk_widget_set_tooltip_text(chart, "Chart the rows on this page: bar, line, area, scatter, donut or a single number");
+        gtk_widget_add_css_class(chart, "tool");
         for (auto tool : {previous, next, exportCsv, exportJson}) gtk_widget_add_css_class(tool, "tool");
         gtk_box_append(GTK_BOX(root), execution);
         grid = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
