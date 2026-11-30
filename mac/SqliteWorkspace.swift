@@ -324,6 +324,27 @@ struct SqliteWorkspace: Sendable {
         return measure
     }
 
+    /// The build's features, the file's settings and virtual tables, and the quick and foreign-key checks (README,
+    /// SQLite capabilities).
+    func capabilities() throws -> SqliteCapabilities.Reading {
+        let connection = try openConnection()
+        connection.deadline = ContinuousClock.now.advanced(by: .seconds(60))
+        var reading = SqliteCapabilities.Reading()
+        reading.version = String(cString: sqlite3_libversion())
+        reading.options = try connection.read("PRAGMA compile_options", limit: 1000).rows.map { $0[0] }
+        for name in SqliteCapabilities.settingNames {
+            reading.settings[name] = try connection.read("PRAGMA main.\(name)", limit: 1).rows.first?.first ?? ""
+        }
+        reading.virtualTables = try connection.read(
+            "SELECT name, sql FROM main.sqlite_schema WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%' ORDER BY name",
+            limit: 10_000, textLimit: .max).rows.map { SqliteCapabilities.VirtualTable(name: $0[0], module: SqliteCapabilities.moduleOf($0[1])) }
+        reading.quickCheck = try connection.read("PRAGMA main.quick_check(20)", limit: 20).rows.map { $0[0] }
+        reading.foreignKeyProblems = try connection.read("PRAGMA main.foreign_key_check", limit: 200).rows.map {
+            SqliteCapabilities.Problem(table: $0[0], row: $0[1], parent: $0[2], key: $0[3])
+        }
+        return reading
+    }
+
     func checkIntegrity() throws -> QueryResult {
         let result = try openConnection().read("PRAGMA main.integrity_check(21)", limit: 20)
         guard !result.rows.isEmpty else { throw Failure("SQLite returned no integrity result.") }
@@ -380,6 +401,19 @@ struct SqliteWorkspace: Sendable {
               spaceReport.figure?.marks.contains(where: { $0.kind == "Rect" && $0.role == "accent" }) == true,
               spaceReport.caption.contains("VACUUM"), spaceReport.sections.first?.table.rows.count == measured.items.count else {
             throw Failure("The SQLite page walk disagreed with dbstat, or the space report was incomplete.")
+        }
+        // Capabilities: the build's features, the file's settings, and clean quick and foreign-key checks.
+        let capable = try session.capabilities()
+        let capableReport = SqliteCapabilities.report(capable, file: "fixture.db")
+        // The system SQLite's options vary by macOS release, so FTS5 is checked for agreement rather than presence.
+        guard !capable.version.isEmpty, capable.settings["journal_mode"] == "delete",
+              capable.settings["encoding"] == "UTF-8", capable.virtualTables.isEmpty, capable.quickCheck == ["ok"], capable.foreignKeyProblems.isEmpty,
+              SqliteCapabilities.has(capable, SqliteCapabilities.features[2]),
+              capableReport.figure?.marks.filter({ $0.kind == "Rect" }).count == SqliteCapabilities.features.count,
+              SqliteCapabilities.moduleOf("CREATE VIRTUAL TABLE docs USING FTS5(body)") == "fts5",
+              (SqliteCapabilities.readable(capable, "fts5") == "Yes") == capable.options.contains("ENABLE_FTS5"),
+              SqliteCapabilities.readable(capable, "vec0").hasPrefix("Needs") else {
+            throw Failure("SQLite capabilities were read wrongly.")
         }
         let healthy = try session.checkIntegrity()
         guard !healthy.truncated, healthy.rows == [["ok"]] else { throw Failure("SQLite did not report a healthy file.") }

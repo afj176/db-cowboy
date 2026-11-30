@@ -229,6 +229,32 @@ internal sealed class SqliteWorkspace
             new FileInfo(FilePath).Length, measured, items, reason);
     });
 
+    /// <summary>The build's features, the file's settings and virtual tables, and the quick and foreign-key checks (README, SQLite capabilities).</summary>
+    public SqliteCapabilities.Reading Capabilities(CancellationToken token) => Read(token, database =>
+    {
+        var reading = new SqliteCapabilities.Reading { Version = database.ServerVersion };
+        using (var command = Command(database, "PRAGMA compile_options"))
+        using (var rows = command.ExecuteReader())
+            while (rows.Read()) reading.Options.Add(rows.GetString(0));
+        foreach (var name in SqliteCapabilities.SettingNames)
+        {
+            using var command = Command(database, $"PRAGMA main.{name}");
+            reading.Settings[name] = Convert.ToString(command.ExecuteScalar(), CultureInfo.InvariantCulture) ?? "";
+        }
+        using (var command = Command(database, "SELECT name, sql FROM main.sqlite_schema WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%' ORDER BY name"))
+        using (var rows = command.ExecuteReader())
+            while (rows.Read()) reading.VirtualTables.Add(new(rows.GetString(0), SqliteCapabilities.ModuleOf(rows.GetString(1))));
+        using (var command = Command(database, "PRAGMA main.quick_check(20)"))
+        using (var rows = command.ExecuteReader())
+            while (rows.Read()) reading.QuickCheck.Add(rows.GetString(0));
+        using (var command = Command(database, "PRAGMA main.foreign_key_check"))
+        using (var rows = command.ExecuteReader())
+            while (rows.Read() && reading.ForeignKeyProblems.Count < 200)
+                reading.ForeignKeyProblems.Add((rows.GetString(0), rows.IsDBNull(1) ? "" : Convert.ToString(rows.GetValue(1), CultureInfo.InvariantCulture) ?? "",
+                    rows.GetString(2), Convert.ToString(rows.GetValue(3), CultureInfo.InvariantCulture) ?? ""));
+        return reading;
+    });
+
     public Result Query(string sql, bool explain, CancellationToken token) => Read(token, database =>
     {
         if (string.IsNullOrWhiteSpace(sql) || sql.Contains('\0'))

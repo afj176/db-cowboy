@@ -23,7 +23,7 @@ class SqliteView : public EnginePage {
     std::unique_ptr<EngineQueryLibrary> queries;
     GtkWidget *choose{}, *close{}, *refresh{}, *browse{}, *columns{}, *definition{}, *previous{}, *next{};
     GtkWidget *indexes{}, *foreignKeys{};
-    GtkWidget *runQuery{}, *plan{}, *integrity{}, *space{}, *cancel{}, *exportCsv{}, *exportJson{}, *chart{};
+    GtkWidget *runQuery{}, *plan{}, *integrity{}, *space{}, *capabilities{}, *cancel{}, *exportCsv{}, *exportJson{}, *chart{};
     std::unique_ptr<GCancellable, decltype(&g_object_unref)> operation{nullptr, g_object_unref};
     std::shared_ptr<const SqliteWorkspace> session;
     std::vector<SqliteWorkspace::Relation> relations;
@@ -70,7 +70,7 @@ class SqliteView : public EnginePage {
     void controls() const {
         const bool idle = !operation, loaded = session != nullptr, relation = selected() != nullptr;
         gtk_widget_set_sensitive(choose, idle);
-        for (auto widget : {close, refresh, relationList, editor, integrity, space}) gtk_widget_set_sensitive(widget, idle && loaded);
+        for (auto widget : {close, refresh, relationList, editor, integrity, space, capabilities}) gtk_widget_set_sensitive(widget, idle && loaded);
         if (queries) queries->setSensitive(idle && loaded);
         for (auto widget : {browse, columns, definition}) gtk_widget_set_sensitive(widget, idle && relation);
         for (auto widget : {indexes, foreignKeys}) gtk_widget_set_sensitive(widget, idle && relation && selected()->kind == "table");
@@ -485,7 +485,13 @@ public:
                 });
         }));
         gtk_widget_set_tooltip_text(space, "A treemap of every table and index by the pages it uses, and the free pages a VACUUM would give back");
-        for (auto tool : {refresh, integrity, space}) gtk_widget_add_css_class(tool, "flat");
+        capabilities = button(schemaTools, "Capabilities", G_CALLBACK(+[](SqliteView* view) {
+            if (!view->session) return;
+            InsightWindow::open(view->window, "SQLite capabilities", view->session->name() + " · what this build and file can do",
+                [current = view->session](GCancellable* cancel) { return SqliteCapabilities::report(current->capabilities(cancel), current->name()); });
+        }));
+        gtk_widget_set_tooltip_text(capabilities, "The SQLite version, the features compiled in, the file's settings and virtual tables, and the quick and foreign-key checks");
+        for (auto tool : {refresh, integrity, space, capabilities}) gtk_widget_add_css_class(tool, "flat");
         gtk_box_append(GTK_BOX(explorer), schemaTools);
         sidebarRoot = explorer;
 

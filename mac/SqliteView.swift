@@ -176,6 +176,11 @@ struct SqliteView: View {
             }
             HStack(spacing: 8) {
                 Button("Check integrity") { checkIntegrity(session) }
+                InsightButton(label: "Capabilities", systemImage: "checklist",
+                              help: "The SQLite version, the features compiled in, the file's settings and virtual tables, and the quick and foreign-key checks",
+                              title: "Show what this SQLite build and file can do",
+                              subtitle: "\(session.file.lastPathComponent) · what this build and file can do",
+                              load: { SqliteCapabilities.report(try await Task.detached { try session.capabilities() }.value, file: session.file.lastPathComponent) })
                 InsightButton(label: "Space", systemImage: "square.grid.2x2",
                               help: "A treemap of every table and index by the pages it uses, and the free pages a VACUUM would give back",
                               title: "Show where the space in this SQLite file goes",

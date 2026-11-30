@@ -61,6 +61,16 @@ int runSqliteCheck() {
             require(spaceReport.figure && std::ranges::any_of(spaceReport.figure->marks, [](const auto& mark) { return mark.kind == "Rect" && mark.role == "accent"; }) &&
                 spaceReport.caption.find("VACUUM") != std::string::npos && spaceReport.sections.at(0).table.rows.size() == measured.items.size(),
                 "The SQLite space report was incomplete.");
+            // Capabilities: the build's features, the file's settings, and clean quick and foreign-key checks.
+            const auto capable = sqlite.capabilities(nullptr);
+            const auto capableReport = SqliteCapabilities::report(capable, "fixture.db");
+            require(!capable.version.empty() && SqliteCapabilities::hasOption(capable, "ENABLE_FTS5") && capable.settings.at("journal_mode") == "delete" &&
+                capable.settings.at("encoding") == "UTF-8" && capable.virtualTables.empty() && capable.quickCheck == std::vector<std::string>{"ok"} &&
+                capable.foreignKeyProblems.empty() && SqliteCapabilities::has(capable, SqliteCapabilities::features()[2]) &&
+                std::ranges::count(capableReport.figure->marks, std::string("Rect"), &FigureMark::kind) == static_cast<long>(SqliteCapabilities::features().size()) &&
+                SqliteCapabilities::moduleOf("CREATE VIRTUAL TABLE docs USING FTS5(body)") == "fts5" &&
+                SqliteCapabilities::readable(capable, "fts5") == "Yes" && SqliteCapabilities::readable(capable, "vec0").starts_with("Needs"),
+                "SQLite capabilities were read wrongly.");
             const auto table = std::ranges::find(overview.relations, "ship\"ments", &SqliteWorkspace::Relation::name);
             require(table != overview.relations.end(), "SQLite did not find the quoted table.");
             const auto columns = sqlite.structure(*table, nullptr);
