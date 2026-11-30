@@ -1,0 +1,353 @@
+import CSqlite
+import Foundation
+
+struct SqliteWorkspace: Sendable {
+    struct Failure: LocalizedError {
+        let errorDescription: String?
+        init(_ message: String) { errorDescription = message }
+    }
+
+    struct Object: Identifiable, Sendable {
+        let name: String
+        let kind: String
+        let definition: String
+        var id: String { name }
+    }
+
+    struct Overview: Sendable {
+        let version: String
+        let journal: String
+        let bytes: Int
+        let objects: [Object]
+    }
+
+    private final class Connection {
+        let db: OpaquePointer
+        let deadline = ContinuousClock.now.advanced(by: .seconds(12))
+        var denied = false
+
+        init(_ file: URL) throws {
+            try Task.checkCancellation()
+            var connection: OpaquePointer?
+            let rc = sqlite3_open_v2(file.path, &connection, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil)
+            guard rc == SQLITE_OK, let connection else {
+                let message = connection.map { String(cString: sqlite3_errmsg($0)) } ?? "Could not open the SQLite file."
+                if let connection { sqlite3_close_v2(connection) }
+                throw Failure(message)
+            }
+            db = connection
+            sqlite3_busy_timeout(db, 4_000)
+            sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 16 * 1024 * 1024)
+            try check(sqlite3_exec(db, "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON", nil, nil, nil))
+            sqlite3_progress_handler(db, 2000, { context in
+                guard let context else { return 1 }
+                let connection = Unmanaged<Connection>.fromOpaque(context).takeUnretainedValue()
+                return Task.isCancelled || ContinuousClock.now >= connection.deadline ? 1 : 0
+            }, Unmanaged.passUnretained(self).toOpaque())
+        }
+
+        deinit { sqlite3_close_v2(db) }
+
+        func check(_ status: Int32) throws {
+            if status == SQLITE_OK { return }
+            if denied { throw Failure("The read-only SQLite workspace allows SELECT and EXPLAIN.") }
+            if status == SQLITE_INTERRUPT {
+                try Task.checkCancellation()
+                throw Failure("SQLite read timed out.")
+            }
+            throw Failure(String(cString: sqlite3_errmsg(db)))
+        }
+
+        func read(_ sql: String, limit: Int, textLimit: Int = 800, singleStatement: Bool = false) throws -> QueryResult {
+            try sql.withCString { pointer in
+                var statement: OpaquePointer?
+                var tail: UnsafePointer<CChar>?
+                let status = sqlite3_prepare_v2(db, pointer, -1, &statement, &tail)
+                defer { sqlite3_finalize(statement) }
+                try check(status)
+                guard let statement else { throw Failure("Enter one SQLite SELECT statement.") }
+                if singleStatement {
+                    guard sqlite3_stmt_readonly(statement) != 0 else { throw Failure("Enter one SQLite SELECT statement.") }
+                    if let tail, tail.pointee != 0 {
+                        var extra: OpaquePointer?
+                        let status = sqlite3_prepare_v2(db, tail, -1, &extra, nil)
+                        defer { sqlite3_finalize(extra) }
+                        guard status == SQLITE_OK, extra == nil else { throw Failure("Run one SQLite statement at a time.") }
+                    }
+                }
+
+                let columnCount = sqlite3_column_count(statement)
+                var result = QueryResult()
+                result.columns = (0..<columnCount).map { String(cString: sqlite3_column_name(statement, $0)) }
+                var next = sqlite3_step(statement)
+                while next == SQLITE_ROW {
+                    if result.rows.count == limit {
+                        result.truncated = true
+                        return result
+                    }
+                    var values: [String] = []
+                    var nulls: Set<Int> = []
+                    for column in 0..<columnCount {
+                        let type = sqlite3_column_type(statement, column)
+                        if type == SQLITE_NULL {
+                            values.append("NULL")
+                            nulls.insert(Int(column))
+                        } else if type == SQLITE_BLOB {
+                            let bytes = sqlite3_column_blob(statement, column)?.assumingMemoryBound(to: UInt8.self)
+                            let length = Int(sqlite3_column_bytes(statement, column))
+                            let prefix = UnsafeBufferPointer(start: bytes, count: min(length, 32))
+                            let hex = prefix.map { String(format: "%02X", $0) }.joined()
+                            values.append("X'\(hex)'\(length > 32 ? "…" : "") · \(length) bytes")
+                        } else if let bytes = sqlite3_column_text(statement, column) {
+                            let length = Int(sqlite3_column_bytes(statement, column))
+                            var count = min(length, textLimit)
+                            while count < length && count > 0 && bytes[count] & 0xc0 == 0x80 { count -= 1 }
+                            var decoded = String(decoding: UnsafeBufferPointer(start: bytes, count: count), as: UTF8.self)
+                            decoded = decoded.replacingOccurrences(of: "\0", with: "\\0")
+                            values.append(decoded + (count < length ? "…" : ""))
+                        } else {
+                            values.append("")
+                        }
+                    }
+                    result.rows.append(values)
+                    result.nullColumns.append(nulls)
+                    next = sqlite3_step(statement)
+                }
+                if next != SQLITE_DONE { try check(next) }
+                try Task.checkCancellation()
+                return result
+            }
+        }
+    }
+
+    private static let pageSize = 100
+    let file: URL
+    private let openedFile: URL
+    private let openedIdentity: FileIdentity
+
+    private struct FileIdentity: Equatable, Sendable {
+        let device: UInt64
+        let inode: UInt64
+    }
+
+    private static func fileIdentity(_ file: URL) -> FileIdentity? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.resolvingSymlinksInPath().path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let device = attributes[.systemNumber] as? NSNumber,
+              let inode = attributes[.systemFileNumber] as? NSNumber else { return nil }
+        return FileIdentity(device: device.uint64Value, inode: inode.uint64Value)
+    }
+
+    init(file: URL) throws {
+        guard file.isFileURL, let identity = Self.fileIdentity(file) else {
+            throw Failure("Choose an existing SQLite database file.")
+        }
+        self.file = file
+        openedFile = file.resolvingSymlinksInPath()
+        openedIdentity = identity
+    }
+
+    private func openConnection() throws -> Connection {
+        func requireOriginalFile() throws {
+            guard Self.fileIdentity(file) == openedIdentity else {
+                throw Failure("The SQLite file changed on disk. Reopen it to continue.")
+            }
+        }
+        try requireOriginalFile()
+        let connection = try Connection(file)
+        try requireOriginalFile()
+        return connection
+    }
+
+    private static func identifier(_ name: String) -> String {
+        "\"" + name.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+    }
+
+    private func columns(_ object: Object, connection: Connection) throws -> QueryResult {
+        try connection.read("PRAGMA main.table_xinfo(\(Self.identifier(object.name)))", limit: 2000, textLimit: .max)
+    }
+
+    func discover() throws -> Overview {
+        let connection = try openConnection()
+        let relations = try connection.read("""
+            SELECT name, type, coalesce(sql, '')
+            FROM main.sqlite_schema
+            WHERE type IN ('table','view') AND substr(name,1,7) <> 'sqlite_'
+            ORDER BY name COLLATE NOCASE, name
+            """, limit: 10_000, textLimit: .max)
+        let journal = try connection.read("PRAGMA main.journal_mode", limit: 1).rows.first?.first ?? ""
+        let bytes = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        return Overview(version: String(cString: sqlite3_libversion()), journal: journal, bytes: bytes,
+                        objects: relations.rows.map { Object(name: $0[0], kind: $0[1], definition: $0[2]) })
+    }
+
+    func structure(_ object: Object) throws -> QueryResult {
+        let raw = try columns(object, connection: openConnection())
+        var result = QueryResult(columns: ["Column", "Declared type", "NOT NULL", "Default", "PK", "Storage"])
+        for (index, row) in raw.rows.enumerated() {
+            let storage = ["1": "Hidden", "2": "Virtual generated", "3": "Stored generated"][row[6]] ?? "Stored"
+            result.rows.append([row[1], row[2], row[3] == "0" ? "False" : "True", row[4], row[5], storage])
+            result.nullColumns.append(raw.isNull(row: index, column: 4) ? [3] : [])
+        }
+        return result
+    }
+
+    func indexes(_ object: Object) throws -> QueryResult {
+        let connection = try openConnection()
+        try connection.check(sqlite3_exec(connection.db, "BEGIN", nil, nil, nil))
+        let list = try connection.read("PRAGMA main.index_list(\(Self.identifier(object.name)))", limit: 2000, textLimit: .max)
+        var result = QueryResult(columns: ["Index", "Position", "Column or expression", "Order", "Collation", "Unique", "Origin", "Partial"])
+        result.truncated = list.truncated
+        for index in list.rows {
+            let origin = index[3] == "pk" ? "Primary key" : index[3] == "u" ? "Unique constraint" : "Explicit"
+            let terms = try connection.read("PRAGMA main.index_xinfo(\(Self.identifier(index[1])))", limit: 4000, textLimit: .max)
+            for (position, term) in terms.rows.enumerated() where term[5] == "1" {
+                guard result.rows.count < 2000 else { result.truncated = true; return result }
+                let column = terms.isNull(row: position, column: 2) ? (term[1] == "-1" ? "(rowid)" : "(expression)") : term[2]
+                result.rows.append([index[1], String((Int(term[0]) ?? 0) + 1), column, term[3] == "1" ? "DESC" : "ASC",
+                                    term[4], index[2] == "1" ? "Yes" : "No", origin, index[4] == "1" ? "Yes" : "No"])
+                result.nullColumns.append(terms.isNull(row: position, column: 4) ? [4] : [])
+            }
+            result.truncated = result.truncated || terms.truncated
+        }
+        return result
+    }
+
+    func foreignKeys(_ object: Object) throws -> QueryResult {
+        let connection = try openConnection()
+        let raw = try connection.read("PRAGMA main.foreign_key_list(\(Self.identifier(object.name)))", limit: 2000, textLimit: .max)
+        var result = QueryResult(columns: ["Constraint", "Position", "Column", "Target table", "Target column", "On update", "On delete"])
+        result.truncated = raw.truncated
+        for (position, row) in raw.rows.enumerated() {
+            let target = raw.isNull(row: position, column: 4) ? "(parent primary key)" : row[4]
+            result.rows.append([row[0], String((Int(row[1]) ?? 0) + 1), row[3], row[2], target, row[5], row[6]])
+        }
+        return result
+    }
+
+    func browse(_ object: Object, page: Int) throws -> QueryResult {
+        guard (0...(Int.max / Self.pageSize)).contains(page) else { throw Failure("The row page is out of range.") }
+        let connection = try openConnection()
+        let keyColumns = try columns(object, connection: connection).rows.compactMap { row -> (Int, String)? in
+            guard let rank = Int(row[5]), rank > 0 else { return nil }
+            return (rank, Self.identifier(row[1]))
+        }.sorted { $0.0 < $1.0 }.map(\.1)
+        let order = keyColumns.isEmpty ? "" : " ORDER BY " + keyColumns.joined(separator: ", ")
+        return try connection.read("SELECT * FROM main.\(Self.identifier(object.name))\(order) LIMIT 101 OFFSET \(page * Self.pageSize)",
+                                   limit: Self.pageSize)
+    }
+
+    func query(_ sql: String, explain: Bool) throws -> QueryResult {
+        guard !sql.contains("\0"), sql.utf8.count <= 128 * 1024 else { throw Failure("Enter a SQLite SELECT statement under 128 KB.") }
+        let connection = try openConnection()
+        try connection.check(sqlite3_set_authorizer(connection.db, { context, action, _, function, _, _ in
+            if action == SQLITE_SELECT || action == SQLITE_READ || action == SQLITE_RECURSIVE { return SQLITE_OK }
+            if action == SQLITE_FUNCTION, function.map({ String(cString: $0).lowercased() }) != "load_extension" { return SQLITE_OK }
+            if let context { Unmanaged<Connection>.fromOpaque(context).takeUnretainedValue().denied = true }
+            return SQLITE_DENY
+        }, Unmanaged.passUnretained(connection).toOpaque()))
+        return try connection.read(explain ? "EXPLAIN QUERY PLAN \(sql)" : sql, limit: 200, singleStatement: true)
+    }
+
+    func protectsExportDestination(_ destination: URL) -> Bool {
+        let target = destination.resolvingSymlinksInPath()
+        let targetIdentity = Self.fileIdentity(destination)
+        if targetIdentity == openedIdentity { return true }
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let source = URL(fileURLWithPath: openedFile.path + suffix).resolvingSymlinksInPath()
+            if destination.standardizedFileURL.path == file.standardizedFileURL.path + suffix || source.path == target.path {
+                return true
+            }
+            if let targetIdentity, Self.fileIdentity(source) == targetIdentity {
+                return true
+            }
+        }
+        return false
+    }
+
+    func checkIntegrity() throws -> QueryResult {
+        let result = try openConnection().read("PRAGMA main.integrity_check(21)", limit: 20)
+        guard !result.rows.isEmpty else { throw Failure("SQLite returned no integrity result.") }
+        return result
+    }
+
+    static func check() throws {
+        guard let path = ProcessInfo.processInfo.environment["DBCOWBOY_TEST_SQLITE_FILE"] else {
+            throw Failure("Set DBCOWBOY_TEST_SQLITE_FILE to the disposable SQLite fixture.")
+        }
+        let session = try SqliteWorkspace(file: URL(fileURLWithPath: path))
+        guard session.protectsExportDestination(session.file),
+              session.protectsExportDestination(URL(fileURLWithPath: path + "-wal")),
+              !session.protectsExportDestination(URL(fileURLWithPath: path + ".csv")) else {
+            throw Failure("SQLite export destination protection rejected the wrong file.")
+        }
+        if let alias = ProcessInfo.processInfo.environment["DBCOWBOY_TEST_SQLITE_FILE_ALIAS"],
+           !session.protectsExportDestination(URL(fileURLWithPath: alias)) {
+            throw Failure("SQLite export destination protection missed a hard link.")
+        }
+        let overview = try session.discover()
+        guard overview.objects.count == 4, overview.bytes > 0,
+              let table = overview.objects.first(where: { $0.name == "ship\"ments" }),
+              let lanes = overview.objects.first(where: { $0.name == "shipping lanes" }),
+              let notes = overview.objects.first(where: { $0.name == "lane notes" }) else {
+            throw Failure("SQLite schema and file metadata checks failed.")
+        }
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent("dbcowboy-sqlite-\(UUID())", isDirectory: true)
+        try manager.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? manager.removeItem(at: directory) }
+        let selected = directory.appendingPathComponent("selected.db")
+        let original = directory.appendingPathComponent("original.db")
+        try manager.copyItem(at: session.file, to: selected)
+        let opened = try SqliteWorkspace(file: selected)
+        try manager.linkItem(at: selected, to: original)
+        try manager.removeItem(at: selected)
+        try manager.copyItem(at: original, to: selected)
+        do {
+            _ = try opened.discover()
+            throw Failure("The SQLite workspace followed a replacement file without reopening.")
+        } catch let error as Failure where error.errorDescription?.contains("Reopen it to continue.") == true {}
+        let replacement = try SqliteWorkspace(file: selected)
+        guard opened.protectsExportDestination(original), !replacement.protectsExportDestination(original),
+              try replacement.discover().objects.count == 4 else {
+            throw Failure("SQLite export protection or explicit reopen lost the selected file identity.")
+        }
+        let healthy = try session.checkIntegrity()
+        guard !healthy.truncated, healthy.rows == [["ok"]] else { throw Failure("SQLite did not report a healthy file.") }
+        if let path = ProcessInfo.processInfo.environment["DBCOWBOY_TEST_SQLITE_FAULTY_FILE"] {
+            let faulty = try SqliteWorkspace(file: URL(fileURLWithPath: path)).checkIntegrity()
+            guard faulty.truncated, faulty.rows.count == 20,
+                  faulty.rows.allSatisfy({ $0[0].contains("NULL value in ") }) else {
+                throw Failure("SQLite integrity errors were hidden or unbounded.")
+            }
+        }
+        let structure = try session.structure(table)
+        let indexes = try session.indexes(table)
+        let primary = try session.indexes(lanes)
+        let keys = try session.foreignKeys(notes)
+        guard !indexes.truncated, indexes.rows.count == 2,
+              indexes.rows.first == ["shipment\"sort", "1", "(expression)", "DESC", "NOCASE", "Yes", "Explicit", "Yes"],
+              indexes.rows.last?[2] == "id", primary.rows.count == 2, primary.rows.allSatisfy({ $0[6] == "Primary key" }),
+              keys.rows.count == 4, keys.rows.filter({ $0[6] == "RESTRICT" }).map({ Array($0[1...5]) }) ==
+                  [["1", "zone", "shipping lanes", "zone", "CASCADE"], ["2", "code", "shipping lanes", "code", "CASCADE"]],
+              keys.rows.filter({ $0[6] == "SET NULL" }).allSatisfy({ $0[4] == "(parent primary key)" }) else {
+            throw Failure("SQLite index or foreign-key metadata lost the declared key order and options.")
+        }
+        let first = try session.browse(table, page: 0)
+        let second = try session.browse(table, page: 1)
+        guard structure.rows.last?.last == "Stored generated", first.truncated, first.rows.count == 100,
+              first.isNull(row: 0, column: 1), first.rows[0][2] == "X'FF0009' · 3 bytes",
+              !second.truncated, second.rows.count == 21, second.rows.first?.first == "101"
+        else { throw Failure("SQLite structure, paging or typed preview checks failed.") }
+        let read = try session.query("SELECT id AS value,note AS value FROM outbound WHERE id = 2; -- one statement", explain: false)
+        let plan = try session.query("SELECT * FROM outbound WHERE id = 9", explain: true)
+        guard read.columns == ["value", "value"], read.rows.first?.last == "Shipment 2", plan.rows.count == 1
+        else { throw Failure("SQLite SELECT or query plan checks failed.") }
+        for sql in ["DELETE FROM \"ship\"\"ments\"", "ATTACH ':memory:' AS other", "SELECT load_extension('disabled')",
+                    "PRAGMA query_only=OFF", "PRAGMA main.integrity_check", "SELECT 1; SELECT 2"] {
+            if (try? session.query(sql, explain: false)) != nil {
+                throw Failure("SQLite accepted a blocked statement.")
+            }
+        }
+    }
+}

@@ -1,19 +1,58 @@
-// Optional: refresh the version and download sizes from the latest GitHub release.
-// The page already shows static values, so any failure here is silently ignored.
-(function () {
-  if (!window.fetch) return;
-  fetch("https://api.github.com/repos/afj176/db-cowboy/releases/latest", { headers: { Accept: "application/vnd.github+json" } })
-    .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
-    .then(function (release) {
-      var version = String(release.tag_name || "").replace(/^v/i, "");
-      if (/^\d+\.\d+\.\d+/.test(version)) {
-        document.querySelectorAll("[data-version]").forEach(function (el) { el.textContent = version; });
+(async function () {
+  const repository = "afj176/db-cowboy";
+  const api = `https://api.github.com/repos/${repository}/releases`;
+  const downloads = Array.from(document.querySelectorAll("[data-release-asset]"));
+  const primaryLinks = new Map(downloads.map(link => [link.dataset.releaseAsset, link]));
+  const assetURL = (release, link) => release.assets.get(link.dataset.releaseAsset) ??
+    release.assets.get(link.dataset.releaseFallback);
+
+  async function read(path) {
+    try {
+      const response = await fetch(api + path);
+      return response.ok ? await response.json() : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function inspect(release) {
+    if (!release || release.draft || release.prerelease ||
+        !/^v\d+\.\d+\.\d+$/.test(release.tag_name) || !Array.isArray(release.assets)) return null;
+    const releasePage = `https://github.com/${repository}/releases/tag/${release.tag_name}`;
+    const base = `https://github.com/${repository}/releases/download/${release.tag_name}/`;
+    const assets = new Map();
+    for (const asset of release.assets) {
+      if (asset?.state === "uploaded" && asset.size > 0 && asset.browser_download_url === base + asset.name) {
+        assets.set(asset.name, asset.browser_download_url);
       }
-      (release.assets || []).forEach(function (asset) {
-        if (!asset.size) return;
-        var mb = Math.round(asset.size / 1e6) + " MB";
-        document.querySelectorAll('[data-size="' + asset.name + '"]').forEach(function (el) { el.textContent = mb; });
-      });
-    })
-    .catch(function () {});
+    }
+    return { version: release.tag_name, releasePage, assets };
+  }
+
+  const complete = release => release && Array.from(primaryLinks.values()).every(link => assetURL(release, link));
+  const latest = inspect(await read("/latest"));
+  let release = latest;
+  if (!complete(latest)) {
+    const recent = await read("?per_page=30");
+    if (Array.isArray(recent)) release = recent.map(inspect).find(complete) ?? latest;
+  }
+  if (!release) return;
+
+  for (const link of downloads) {
+    const url = assetURL(release, link);
+    link.href = url ?? release.releasePage;
+    if (url && link.dataset.platformName) link.textContent = `Download for ${link.dataset.platformName}`;
+    else if (url && link.dataset.releaseAsset === "SHA256SUMS.txt") link.textContent = "Download SHA-256 checksums";
+  }
+
+  const status = document.getElementById("download-release");
+  if (status) {
+    const missing = Array.from(primaryLinks.values())
+      .filter(link => link.dataset.platformName && !assetURL(release, link))
+      .map(link => link.dataset.platformName);
+    const availability = missing.length === 0 ? "" : ` · No package in this release for ${missing.join(", ")}.`;
+    const checksums = release.assets.has("SHA256SUMS.txt") ? "" : " · SHA-256 checksums unavailable.";
+    status.textContent = `DB Cowboy ${release.version}${availability}${checksums}`;
+    status.hidden = false;
+  }
 })();

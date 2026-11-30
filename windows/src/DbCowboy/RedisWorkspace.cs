@@ -1,0 +1,328 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using StackExchange.Redis;
+
+namespace DbCowboy;
+
+internal sealed class RedisWorkspace : IDisposable
+{
+    const int ScanCount = 100;
+    const string HashScan = "HSCAN";
+    const int MaxPreview = 2048;
+    const int EntryPageSize = 100;
+    const int ValueLimit = 4096;
+    static readonly UTF8Encoding Utf8 = new(false, true);
+
+    internal sealed record Endpoint(string Host, int Port, int Database, string? User, string? Password, bool Tls)
+    {
+        public string Identity => $"{(Host.Contains(':') ? $"[{Host}]" : Host)}:{Port} · DB {Database}";
+    }
+
+    internal sealed record ScanPage<T>(IReadOnlyList<T> Items, string Cursor, bool Limited);
+    internal sealed record KeyGroup(string Label, IReadOnlyList<byte[]> Keys);
+    internal sealed record Entry(string Name, string Value);
+    internal sealed record Inspection(string Type, long TtlMilliseconds, long? Count, IReadOnlyList<Entry> Entries, string Cursor, bool Limited);
+
+    internal static string DescribeExpiration(long milliseconds)
+    {
+        if (milliseconds == -2) return "Key unavailable";
+        if (milliseconds == -1) return "No expiration";
+        var seconds = milliseconds / 1_000;
+        if (seconds >= 86_400) return FormattableString.Invariant($"{seconds / 86_400} d {seconds / 3_600 % 24} h");
+        if (seconds >= 3_600) return FormattableString.Invariant($"{seconds / 3_600} h {seconds / 60 % 60} m");
+        if (seconds >= 60) return FormattableString.Invariant($"{seconds / 60} m {seconds % 60} s");
+        if (seconds > 0) return FormattableString.Invariant($"{seconds} s");
+        return "Less than 1 s";
+    }
+
+    internal static IEnumerable<KeyGroup> GroupKeys(IReadOnlyList<byte[]> keys) =>
+        keys.GroupBy(key =>
+        {
+            var separator = Array.IndexOf(key, (byte)':');
+            return separator > 0 ? Convert.ToHexString(key.AsSpan(0, separator)) : "";
+        }).Select(group => new KeyGroup(
+            group.Key.Length == 0 ? "Other keys" : Display(Convert.FromHexString(group.Key)) + ":*",
+            group.ToArray()));
+
+    readonly ConnectionMultiplexer connection;
+    readonly IDatabase database;
+    public Endpoint Target { get; }
+
+    RedisWorkspace(ConnectionMultiplexer connection, Endpoint target)
+    {
+        this.connection = connection;
+        database = connection.GetDatabase(target.Database);
+        Target = target with { Password = null };
+    }
+
+    internal static Endpoint Parse(string address)
+    {
+        if (!Uri.TryCreate(address, UriKind.Absolute, out var uri) ||
+            uri.Scheme is not ("redis" or "rediss") || uri.HostNameType == UriHostNameType.Unknown ||
+            uri.Query.Length != 0 || uri.Fragment.Length != 0 || uri.Port == 0)
+            throw new ArgumentException("Enter a redis:// or rediss:// URI with an optional database number.");
+
+        var path = uri.AbsolutePath.Length > 0 ? uri.AbsolutePath[1..] : "";
+        int number = 0;
+        if (path.Length != 0 && (!int.TryParse(path, NumberStyles.None, CultureInfo.InvariantCulture, out number) ||
+            uri.AbsolutePath != $"/{path}"))
+            throw new ArgumentException("The Redis database must be a nonnegative number.");
+        var credentials = uri.UserInfo.Split(':', 2);
+        if (credentials.Length == 1 && credentials[0].Length != 0)
+            throw new ArgumentException("Include a password after the colon in the Redis URI.");
+
+        string? user = credentials[0].Length == 0 ? null : Uri.UnescapeDataString(credentials[0]);
+        string? password = credentials.Length == 2 ? Uri.UnescapeDataString(credentials[1]) : null;
+        // AUTH over plain TCP sends the password in clear text; only allow that on this machine.
+        if (password is not null && uri.Scheme == "redis" && !uri.IsLoopback)
+            throw new ArgumentException("Use rediss:// to send a Redis password to a remote server.");
+        return new Endpoint(uri.IdnHost.Trim('[', ']'), uri.Port == -1 ? 6379 : uri.Port,
+            number, user, password, uri.Scheme == "rediss");
+    }
+
+    /// <summary>The address to save, checked by <see cref="Parse"/>, and the password it carried.</summary>
+    internal static (string Address, string Password) SplitPassword(string address)
+    {
+        address = address.Trim();
+        return (EngineAddress.WithoutPassword(address), Parse(address).Password ?? "");
+    }
+
+    public static async Task<RedisWorkspace> Connect(string address, CancellationToken token)
+    {
+        var target = Parse(address);
+        var options = new ConfigurationOptions
+        {
+            EndPoints = { { target.Host, target.Port } },
+            User = target.User,
+            Password = target.Password,
+            Ssl = target.Tls,
+            Protocol = RedisProtocol.Resp2,
+            DefaultDatabase = target.Database,
+            AbortOnConnectFail = true,
+            ConnectRetry = 0,
+            ConnectTimeout = 5_000,
+            SyncTimeout = 5_000,
+            AsyncTimeout = 5_000,
+            BacklogPolicy = BacklogPolicy.FailFast
+        };
+        var pending = ConnectionMultiplexer.ConnectAsync(options);
+        ConnectionMultiplexer? connected = null;
+        try
+        {
+            connected = await pending.WaitAsync(token).ConfigureAwait(false);
+            var server = connected.GetServer(options.EndPoints[0]);
+            if (server.ServerType != ServerType.Standalone)
+                throw new ArgumentException("Choose a standalone Redis endpoint for key browsing.");
+            var session = new RedisWorkspace(connected, target);
+            await session.Execute("PING", token).ConfigureAwait(false);
+            return session;
+        }
+        catch
+        {
+            if (connected is not null) connected.Dispose();
+            else if (token.IsCancellationRequested) _ = DisposeConnectionWhenReady(pending);
+            throw;
+        }
+    }
+
+    static async Task DisposeConnectionWhenReady(Task<ConnectionMultiplexer> pending)
+    {
+        try { (await pending.ConfigureAwait(false)).Dispose(); }
+        catch (RedisException) { }
+    }
+
+    Task<RedisResult> Execute(string command, CancellationToken token, params object[] arguments)
+    {
+        token.ThrowIfCancellationRequested();
+        return database.ExecuteAsync(command, arguments).WaitAsync(token);
+    }
+
+    public async Task<ScanPage<byte[]>> ScanKeys(string pattern, string cursor, CancellationToken token)
+    {
+        var result = await Execute("SCAN", token, cursor, "MATCH", ScanPattern(pattern),
+            "COUNT", ScanCount).ConfigureAwait(false);
+        var (next, keys) = ReadScan(result);
+        return new ScanPage<byte[]>(keys.Take(MaxPreview).Select(Bytes).ToArray(), next, keys.Length > MaxPreview);
+    }
+
+    public async Task<Inspection> Inspect(byte[] keyBytes, string filter, string cursor, CancellationToken token)
+    {
+        RedisKey key = keyBytes;
+        var missing = new Inspection("none", -2, null, [], "0", false);
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            var type = (string?)await Execute("TYPE", token, key).ConfigureAwait(false) ?? "none";
+            if (type == "none") return missing;
+            Inspection preview;
+            try { preview = await ReadEntries(key, type, filter, attempt == 0 ? cursor : "0", token).ConfigureAwait(false); }
+            catch (RedisServerException error) when (error.Message.StartsWith("WRONGTYPE", StringComparison.Ordinal)) { continue; }
+            var observedType = (string?)await Execute("TYPE", token, key).ConfigureAwait(false) ?? "none";
+            if (observedType == "none") return missing;
+            if (observedType != type) continue;
+            var ttl = (long)await Execute("PTTL", token, key).ConfigureAwait(false);
+            return ttl == -2 ? missing : preview with { TtlMilliseconds = ttl };
+        }
+        throw new InvalidDataException("The Redis key changed while it was being read. Refresh the key.");
+    }
+
+    async Task<Inspection> ReadEntries(RedisKey key, string type, string filter, string cursor, CancellationToken token)
+    {
+        const long ttl = -2; // The inspector attaches a fresh TTL after validating the result.
+        var continuation = EntryContinuation(type, cursor);
+        if (type == "hash")
+        {
+            var count = (long)await Execute("HLEN", token, key).ConfigureAwait(false);
+            var scanned = await Execute(HashScan, token, key, continuation, "MATCH", ScanPattern(filter),
+                "COUNT", ScanCount).ConfigureAwait(false);
+            var (next, fields) = ReadScan(scanned);
+            if (fields.Length % 2 != 0) throw new InvalidDataException("Redis returned an incomplete hash entry.");
+            return new Inspection(type, ttl, count, PairEntries(fields), next == "0" ? next : $"hash:{next}", fields.Length / 2 > MaxPreview);
+        }
+
+        switch (type)
+        {
+            case "string":
+                var length = (long)await Execute("STRLEN", token, key).ConfigureAwait(false);
+                var data = Bytes(await Execute("GETRANGE", token, key, 0, ValueLimit - 1).ConfigureAwait(false));
+                return new Inspection(type, ttl, length, [new Entry("Value", Display(data))], "0", length > data.LongLength);
+            case "list":
+                return await ReadSequence("LLEN", "LRANGE").ConfigureAwait(false);
+            case "zset":
+                return await ReadSequence("ZCARD", "ZRANGE", "WITHSCORES").ConfigureAwait(false);
+            case "set":
+                var size = (long)await Execute("SCARD", token, key).ConfigureAwait(false);
+                var (next, members) = ReadScan(await Execute("SSCAN", token, key, continuation, "COUNT", ScanCount).ConfigureAwait(false));
+                return new Inspection(type, ttl, size, SingleEntries(members), next == "0" ? next : $"set:{next}", members.Length > MaxPreview);
+            case "stream":
+                var streamCount = (long)await Execute("XLEN", token, key).ConfigureAwait(false);
+                var start = continuation == "0" ? "-" : continuation;
+                var messages = (RedisResult[]?)await Execute("XRANGE", token, key, start, "+", "COUNT", EntryPageSize + 1).ConfigureAwait(false) ?? [];
+                var entries = new List<Entry>();
+                var limited = false;
+                foreach (var message in messages.Take(EntryPageSize))
+                {
+                    var pair = (RedisResult[]?)message ?? [];
+                    if (pair.Length != 2) throw new InvalidDataException("Redis returned an incomplete stream entry.");
+                    var fields = (RedisResult[]?)pair[1] ?? [];
+                    if (fields.Length % 2 != 0) throw new InvalidDataException("Redis returned an incomplete stream field.");
+                    limited |= fields.Length > 16;
+                    var preview = PairEntries(fields, 8).Select(field => $"{field.Name} = {field.Value}");
+                    entries.Add(new Entry(Display(Bytes(pair[0])), string.Join(" · ", preview)));
+                }
+                var nextStream = "0";
+                if (messages.Length > EntryPageSize)
+                {
+                    var unread = (RedisResult[]?)messages[EntryPageSize] ?? [];
+                    if (unread.Length != 2) throw new InvalidDataException("Redis returned an incomplete stream entry.");
+                    nextStream = $"stream:{Display(Bytes(unread[0]))}";
+                }
+                return new Inspection(type, ttl, streamCount, entries, nextStream, limited);
+            default:
+                return new Inspection(type, ttl, null, [], "0", false);
+        }
+
+        async Task<Inspection> ReadSequence(string countCommand, string spanCommand, params object[] tail)
+        {
+            if (!long.TryParse(continuation, NumberStyles.None, CultureInfo.InvariantCulture, out var offset) || offset > long.MaxValue - EntryPageSize)
+                throw new InvalidDataException("The Redis entry offset is invalid.");
+            var count = (long)await Execute(countCommand, token, key).ConfigureAwait(false);
+            var rows = (RedisResult[]?)await Execute(spanCommand, token, [key, offset, offset + EntryPageSize - 1, .. tail]).ConfigureAwait(false) ?? [];
+            var entries = tail.Length == 0 ? SingleEntries(rows, offset) : PairEntries(rows);
+            var next = entries.Count > 0 && count - offset > entries.Count
+                ? FormattableString.Invariant($"{type}:{offset + entries.Count}") : "0";
+            return new Inspection(type, ttl, count, entries, next, false);
+        }
+    }
+
+    static string EntryContinuation(string type, string cursor)
+    {
+        if (cursor == "0") return cursor;
+        int separator = cursor.IndexOf(':');
+        if (separator < 0)
+        {
+            if (!ulong.TryParse(cursor, NumberStyles.None, CultureInfo.InvariantCulture, out _))
+                throw new InvalidDataException("The Redis scan cursor is invalid.");
+            return type is "set" or "hash" ? cursor : "0";
+        }
+        if (!cursor.AsSpan(0, separator).SequenceEqual(type.AsSpan())) return "0";
+        var value = cursor[(separator + 1)..];
+        if (type == "stream")
+        {
+            var parts = value.Split('-', 2);
+            if (parts.Length != 2 || parts.Any(part => !ulong.TryParse(part, NumberStyles.None, CultureInfo.InvariantCulture, out _)))
+                throw new InvalidDataException("The Redis stream entry ID is invalid.");
+        }
+        else if (!ulong.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out _))
+            throw new InvalidDataException("The Redis entry cursor is invalid.");
+        return value;
+    }
+
+    static (string Cursor, RedisResult[] Results) ReadScan(RedisResult result)
+    {
+        var outer = (RedisResult[]?)result;
+        var cursor = outer is { Length: 2 } ? (string?)outer[0] : null;
+        if (!ulong.TryParse(cursor, NumberStyles.None, CultureInfo.InvariantCulture, out _))
+            throw new InvalidDataException("Redis returned an invalid scan cursor.");
+        return (cursor!, (RedisResult[]?)outer![1] ?? []);
+    }
+
+    static IReadOnlyList<Entry> SingleEntries(RedisResult[] values, long offset = 0) =>
+        values.Take(MaxPreview).Select((value, index) => new Entry((offset + index + 1).ToString(CultureInfo.InvariantCulture), Display(Bytes(value)))).ToArray();
+
+    static IReadOnlyList<Entry> PairEntries(RedisResult[] values, int limit = MaxPreview) =>
+        Enumerable.Range(0, Math.Min(values.Length / 2, limit))
+            .Select(index => new Entry(Display(Bytes(values[index * 2])), Display(Bytes(values[index * 2 + 1])))).ToArray();
+
+    static byte[] Bytes(RedisResult value) => (byte[]?)value ?? [];
+
+    internal static string ScanPattern(string pattern) => pattern.Length == 0 ? "*" : pattern;
+
+    public static string HashCommandPreview(byte[] key, string filter, string cursor) =>
+        $"{HashScan} {CommandArgument(key)} {(cursor.StartsWith("hash:", StringComparison.Ordinal) ? cursor[5..] : cursor)} MATCH {CommandArgument(Encoding.UTF8.GetBytes(ScanPattern(filter)))} COUNT {ScanCount}";
+
+    static string CommandArgument(ReadOnlySpan<byte> bytes, int limit = 128)
+    {
+        const string hex = "0123456789ABCDEF";
+        var output = new StringBuilder().Append('"');
+        foreach (byte value in bytes[..Math.Min(limit, bytes.Length)])
+        {
+            if (value is (byte)'"' or (byte)'\\') output.Append('\\').Append((char)value);
+            else if (value is >= 32 and < 127) output.Append((char)value);
+            else output.Append("\\x").Append(hex[value >> 4]).Append(hex[value & 15]);
+        }
+        output.Append('"');
+        if (bytes.Length > limit) output.Append('…');
+        return output.ToString();
+    }
+
+    public static (string Text, bool Escaped) ClipboardKey(byte[] key)
+    {
+        try
+        {
+            var text = Utf8.GetString(key);
+            if (text.Length > 0 && !text.Any(char.IsControl)) return (text, false);
+        }
+        catch (DecoderFallbackException) { }
+        return (CommandArgument(key, key.Length), true);
+    }
+
+    public static string Display(byte[] bytes)
+    {
+        const int limit = 240;
+        string text;
+        try
+        {
+            int length = Math.Min(bytes.Length, limit);
+            if (length < bytes.Length)
+                while (length > 0 && (bytes[length] & 0xc0) == 0x80) length--;
+            text = Utf8.GetString(bytes.AsSpan(0, length));
+            if (text.Length == 0 && bytes.Length == 0) return "\"\"";
+            if (text.Any(char.IsControl)) text = JsonSerializer.Serialize(text);
+        }
+        catch (DecoderFallbackException) { return $"0x{Convert.ToHexString(bytes.AsSpan(0, Math.Min(bytes.Length, 120)))}{(bytes.Length > 120 ? "…" : "")}"; }
+        return $"{text}{(bytes.Length > limit ? "…" : "")}";
+    }
+
+    public void Dispose() => connection.Dispose();
+}

@@ -1,0 +1,441 @@
+#pragma once
+
+#include "engine_page.hpp"
+#include "workspace_shortcut.hpp"
+#include "sql_language.hpp"
+
+#include "cql_workspace.hpp"
+#include "relational_grid.hpp"
+
+#include <functional>
+
+class CqlView : public EnginePage {
+    enum class Mode { rows, columns, indexes, query };
+    enum class PageMove { first, previous, next };
+    struct Job { std::function<void(GCancellable*)> run; std::function<void()> show; std::string error; };
+    GtkWindow* window;
+    GApplication* app;
+    GtkWidget *address, *status, *title, *connectButton, *disconnect, *picker, *refresh, *read, *structure;
+    GtkWidget *indexes;
+    GtkWidget *run, *previous, *next, *cancel, *copy, *exportCsv, *exportJson, *editor, *grid, *resultTitle;
+    GCancellable* operation = nullptr;
+    std::shared_ptr<const CqlWorkspace> session;
+    Result catalogue;
+    CqlWorkspace::Page results;
+    ResultGridOptions gridOptions;
+    Mode activeMode = Mode::rows;
+    std::string activeSource;
+    unsigned page = 0;
+    std::string pageStart;
+    std::vector<std::string> previousStarts;
+
+    static GtkWidget* caption(const char* message) {
+        auto label = gtk_label_new(message);
+        gtk_label_set_xalign(GTK_LABEL(label), 0);
+        gtk_label_set_wrap(GTK_LABEL(label), true);
+        return label;
+    }
+    void message(const std::string& value) const { gtk_label_set_text(GTK_LABEL(status), value.c_str()); }
+    static GtkWidget* button(GtkWidget* parent, const char* label, GCallback action, CqlView* view) {
+        auto widget = gtk_button_new_with_label(label);
+        gtk_box_append(GTK_BOX(parent), widget);
+        g_signal_connect_swapped(widget, "clicked", action, view);
+        return widget;
+    }
+    std::string input() const { return gtk_editable_get_text(GTK_EDITABLE(address)); }
+    std::string table() const {
+        auto index = gtk_drop_down_get_selected(GTK_DROP_DOWN(picker));
+        return index < catalogue.rows.size() ? catalogue.rows[index][0] : "";
+    }
+    std::string query() const {
+        auto buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
+        GtkTextIter start, end;
+        gtk_text_buffer_get_bounds(buffer, &start, &end);
+        std::unique_ptr<char, decltype(&g_free)> text(gtk_text_buffer_get_text(buffer, &start, &end, true), g_free);
+        return text.get();
+    }
+    void controls() const {
+        const bool idle = !operation, live = session != nullptr;
+        gtk_widget_set_sensitive(address, idle);
+        gtk_button_set_label(GTK_BUTTON(connectButton), live ? "Switch connection" : "Connect");
+        gtk_widget_set_sensitive(connectButton, idle && !input().empty());
+        for (auto widget : {disconnect, picker, refresh, editor}) gtk_widget_set_sensitive(widget, idle && live);
+        for (auto widget : {read, structure, indexes}) gtk_widget_set_sensitive(widget, idle && live && !table().empty());
+        const auto text = idle && live ? query() : std::string{};
+        gtk_widget_set_sensitive(run, idle && live && !SQLLanguage::trim(text).empty());
+        const bool canPage = idle && live && activeSource == (activeMode == Mode::query ? text : table());
+        gtk_widget_set_sensitive(previous, canPage && !previousStarts.empty());
+        gtk_widget_set_sensitive(next, canPage && !results.next.empty());
+        for (auto widget : {copy, exportCsv, exportJson}) gtk_widget_set_sensitive(widget, idle && !results.rows.columns.empty());
+        gtk_widget_set_visible(cancel, !idle);
+    }
+    void work(const char* name, std::function<void(GCancellable*)> runJob, std::function<void()> show) {
+        if (operation) return;
+        operation = g_cancellable_new();
+        controls();
+        message(name);
+        g_application_hold(app);
+        auto task = g_task_new(pageRoot, operation, +[](GObject*, GAsyncResult* asyncResult, gpointer data) {
+            auto view = static_cast<CqlView*>(data);
+            auto job = static_cast<Job*>(g_task_get_task_data(G_TASK(asyncResult)));
+            const bool visible = view->pageShown;
+            if (visible) {
+                if (g_cancellable_is_cancelled(view->operation)) view->message("CQL request cancelled.");
+                else if (!job->error.empty()) view->message(job->error);
+                else job->show();
+            }
+            g_clear_object(&view->operation);
+            if (visible) view->controls();
+            g_application_release(view->app);
+        }, this);
+        g_task_set_task_data(task, new Job{std::move(runJob), std::move(show), {}}, +[](gpointer data) {
+            delete static_cast<Job*>(data);
+        });
+        g_task_run_in_thread(task, +[](GTask* task, gpointer, gpointer data, GCancellable* token) {
+            auto job = static_cast<Job*>(data);
+            try { if (!g_cancellable_is_cancelled(token)) job->run(token); }
+            catch (const std::exception& error) { job->error = error.what(); }
+            g_task_return_boolean(task, true);
+        });
+        g_object_unref(task);
+    }
+    void display(CqlWorkspace::Page value) {
+        if (auto previous = gtk_widget_get_first_child(grid)) gtk_box_remove(GTK_BOX(grid), previous);
+        if (value.rows.columns != results.rows.columns) gridOptions = {};
+        results = std::move(value);
+        if (!results.rows.columns.empty()) gtk_box_append(GTK_BOX(grid), relationalGrid(results.rows, &gridOptions));
+    }
+    void resetResults() {
+        activeSource.clear();
+        page = 0;
+        pageStart.clear();
+        previousStarts.clear();
+        display({});
+        gtk_label_set_text(GTK_LABEL(resultTitle), "Results");
+        announceObject({});
+    }
+    void showCatalogue(CqlWorkspace::Catalogue value) {
+        const auto previous = table();
+        catalogue = std::move(value.tables);
+        auto labels = gtk_string_list_new(nullptr);
+        guint selected = catalogue.rows.empty() ? GTK_INVALID_LIST_POSITION : 0;
+        for (size_t index = 0; index < catalogue.rows.size(); ++index) {
+            const auto& row = catalogue.rows[index];
+            if (row[0] == previous) selected = index;
+            const auto label = row[0] + (row[1] == "0" ? " · No default TTL" : " · TTL " + row[1] + " s") +
+                " · GC grace " + row[2] + " s";
+            gtk_string_list_append(labels, label.c_str());
+        }
+        gtk_drop_down_set_model(GTK_DROP_DOWN(picker), G_LIST_MODEL(labels));
+        g_object_unref(labels);
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(picker), selected);
+        resetResults();
+        message(std::to_string(catalogue.rows.size()) + " tables" +
+            (value.cluster.empty() ? "" : " · " + value.cluster) + " · " + value.version);
+    }
+    void open() {
+        struct Opened { std::shared_ptr<const CqlWorkspace> workspace; CqlWorkspace::Catalogue catalogue; };
+        auto pending = std::make_shared<Opened>();
+        const auto source = input();
+        work("Discovering tables…", [source, pending](GCancellable* cancel) {
+            pending->workspace = std::make_shared<const CqlWorkspace>(source);
+            pending->catalogue = pending->workspace->discover(cancel);
+        }, [this, pending, source] {
+            session = std::move(pending->workspace);
+            gtk_editable_set_text(GTK_EDITABLE(address), "");
+            gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), "", 0);
+            gtk_drop_down_set_selected(GTK_DROP_DOWN(picker), GTK_INVALID_LIST_POSITION);
+            gtk_label_set_text(GTK_LABEL(title), (session->engine + " · " + session->identity()).c_str());
+            showCatalogue(std::move(pending->catalogue));
+            announceConnected(source, session->engine + " · " + session->identity());
+        });
+    }
+    void refreshCatalogue() {
+        if (!session) return;
+        auto pending = std::make_shared<CqlWorkspace::Catalogue>();
+        work("Refreshing CQL schema…", [current = session, pending](GCancellable* cancel) {
+            *pending = current->discover(cancel);
+        }, [this, pending] { showCatalogue(std::move(*pending)); });
+    }
+    void fetch(Mode mode, PageMove move = PageMove::first) {
+        auto source = mode == Mode::query ? query() : table();
+        if (!session || source.empty()) return;
+        if (move != PageMove::first && (mode != activeMode || source != activeSource)) return;
+        std::string token;
+        switch (move) {
+            case PageMove::first: break;
+            case PageMove::previous:
+                if (previousStarts.empty()) return;
+                token = previousStarts.back();
+                break;
+            case PageMove::next:
+                if (results.next.empty()) return;
+                token = results.next;
+                break;
+        }
+        auto pending = std::make_shared<CqlWorkspace::Page>();
+        work("Reading CQL…", [pending, current = session, source, mode, token](GCancellable* cancel) {
+            switch (mode) {
+                case Mode::rows: *pending = current->browse(source, token, cancel); break;
+                case Mode::columns: *pending = current->columns(source, token, cancel); break;
+                case Mode::indexes: *pending = current->indexes(source, token, cancel); break;
+                case Mode::query: *pending = current->query(source, token, cancel); break;
+            }
+        }, [this, pending, source, mode, move, token] {
+            switch (move) {
+                case PageMove::first:
+                    previousStarts.clear();
+                    page = 1;
+                    break;
+                case PageMove::previous:
+                    previousStarts.pop_back();
+                    --page;
+                    break;
+                case PageMove::next:
+                    if (previousStarts.size() == 100) previousStarts.erase(previousStarts.begin());
+                    previousStarts.push_back(std::move(pageStart));
+                    ++page;
+                    break;
+            }
+            pageStart = token;
+            activeMode = mode;
+            activeSource = source;
+            display(std::move(*pending));
+            const auto heading = mode == Mode::query ? "CQL results" :
+                mode == Mode::columns ? source + " · Columns and keys" : mode == Mode::indexes ? source + " · Indexes" : source;
+            gtk_label_set_text(GTK_LABEL(resultTitle), heading.c_str());
+            if (session) announceObject({session->identity(), mode == Mode::query ? "CQL query" : source,
+                mode == Mode::query ? "Query" : "Table", "Page " + std::to_string(page)});
+            const auto units = mode == Mode::columns ? " columns" : mode == Mode::indexes ? " indexes" : " rows";
+            message(mode == Mode::indexes && page == 1 && results.rows.rows.empty() && results.next.empty()
+                ? "No secondary indexes are visible for this table."
+                : "Page " + std::to_string(page) + " · " + std::to_string(results.rows.rows.size()) + units);
+        });
+    }
+    void exportResults(bool json) {
+        struct Destination { GObject* parent; std::string contents; };
+        auto visible = gridOptions.projected(results.rows);
+        auto context = new Destination{G_OBJECT(g_object_ref(pageRoot)), json ? visible.json() : visible.csv()};
+        auto dialog = gtk_file_dialog_new();
+        gtk_file_dialog_set_initial_name(dialog, json ? "cql-results.json" : "cql-results.csv");
+        gtk_file_dialog_save(dialog, window, nullptr, +[](GObject* source, GAsyncResult* result, gpointer data) {
+            std::unique_ptr<Destination> context(static_cast<Destination*>(data));
+            auto file = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(source), result, nullptr);
+            auto view = static_cast<CqlView*>(g_object_get_data(context->parent, "cql-workspace"));
+            if (file && view && view->pageShown) {
+                const bool saved = g_file_replace_contents(file, context->contents.data(), context->contents.size(), nullptr, false,
+                    G_FILE_CREATE_NONE, nullptr, nullptr, nullptr);
+                view->message(saved ? "Results exported." : "Could not export the results.");
+            }
+            if (file) g_object_unref(file);
+            g_object_unref(context->parent);
+        }, context);
+        g_object_unref(dialog);
+    }
+
+public:
+    bool verifyPaging(const auto& awaitOperation, const char* fixture) {
+        if (!g_regex_match_simple(R"(\A(cassandra|scylla)://cowboy_reader:cowboy-cql-fixture@127\.0\.0\.1:[0-9]+/cowboy_cql_fixture\z)",
+                                  fixture, G_REGEX_DEFAULT, G_REGEX_MATCH_DEFAULT)) return false;
+        const auto click = [&](GtkWidget* control) {
+            if (!gtk_widget_get_sensitive(control)) return false;
+            g_signal_emit_by_name(control, "clicked");
+            return awaitOperation([this] { return operation != nullptr; });
+        };
+        const auto currentSequence = [&]() -> std::string {
+            return results.rows.rows.empty() ? "" : results.rows.rows.front().front();
+        };
+        gtk_editable_set_text(GTK_EDITABLE(address), fixture);
+        if (!click(connectButton) || !session || table() != "shipments") return false;
+        auto buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
+        const char* sql = "SELECT sequence FROM shipments WHERE depot = 'western'";
+        gtk_text_buffer_set_text(buffer, sql, -1);
+        if (!click(run) || page != 1 || currentSequence() != "1" || gtk_widget_get_sensitive(previous)) return false;
+        if (!click(next) || page != 2 || currentSequence() != "101" || gtk_widget_get_sensitive(next)) return false;
+        gtk_text_buffer_set_text(buffer, "SELECT unknown_column FROM shipments", -1);
+        if (gtk_widget_get_sensitive(previous) || !click(run) || page != 2 || currentSequence() != "101" ||
+            std::string_view(gtk_label_get_text(GTK_LABEL(status))).find("unknown_column") == std::string_view::npos) return false;
+        gtk_text_buffer_set_text(buffer, sql, -1);
+        g_signal_emit_by_name(previous, "clicked");
+        if (!operation) return false;
+        g_cancellable_cancel(operation);
+        if (!awaitOperation([this] { return operation != nullptr; }) || page != 2 || currentSequence() != "101" ||
+            g_strcmp0(gtk_label_get_text(GTK_LABEL(status)), "CQL request cancelled.") != 0) return false;
+        if (!click(previous) || page != 1 || currentSequence() != "1" || gtk_widget_get_sensitive(previous)) return false;
+        if (!click(next) || page != 2 || currentSequence() != "101") return false;
+        if (!click(indexes) || activeMode != Mode::indexes || page != 1 || currentSequence() != "shipment_note_idx" ||
+            results.rows.rows[0][2].find("target: note") == std::string::npos || gtk_widget_get_sensitive(previous) ||
+            gtk_widget_get_sensitive(next)) return false;
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(picker), 1);
+        if (table() != "warehouses" || !click(indexes) || !results.rows.rows.empty() ||
+            g_strcmp0(gtk_label_get_text(GTK_LABEL(status)), "No secondary indexes are visible for this table.") != 0) return false;
+        g_signal_emit_by_name(disconnect, "clicked");
+        return page == 0 && !gtk_widget_get_sensitive(previous) && !gtk_widget_get_sensitive(next);
+    }
+
+    bool verifyWorkspaceControls(const auto& awaitOperation) {
+        session = std::make_shared<const CqlWorkspace>("cassandra://127.0.0.1/fixture");
+        CqlWorkspace::Catalogue catalog{"Fixture", "5.0", {}};
+        catalog.tables.rows = {{"shipments", "3600", "864000"}, {"warehouses", "0", "864000"}};
+        showCatalogue(catalog);
+        controls();
+        if (table() != "shipments" || !gtk_widget_get_sensitive(refresh) || gtk_widget_get_sensitive(next) ||
+            gtk_widget_get_sensitive(exportJson)) return false;
+
+        const auto seedPage = [&] {
+            activeMode = Mode::rows;
+            activeSource = table();
+            CqlWorkspace::Page sample;
+            sample.rows.columns = {"name"};
+            sample.rows.rows = {{"typed preview"}};
+            sample.next = "fixture-token";
+            display(std::move(sample));
+            controls();
+        };
+        seedPage();
+        if (!gtk_widget_get_sensitive(next) || !gtk_widget_get_sensitive(exportCsv)) return false;
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(picker), 1);
+        if (table() != "warehouses" || gtk_widget_get_sensitive(next) || gtk_widget_get_sensitive(exportCsv)) return false;
+        seedPage();
+        showCatalogue(std::move(catalog));
+        controls();
+        if (table() != "warehouses" || gtk_widget_get_sensitive(next) || gtk_widget_get_sensitive(exportJson)) return false;
+        seedPage();
+        auto current = session;
+        gtk_editable_set_text(GTK_EDITABLE(address), "http://127.0.0.1/");
+        if (!gtk_widget_get_sensitive(connectButton) || g_strcmp0(gtk_button_get_label(GTK_BUTTON(connectButton)), "Switch connection") != 0)
+            return false;
+        gtk_window_set_focus(window, nullptr);
+        open();
+        if (!awaitOperation([this] { return operation != nullptr; }) || session != current ||
+            table() != "warehouses" || !gtk_widget_get_sensitive(next) || !gtk_widget_get_sensitive(exportCsv) ||
+            !g_str_has_prefix(gtk_label_get_text(GTK_LABEL(status)), "Enter a CQL URI")) return false;
+        work("Cancelling fixture…", [](GCancellable*) { }, [] { });
+        if (!requestClose()) return false;
+        pageShown = false;
+        if (!awaitOperation([this] { return operation != nullptr; })) return false;
+        pageShown = true;
+        controls();
+        if (!gtk_widget_get_sensitive(refresh) || !gtk_widget_get_sensitive(next)) return false;
+        g_signal_emit_by_name(disconnect, "clicked");
+        return !gtk_widget_get_sensitive(refresh) && !gtk_widget_get_sensitive(read);
+    }
+
+    // Leaving the page stops a running request and keeps the session, as closing the old window did.
+    bool requestClose() {
+        if (operation) g_cancellable_cancel(operation);
+        gtk_editable_set_text(GTK_EDITABLE(address), "");
+        return true;
+    }
+
+    void connectAddress(const std::string& value) {
+        if (operation) return;
+        gtk_editable_set_text(GTK_EDITABLE(address), value.c_str());
+        open();
+    }
+
+    CqlView(GtkWindow* window, GApplication* app, EngineConnectionLibrary* library = nullptr)
+        : EnginePage(library), window(window), app(app) {
+        auto panel = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+        gtk_widget_add_css_class(panel, "engine-content");
+        pageRoot = panel;
+        // Connection controls; the shell shows them from the sidebar's connection menu.
+        title = caption("Cassandra and ScyllaDB · Not connected");
+        auto connection = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        address = gtk_password_entry_new();
+        gtk_widget_set_tooltip_text(address, "CQL connection URI with a keyspace");
+        gtk_widget_set_hexpand(address, true);
+        gtk_box_append(GTK_BOX(connection), address);
+        connectButton = button(connection, "Connect", G_CALLBACK(+[](CqlView* self) { self->open(); }), this);
+        gtk_widget_add_css_class(connectButton, "suggested-action");
+        disconnect = button(connection, "Disconnect", G_CALLBACK(+[](CqlView* self) {
+            self->session.reset();
+            gtk_editable_set_text(GTK_EDITABLE(self->address), "");
+            self->catalogue = {};
+            gtk_drop_down_set_model(GTK_DROP_DOWN(self->picker), nullptr);
+            gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(self->editor)), "", 0);
+            self->resetResults();
+            gtk_label_set_text(GTK_LABEL(self->title), "Cassandra and ScyllaDB · Not connected");
+            self->message("Enter a CQL connection URI.");
+            self->announceDisconnected();
+            self->controls();
+        }), this);
+        auto area = connectionArea(title, connection);
+        attachSavedConnections("cql", {CqlWorkspace::splitPassword, CqlWorkspace::withPassword, CqlWorkspace::signsIn},
+            [this](const std::string& value) { connectAddress(value); }, [this] { return input(); }, connection);
+
+        // Sidebar: the keyspace's tables.
+        auto tables = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+        gtk_widget_add_css_class(tables, "sidebar-objects");
+        gtk_box_append(GTK_BOX(tables), capsLabel("Tables"));
+        picker = gtk_drop_down_new(nullptr, nullptr);
+        gtk_accessible_update_property(GTK_ACCESSIBLE(picker), GTK_ACCESSIBLE_PROPERTY_LABEL, "Table", -1);
+        gtk_box_append(GTK_BOX(tables), picker);
+        refresh = button(tables, "Refresh schema", G_CALLBACK(+[](CqlView* self) { self->refreshCatalogue(); }), this);
+        gtk_widget_add_css_class(refresh, "flat");
+        sidebarRoot = tables;
+
+        // Content: Rows / Columns and keys / Indexes, the CQL editor, then results.
+        auto modes = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+        read = button(modes, "Browse rows", G_CALLBACK(+[](CqlView* self) { self->fetch(Mode::rows); }), this);
+        structure = button(modes, "Columns and keys", G_CALLBACK(+[](CqlView* self) { self->fetch(Mode::columns); }), this);
+        indexes = button(modes, "Indexes", G_CALLBACK(+[](CqlView* self) { self->fetch(Mode::indexes); }), this);
+        gtk_box_append(GTK_BOX(panel), toolbarRow(segmented(modes), {}));
+        auto queryCaption = caption("CQL query · one read-only SELECT");
+        gtk_widget_add_css_class(queryCaption, "fact-caption");
+        gtk_box_append(GTK_BOX(panel), queryCaption);
+        editor = gtk_text_view_new();
+        gtk_text_view_set_monospace(GTK_TEXT_VIEW(editor), true);
+        gtk_widget_add_css_class(editor, "sql-editor");
+        gtk_widget_set_tooltip_text(editor, "One read-only CQL SELECT statement");
+        auto queryScroll = gtk_scrolled_window_new();
+        gtk_widget_add_css_class(queryScroll, "editor-frame");
+        gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(queryScroll), 80);
+        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(queryScroll), editor);
+        gtk_box_append(GTK_BOX(panel), queryScroll);
+        auto tools = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        gtk_box_append(GTK_BOX(panel), tools);
+        run = button(tools, "Run SELECT", G_CALLBACK(+[](CqlView* self) { self->fetch(Mode::query); }), this);
+        gtk_widget_add_css_class(run, "suggested-action");
+        resultTitle = caption("Results");
+        gtk_widget_add_css_class(resultTitle, "fact-caption");
+        gtk_widget_set_hexpand(resultTitle, true);
+        gtk_widget_set_margin_start(resultTitle, 8);
+        gtk_box_append(GTK_BOX(tools), resultTitle);
+        previous = button(tools, "Previous page",
+            G_CALLBACK(+[](CqlView* self) { self->fetch(self->activeMode, PageMove::previous); }), this);
+        next = button(tools, "Next page",
+            G_CALLBACK(+[](CqlView* self) { self->fetch(self->activeMode, PageMove::next); }), this);
+        copy = button(tools, "Copy CSV", G_CALLBACK(+[](CqlView* self) {
+            gdk_clipboard_set_text(gtk_widget_get_clipboard(self->grid), self->gridOptions.projected(self->results.rows).csv().c_str());
+        }), this);
+        exportCsv = button(tools, "Export CSV", G_CALLBACK(+[](CqlView* self) { self->exportResults(false); }), this);
+        exportJson = button(tools, "Export JSON", G_CALLBACK(+[](CqlView* self) { self->exportResults(true); }), this);
+        cancel = button(tools, "Cancel", G_CALLBACK(+[](CqlView* self) { g_cancellable_cancel(self->operation); }), this);
+        for (auto tool : {previous, next, copy, exportCsv, exportJson, cancel}) gtk_widget_add_css_class(tool, "tool");
+        cancelButton = cancel;
+        bindWorkspaceShortcuts(panel, run, cancel);
+        grid = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+        gtk_widget_set_vexpand(grid, true);
+        gtk_box_append(GTK_BOX(panel), grid);
+        status = caption("Enter a CQL connection URI, including its keyspace.");
+        gtk_label_set_selectable(GTK_LABEL(status), true);
+        gtk_label_set_wrap(GTK_LABEL(status), true);
+        gtk_box_append(GTK_BOX(area), status);
+        adoptNotice(status);
+        g_signal_connect_swapped(address, "changed", G_CALLBACK(+[](CqlView* self) { self->controls(); }), this);
+        g_signal_connect_swapped(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), "changed",
+            G_CALLBACK(+[](CqlView* self) { self->controls(); }), this);
+        g_signal_connect_swapped(picker, "notify::selected", G_CALLBACK(+[](CqlView* self) {
+            if (!self->operation && self->activeMode != Mode::query && !self->activeSource.empty()) {
+                self->resetResults();
+                self->message("Choose Browse rows or Columns and keys.");
+            }
+            self->controls();
+        }), this);
+        g_signal_connect_swapped(panel, "map", G_CALLBACK(+[](CqlView* self) { self->controls(); }), this);
+        controls();
+    }
+
+    void show() { controls(); }
+};

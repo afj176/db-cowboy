@@ -1,0 +1,94 @@
+// `dbcowboy --check-sqlite`. Included inside main.cpp's anonymous namespace.
+int runSqliteCheck() {
+        try {
+            const auto file = g_getenv("DBCOWBOY_TEST_SQLITE_FILE");
+            if (!file) throw std::runtime_error("Set DBCOWBOY_TEST_SQLITE_FILE to the disposable SQLite fixture.");
+            const SqliteWorkspace sqlite(file);
+            auto require = [](bool value, const char* error) { if (!value) throw std::runtime_error(error); };
+            require(sqlite.protectsExportDestination(file) && sqlite.protectsExportDestination(std::string(file) + "-wal") &&
+                !sqlite.protectsExportDestination(std::string(file) + ".csv"),
+                "SQLite export destination protection rejected the wrong file.");
+            if (const auto alias = g_getenv("DBCOWBOY_TEST_SQLITE_FILE_ALIAS"))
+                require(sqlite.protectsExportDestination(alias), "SQLite export destination protection missed a hard link.");
+            const std::unique_ptr<char, decltype(&g_free)> isolated(g_dir_make_tmp("dbcowboy-sqlite-XXXXXX", nullptr), g_free);
+            require(isolated != nullptr, "Could not create a temporary SQLite replacement fixture.");
+            struct ReplacementFixture {
+                std::filesystem::path directory, selected, original;
+                ~ReplacementFixture() {
+                    std::error_code error;
+                    std::filesystem::remove(selected, error);
+                    std::filesystem::remove(original, error);
+                    std::filesystem::remove(directory, error);
+                }
+            } paths{isolated.get(), std::filesystem::path(isolated.get()) / "selected.db",
+                    std::filesystem::path(isolated.get()) / "original.db"};
+            std::filesystem::copy_file(file, paths.selected);
+            const SqliteWorkspace opened(paths.selected);
+            std::filesystem::create_hard_link(paths.selected, paths.original);
+            std::filesystem::remove(paths.selected);
+            std::filesystem::copy_file(paths.original, paths.selected);
+            try {
+                (void)opened.discover(nullptr);
+                throw std::logic_error("The SQLite workspace followed a replacement file without reopening.");
+            } catch (const std::runtime_error& error) {
+                if (std::string_view(error.what()).find("Reopen it to continue.") == std::string_view::npos) throw;
+            }
+            const SqliteWorkspace replacement(paths.selected);
+            require(opened.protectsExportDestination(paths.original) &&
+                !replacement.protectsExportDestination(paths.original) && replacement.discover(nullptr).relations.size() == 4,
+                "SQLite export protection or explicit reopen lost the selected file identity.");
+            const auto overview = sqlite.discover(nullptr);
+            require(overview.relations.size() == 4 && overview.bytes > 0, "SQLite file metadata or schema discovery failed.");
+            const auto healthy = sqlite.checkIntegrity(nullptr);
+            require(!healthy.truncated && healthy.rows == std::vector<std::vector<std::string>>{{"ok"}},
+                "SQLite did not report a healthy file.");
+            if (const auto path = g_getenv("DBCOWBOY_TEST_SQLITE_FAULTY_FILE")) {
+                const auto faulty = SqliteWorkspace(path).checkIntegrity(nullptr);
+                require(faulty.truncated && faulty.rows.size() == 20 && std::ranges::all_of(faulty.rows, [](const auto& row) {
+                    return row.front().find("NULL value in ") != std::string::npos;
+                }), "SQLite integrity errors were hidden or unbounded.");
+            }
+            const auto table = std::ranges::find(overview.relations, "ship\"ments", &SqliteWorkspace::Relation::name);
+            require(table != overview.relations.end(), "SQLite did not find the quoted table.");
+            const auto columns = sqlite.structure(*table, nullptr);
+            require(columns.rows.size() == 4 && columns.rows.back().back() == "Stored generated", "SQLite generated column metadata failed.");
+            const auto indexes = sqlite.indexes(*table, nullptr);
+            require(!indexes.truncated && indexes.rows.size() == 2 && indexes.rows.front() ==
+                std::vector<std::string>{"shipment\"sort", "1", "(expression)", "DESC", "NOCASE", "Yes", "Explicit", "Yes"} &&
+                indexes.rows.back()[2] == "id", "SQLite index terms, partial flag, or collation failed.");
+            const auto lanes = std::ranges::find(overview.relations, "shipping lanes", &SqliteWorkspace::Relation::name);
+            const auto notes = std::ranges::find(overview.relations, "lane notes", &SqliteWorkspace::Relation::name);
+            require(lanes != overview.relations.end() && notes != overview.relations.end(), "SQLite foreign-key fixture tables are missing.");
+            const auto primary = sqlite.indexes(*lanes, nullptr);
+            require(primary.rows.size() == 2 && std::ranges::all_of(primary.rows, [](const auto& row) { return row[6] == "Primary key"; }),
+                "SQLite WITHOUT ROWID primary key metadata failed.");
+            const auto keys = sqlite.foreignKeys(*notes, nullptr);
+            std::vector<std::string> explicitColumns, implicitColumns;
+            for (const auto& key : keys.rows) {
+                if (key[6] == "RESTRICT") explicitColumns.push_back(key[1] + ":" + key[2] + ":" + key[4] + ":" + key[5]);
+                if (key[6] == "SET NULL") implicitColumns.push_back(key[4]);
+            }
+            require(keys.rows.size() == 4 && explicitColumns == std::vector<std::string>{"1:zone:zone:CASCADE", "2:code:code:CASCADE"} &&
+                implicitColumns == std::vector<std::string>{"(parent primary key)", "(parent primary key)"},
+                "SQLite foreign-key metadata lost composite or implicit column mappings.");
+            const auto first = sqlite.browse(*table, 0, nullptr), second = sqlite.browse(*table, 1, nullptr);
+            require(first.rows.size() == 100 && first.truncated && second.rows.size() == 21 && !second.truncated &&
+                second.rows[0][0] == "101" && first.isNull(0, 1) && first.rows[0][2] == "X'FF0009' · 3 bytes",
+                "SQLite typed previews or paging failed.");
+            auto read = sqlite.query("SELECT id AS value,note AS value FROM outbound WHERE id = 2; -- one statement", false, nullptr);
+            require(read.rows.size() == 1 && read.rows[0][1] == "Shipment 2" && read.columns[0] == read.columns[1],
+                "SQLite read query failed.");
+            require(sqlite.query("SELECT * FROM outbound WHERE id = 9", true, nullptr).rows.size() == 1, "SQLite query plan failed.");
+            for (const auto text : {"DELETE FROM \"ship\"\"ments\"", "ATTACH ':memory:' AS other", "SELECT load_extension('disabled')",
+                "PRAGMA query_only=OFF", "PRAGMA main.integrity_check", "SELECT 1; SELECT 2"}) {
+                try { sqlite.query(text, false, nullptr); }
+                catch (const std::invalid_argument&) { continue; }
+                throw std::runtime_error("SQLite accepted a blocked statement.");
+            }
+            std::cout << "SQLite file discovery, metadata, typed previews, paging, query plans and read-only checks passed.\n";
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+}

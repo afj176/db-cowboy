@@ -1,0 +1,644 @@
+import Foundation
+
+struct RedisFailure: LocalizedError {
+    let errorDescription: String?
+    init(_ description: String) { errorDescription = description }
+}
+
+private struct RedisWrongType: LocalizedError {
+    let errorDescription: String? = "The key changed type. Refresh the selection."
+}
+
+protocol RedisTransport: Sendable {
+    func open() async throws
+    func send(_ data: Data) async throws
+    func receive() async throws -> Data
+    func cancel()
+}
+
+private actor RedisInspectionFixture: RedisTransport {
+    let exchange: [([String], String)]
+    private var index = 0
+
+    init(_ exchange: [([String], String)]) { self.exchange = exchange }
+    func open() async throws { }
+    nonisolated func cancel() { }
+
+    func send(_ data: Data) async throws {
+        guard index < exchange.count else { throw RedisFailure("Unexpected command after the Redis inspection fixture ended.") }
+        let arguments = exchange[index].0
+        let expected = "*\(arguments.count)\r\n" + arguments.map { "$\($0.utf8.count)\r\n\($0)\r\n" }.joined()
+        guard data == Data(expected.utf8) else {
+            throw RedisFailure("The Redis inspection fixture received an unexpected command at position \(index + 1).")
+        }
+    }
+
+    func receive() async throws -> Data {
+        guard index < exchange.count else { throw RedisFailure("Redis inspection fixture exhausted.") }
+        defer { index += 1 }
+        return Data(exchange[index].1.utf8)
+    }
+
+    var finished: Bool { index == exchange.count }
+}
+
+private enum RedisReply {
+    case data(Data), number(Int64), array([RedisReply]), failure(String), missing
+
+    func bytes() throws -> Data {
+        guard case .data(let value) = self else { throw RedisFailure("Redis returned an unexpected byte sequence.") }
+        return value
+    }
+
+    func count() throws -> Int64 {
+        guard case .number(let value) = self else { throw RedisFailure("Redis returned an unexpected number.") }
+        return value
+    }
+
+    func members() throws -> [RedisReply] {
+        guard case .array(let value) = self else { throw RedisFailure("Redis returned an unexpected collection.") }
+        return value
+    }
+}
+
+private final class RedisWire {
+    private let transport: any RedisTransport
+    private var buffer = Data()
+    private var position = 0
+    private var received = 0
+    private var frameBudget = 0
+    private static let byteLimit = 16 * 1024 * 1024
+
+    init(_ transport: any RedisTransport) { self.transport = transport }
+
+    func command(_ name: String, key: Data? = nil, allowUnavailable: Bool = false, _ arguments: String...) async throws -> RedisReply {
+        var parts = [Data(name.utf8)]
+        if let key { parts.append(key) }
+        parts.append(contentsOf: arguments.map { Data($0.utf8) })
+        var encoded = Data("*\(parts.count)\r\n".utf8)
+        for part in parts {
+            encoded.append(contentsOf: "$\(part.count)\r\n".utf8)
+            encoded.append(part)
+            encoded.append(contentsOf: [13, 10])
+        }
+        try Task.checkCancellation()
+        try await transport.send(encoded)
+        received = 0
+        frameBudget = 12_000
+        let reply = try await readFrame(depth: 0)
+        if case .failure(let detail) = reply {
+            if allowUnavailable && (detail.hasPrefix("NOPERM ") || detail.hasPrefix("ERR unknown command ")) { return .missing }
+            if detail.hasPrefix("WRONGTYPE") { throw RedisWrongType() }
+            if detail.hasPrefix("MOVED") || detail.hasPrefix("ASK") {
+                throw RedisFailure("The key belongs to another Redis cluster node.")
+            }
+            if name == "AUTH" { throw RedisFailure("Redis rejected the credentials.") }
+            throw RedisFailure("Redis declined the read. Check the account’s permissions and database number.")
+        }
+        return reply
+    }
+
+    private func readFrame(depth: Int) async throws -> RedisReply {
+        guard depth < 8, frameBudget > 0 else { throw RedisFailure("The Redis response exceeded the preview limit.") }
+        frameBudget -= 1
+        if position > 65_536 {
+            buffer = Data(buffer[position...])
+            position = 0
+        }
+        let header = try await line()
+        guard let kind = header.first else { throw RedisFailure("Redis returned an empty protocol frame.") }
+        let payload = header.dropFirst()
+        switch kind {
+        case 43: return .data(Data(payload))    // +
+        case 45: return .failure(String(decoding: payload, as: UTF8.self))    // -
+        case 58:    // :
+            guard let count = Int64(String(decoding: payload, as: UTF8.self)) else {
+                throw RedisFailure("Redis returned an invalid integer.")
+            }
+            return .number(count)
+        case 36, 42:    // $ and *
+            guard let length = Int(String(decoding: payload, as: UTF8.self)), length >= -1 else {
+                throw RedisFailure("Redis returned an invalid frame length.")
+            }
+            if length == -1 { return .missing }
+            if kind == 36 {
+                guard length <= Self.byteLimit else { throw RedisFailure("The Redis value exceeded the preview limit.") }
+                try await ensure(length + 2)
+                let end = position + length
+                guard buffer[end] == 13, buffer[end + 1] == 10 else { throw RedisFailure("Redis returned an invalid byte sequence.") }
+                let data = Data(buffer[position..<end])
+                position = end + 2
+                return .data(data)
+            }
+            guard length <= frameBudget else { throw RedisFailure("The Redis collection exceeded the preview limit.") }
+            var replies: [RedisReply] = []
+            replies.reserveCapacity(length)
+            for _ in 0..<length { replies.append(try await readFrame(depth: depth + 1)) }
+            return .array(replies)
+        default: throw RedisFailure("Redis returned an unsupported protocol frame.")
+        }
+    }
+
+    private func line() async throws -> Data {
+        while true {
+            if let end = buffer[position...].firstIndex(of: 13) {
+                guard end - position <= 1024 else { throw RedisFailure("The Redis protocol line was too long.") }
+                try await ensure(end - position + 2)
+                guard buffer[end + 1] == 10 else { throw RedisFailure("Redis returned an invalid protocol line.") }
+                let line = Data(buffer[position..<end])
+                position = end + 2
+                return line
+            }
+            guard buffer.count - position <= 1024 else { throw RedisFailure("The Redis protocol line was too long.") }
+            try await refill()
+        }
+    }
+
+    private func ensure(_ count: Int) async throws {
+        while buffer.count - position < count { try await refill() }
+    }
+
+    private func refill() async throws {
+        try Task.checkCancellation()
+        let segment = try await transport.receive()
+        guard !segment.isEmpty else { throw RedisFailure("Redis closed the connection.") }
+        received += segment.count
+        guard received <= Self.byteLimit else { throw RedisFailure("The Redis response exceeded the preview limit.") }
+        buffer.append(segment)
+    }
+}
+
+struct RedisWorkspace: Sendable {
+    struct Endpoint: Sendable {
+        let host: String
+        let port: UInt16
+        let database: Int
+        let user: String?
+        let password: String?
+        let tls: Bool
+        var identity: String {
+            "\(host.contains(":") ? "[\(host)]" : host):\(port) · DB \(database)"
+        }
+    }
+
+    struct Keys: Sendable {
+        var values: [Data] = []
+        var cursor = "0"
+        var limited = false
+    }
+
+    struct KeyGroup: Identifiable {
+        let id: Data
+        var indexes: [Int]
+        var label: String { id.isEmpty ? "Other keys" : RedisWorkspace.display(id) + ":*" }
+    }
+
+    static func groupKeys(_ keys: [Data]) -> [KeyGroup] {
+        var groups: [KeyGroup] = []
+        var positions: [Data: Int] = [:]
+        for (index, key) in keys.enumerated() {
+            let prefix = key.firstIndex(of: 0x3A).map { Data(key[..<$0]) } ?? Data()
+            if let position = positions[prefix] {
+                groups[position].indexes.append(index)
+            } else {
+                positions[prefix] = groups.count
+                groups.append(KeyGroup(id: prefix, indexes: [index]))
+            }
+        }
+        return groups
+    }
+
+    struct Entry: Identifiable, Sendable {
+        let id: Int
+        let name: String
+        let value: String
+    }
+
+    struct Inspection: Sendable {
+        let type: String
+        var ttl: Int64 = -2
+        var count: Int64?
+        var cursor = "0"
+        var entries: [Entry] = []
+        var limited = false
+    }
+
+    typealias TransportFactory = @Sendable (Endpoint) throws -> any RedisTransport
+    private let settings: Endpoint
+    private let makeTransport: TransportFactory
+    private static let previewLimit = 2048
+    private static let hashScan = "HSCAN"
+    private static let scanCount = "100"
+
+    static func scanPattern(_ pattern: String) -> String { pattern.isEmpty ? "*" : pattern }
+
+    // Redis matches the bytes supplied on the wire. Swift String equality treats canonical variants as equal.
+    static func matchesScanPattern(_ first: String, _ second: String) -> Bool {
+        scanPattern(first).utf8.elementsEqual(scanPattern(second).utf8)
+    }
+
+    var identity: String { settings.identity }
+    var databaseName: String { "db\(settings.database)" }
+
+    static func describeExpiration(_ milliseconds: Int64) -> String {
+        if milliseconds == -2 { return "Key unavailable" }
+        if milliseconds == -1 { return "No expiration" }
+        let seconds = milliseconds / 1_000
+        if seconds >= 86_400 { return "\(seconds / 86_400) d \(seconds / 3_600 % 24) h" }
+        if seconds >= 3_600 { return "\(seconds / 3_600) h \(seconds / 60 % 60) m" }
+        if seconds >= 60 { return "\(seconds / 60) m \(seconds % 60) s" }
+        if seconds > 0 { return "\(seconds) s" }
+        return "Less than 1 s"
+    }
+
+    init(address: String, makeTransport: @escaping TransportFactory) throws {
+        settings = try Self.parse(address)
+        self.makeTransport = makeTransport
+    }
+
+    static func parse(_ address: String) throws -> Endpoint {
+        guard let uri = URLComponents(string: address), let scheme = uri.scheme?.lowercased(),
+              scheme == "redis" || scheme == "rediss", let hostname = uri.host, !hostname.isEmpty,
+              uri.query == nil, uri.fragment == nil, let port = UInt16(exactly: uri.port ?? 6379), port > 0
+        else { throw RedisFailure("Enter a redis:// or rediss:// URI with an optional database number.") }
+        let path = uri.percentEncodedPath
+        let database: Int
+        if path.isEmpty || path == "/" {
+            database = 0
+        } else {
+            let number = path.dropFirst()
+            guard path.first == "/", !number.isEmpty, number.utf8.allSatisfy({ (48...57).contains($0) }),
+                  let valid = Int32(number)
+            else { throw RedisFailure("The Redis database must be a nonnegative number.") }
+            database = Int(valid)
+        }
+        let user = uri.user.flatMap { $0.isEmpty ? nil : $0 }
+        let host = hostname.hasPrefix("[") && hostname.hasSuffix("]") ? String(hostname.dropFirst().dropLast()) : hostname
+        if user != nil && uri.password == nil { throw RedisFailure("Include a password after the colon in the Redis URI.") }
+        // AUTH over plain TCP sends the password in clear text; only allow that on this machine.
+        let loopback = host == "localhost" || host == "::1" || host.hasPrefix("127.")
+        if uri.password != nil && scheme == "redis" && !loopback {
+            throw RedisFailure("Use rediss:// to send a Redis password to a remote server.")
+        }
+        return Endpoint(host: host, port: port, database: database, user: user, password: uri.password, tls: scheme == "rediss")
+    }
+
+    private func withConnection<T: Sendable>(verifyStandalone: Bool = false,
+        _ action: @escaping @Sendable (RedisWire) async throws -> T) async throws -> T {
+        let transport = try makeTransport(settings)
+        return try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask {
+                try await withTaskCancellationHandler {
+                    defer { transport.cancel() }
+                    try Task.checkCancellation()
+                    try await transport.open()
+                    let wire = RedisWire(transport)
+                    if let password = settings.password {
+                        if let user = settings.user { _ = try await wire.command("AUTH", user, password) }
+                        else { _ = try await wire.command("AUTH", password) }
+                    }
+                    if verifyStandalone {
+                        let info = try await wire.command("INFO", allowUnavailable: true, "server")
+                        if case .data(let text) = info {
+                            let fields = String(decoding: text, as: UTF8.self).split(whereSeparator: \.isNewline)
+                            if fields.contains("redis_mode:cluster") || fields.contains("redis_mode:sentinel") {
+                                throw RedisFailure("Choose a standalone Redis endpoint for key browsing.")
+                            }
+                        }
+                    }
+                    if settings.database != 0 { _ = try await wire.command("SELECT", String(settings.database)) }
+                    return try await action(wire)
+                } onCancel: {
+                    transport.cancel()
+                }
+            }
+            group.addTask {
+                try await Task.sleep(nanoseconds: 12_000_000_000)
+                throw RedisFailure("Redis timed out. Check the endpoint and network.")
+            }
+            defer { group.cancelAll() }
+            guard let result = try await group.next() else { throw CancellationError() }
+            return result
+        }
+    }
+
+    func scan(_ pattern: String, cursor: String, verifyStandalone: Bool = false) async throws -> Keys {
+        try Self.checkCursor(cursor)
+        return try await withConnection(verifyStandalone: verifyStandalone) { wire in
+            let reply = try await wire.command("SCAN", cursor, "MATCH", Self.scanPattern(pattern), "COUNT", "100")
+            let (next, members) = try Self.scanParts(reply)
+            let values = try members.prefix(Self.previewLimit).map { try $0.bytes() }
+            return Keys(values: values, cursor: next, limited: members.count > values.count)
+        }
+    }
+
+    func inspect(_ key: Data, filter: String, cursor: String) async throws -> Inspection {
+        return try await withConnection { wire in
+            let missing = Inspection(type: "none")
+            for attempt in 0..<2 {
+                let type = try String(decoding: await wire.command("TYPE", key: key).bytes(), as: UTF8.self)
+                if type == "none" { return missing }
+                var preview: Inspection
+                do { preview = try await readEntries(wire, key: key, type: type, filter: filter, cursor: attempt == 0 ? cursor : "0") }
+                catch is RedisWrongType { continue }
+                let observedType = try String(decoding: await wire.command("TYPE", key: key).bytes(), as: UTF8.self)
+                if observedType == "none" { return missing }
+                if observedType != type { continue }
+                preview.ttl = try await wire.command("PTTL", key: key).count()
+                return preview.ttl == -2 ? missing : preview
+            }
+            throw RedisFailure("The Redis key changed while it was being read. Refresh the key.")
+        }
+    }
+
+    private func readEntries(_ wire: RedisWire, key: Data, type: String, filter: String, cursor: String) async throws -> Inspection {
+        let continuation = try Self.entryContinuation(type: type, cursor: cursor)
+        var result = Inspection(type: type)
+        switch type {
+        case "hash", "set":
+            let isHash = type == "hash"
+            result.count = try await wire.command(isHash ? "HLEN" : "SCARD", key: key).count()
+            let response = isHash
+                ? try await wire.command(Self.hashScan, key: key, continuation, "MATCH", Self.scanPattern(filter), "COUNT", Self.scanCount)
+                : try await wire.command("SSCAN", key: key, continuation, "COUNT", "100")
+            let (next, members) = try Self.scanParts(response)
+            result.cursor = next == "0" ? next : "\(type):\(next)"
+            result.entries = try Self.entries(members, pairs: isHash)
+            result.limited = members.count / (isHash ? 2 : 1) > result.entries.count
+        case "string":
+            result.count = try await wire.command("STRLEN", key: key).count()
+            let data = try await wire.command("GETRANGE", key: key, "0", "4095").bytes()
+            result.entries = [Entry(id: 0, name: "Value", value: Self.display(data))]
+            result.limited = (result.count ?? 0) > data.count
+        case "list", "zset":
+            guard let offset = Int64(continuation), offset >= 0, offset <= Int64.max - 100 else {
+                throw RedisFailure("The Redis entry offset is invalid.")
+            }
+            let sorted = type == "zset"
+            result.count = try await wire.command(sorted ? "ZCARD" : "LLEN", key: key).count()
+            let first = String(offset), last = String(offset + 99)
+            let response = sorted
+                ? try await wire.command("ZRANGE", key: key, first, last, "WITHSCORES")
+                : try await wire.command("LRANGE", key: key, first, last)
+            result.entries = try Self.entries(response.members(), pairs: sorted, offset: offset)
+            if !result.entries.isEmpty, (result.count ?? 0) - offset > result.entries.count {
+                result.cursor = "\(type):\(offset + Int64(result.entries.count))"
+            }
+        case "stream":
+            result.count = try await wire.command("XLEN", key: key).count()
+            let start = continuation == "0" ? "-" : continuation
+            let messages = try await wire.command("XRANGE", key: key, start, "+", "COUNT", "101").members()
+            for message in messages.prefix(100) {
+                let pair = try message.members()
+                guard pair.count == 2 else { throw RedisFailure("Redis returned an incomplete stream entry.") }
+                let fields = try pair[1].members()
+                guard fields.count.isMultiple(of: 2) else { throw RedisFailure("Redis returned an incomplete stream field.") }
+                let summary = try Self.entries(Array(fields.prefix(16)), pairs: true)
+                    .map { "\($0.name) = \($0.value)" }.joined(separator: " · ")
+                result.entries.append(Entry(id: result.entries.count, name: try Self.display(pair[0].bytes()), value: summary))
+                result.limited = result.limited || fields.count > 16
+            }
+            if messages.count > 100 {
+                let unread = try messages[100].members()
+                guard unread.count == 2 else { throw RedisFailure("Redis returned an incomplete stream entry.") }
+                result.cursor = "stream:\(Self.display(try unread[0].bytes()))"
+            }
+        default: break
+        }
+        return result
+    }
+
+    private static func entryContinuation(type: String, cursor: String) throws -> String {
+        if cursor == "0" { return cursor }
+        guard let separator = cursor.firstIndex(of: ":") else {
+            try checkCursor(cursor)
+            return type == "hash" || type == "set" ? cursor : "0"
+        }
+        guard cursor[..<separator] == type else { return "0" }
+        let value = String(cursor[cursor.index(after: separator)...])
+        if type == "stream" {
+            let parts = value.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2, parts.allSatisfy({ (try? checkCursor(String($0))) != nil }) else {
+                throw RedisFailure("The Redis stream entry ID is invalid.")
+            }
+        } else {
+            try checkCursor(value)
+        }
+        return value
+    }
+
+    private static func checkCursor(_ cursor: String) throws {
+        guard !cursor.isEmpty, cursor.utf8.allSatisfy({ (48...57).contains($0) }), UInt64(cursor) != nil else {
+            throw RedisFailure("Redis returned an invalid scan cursor.")
+        }
+    }
+
+    private static func scanParts(_ response: RedisReply) throws -> (String, [RedisReply]) {
+        let values = try response.members()
+        guard values.count == 2 else { throw RedisFailure("Redis returned an incomplete scan response.") }
+        let cursor = try String(decoding: values[0].bytes(), as: UTF8.self)
+        try checkCursor(cursor)
+        return (cursor, try values[1].members())
+    }
+
+    private static func entries(_ values: [RedisReply], pairs: Bool, offset: Int64 = 0) throws -> [Entry] {
+        if pairs && values.count % 2 != 0 { throw RedisFailure("Redis returned an incomplete field or score.") }
+        let stride = pairs ? 2 : 1
+        return try (0..<min(previewLimit, values.count / stride)).map { index in
+            let name = pairs ? try display(values[index * stride].bytes()) : String(offset + Int64(index) + 1)
+            let value = try display(values[index * stride + stride - 1].bytes())
+            return Entry(id: index, name: name, value: value)
+        }
+    }
+
+    static func hashCommandPreview(_ key: Data, filter: String, cursor: String) -> String {
+        let position = cursor.hasPrefix("hash:") ? String(cursor.dropFirst(5)) : cursor
+        return "\(hashScan) \(commandArgument(key)) \(position) MATCH \(commandArgument(Data(scanPattern(filter).utf8))) COUNT \(scanCount)"
+    }
+
+    private static let hexDigits = Array("0123456789ABCDEF".utf8)
+
+    private static func commandArgument(_ data: Data, limit: Int = 128) -> String {
+        var output: [UInt8] = [34]
+        output.reserveCapacity(min(data.count, limit) + 2)
+        for byte in data.prefix(limit) {
+            switch byte {
+            case 34, 92: output.append(92); output.append(byte)
+            case 32..<127: output.append(byte)
+            default:
+                output.append(92)
+                output.append(120)
+                output.append(hexDigits[Int(byte >> 4)])
+                output.append(hexDigits[Int(byte & 15)])
+            }
+        }
+        output.append(34)
+        return String(decoding: output, as: UTF8.self) + (data.count > limit ? "…" : "")
+    }
+
+    static func clipboardKey(_ data: Data) -> (text: String, escaped: Bool) {
+        if let text = String(data: data, encoding: .utf8), !text.isEmpty,
+           !text.unicodeScalars.contains(where: { $0.value < 32 || (127...159).contains($0.value) }) {
+            return (text, false)
+        }
+        return (commandArgument(data, limit: data.count), true)
+    }
+
+    static func display(_ data: Data) -> String {
+        if data.isEmpty { return "\"\"" }
+        var length = min(data.count, 240)
+        while length < data.count && length > 0 && data[length] & 0xc0 == 0x80 { length -= 1 }
+        if let text = String(data: data.prefix(length), encoding: .utf8), !text.unicodeScalars.contains(where: {
+            CharacterSet.controlCharacters.contains($0)
+        }) {
+            return text + (length < data.count ? "…" : "")
+        }
+        return "0x" + data.prefix(120).map { String(format: "%02X", $0) }.joined() + (data.count > 120 ? "…" : "")
+    }
+
+    private static func checkInspectionChanges() async throws {
+        let key = Data("shipment".utf8)
+        let type = ["TYPE", "shipment"]
+        let count = ["HLEN", "shipment"]
+        let ttl = ["PTTL", "shipment"]
+        let first = ["HSCAN", "shipment", "0", "MATCH", "*", "COUNT", "100"]
+        let next = ["HSCAN", "shipment", "42", "MATCH", "*", "COUNT", "100"]
+        let emptyScan = "*2\r\n$1\r\n0\r\n*0\r\n"
+        let expired = RedisInspectionFixture([(type, "+hash\r\n"), (count, ":0\r\n"), (first, emptyScan),
+                                              (type, "+hash\r\n"), (ttl, ":-2\r\n")])
+        let expiredSession = try RedisWorkspace(address: "redis://127.0.0.1", makeTransport: { _ in expired })
+        let missing = try await expiredSession.inspect(key, filter: "*", cursor: "0")
+        guard await expired.finished, missing.type == "none", missing.ttl == -2, missing.count == nil,
+              missing.entries.isEmpty, missing.cursor == "0" else { throw RedisFailure("An expired key kept its stale type or entries.") }
+
+        let newScan = "*2\r\n$1\r\n0\r\n*2\r\n$5\r\nstate\r\n$5\r\nready\r\n"
+        let replaced = RedisInspectionFixture([(type, "+hash\r\n"), (count, ":101\r\n"), (next, "-WRONGTYPE Key changed\r\n"),
+            (type, "+hash\r\n"), (count, ":1\r\n"), (first, newScan), (type, "+hash\r\n"), (ttl, ":-1\r\n")])
+        let replacedSession = try RedisWorkspace(address: "redis://127.0.0.1", makeTransport: { _ in replaced })
+        let restarted = try await replacedSession.inspect(key, filter: "*", cursor: "hash:42")
+        guard await replaced.finished, restarted.type == "hash", restarted.count == 1, restarted.cursor == "0",
+              restarted.entries.map(\.value) == ["ready"] else { throw RedisFailure("A replacement key used the previous key’s cursor.") }
+    }
+
+    private static func checkTopology() async throws {
+        let auth = (["AUTH", "reader", "fixture"], "+OK\r\n")
+        func info(_ mode: String) -> String {
+            let text = "# Server\r\nredis_mode:\(mode)\r\n"
+            return "$\(text.utf8.count)\r\n\(text)\r\n"
+        }
+        let scan = (["SCAN", "0", "MATCH", "*", "COUNT", "100"], "*2\r\n$1\r\n0\r\n*0\r\n")
+        for reply in [info("standalone"), "-NOPERM this user has no permissions to run the 'info' command\r\n",
+                      "-ERR unknown command 'info'\r\n"] {
+            let fixture = RedisInspectionFixture([auth, (["INFO", "server"], reply), (["SELECT", "3"], "+OK\r\n"), scan])
+            let session = try RedisWorkspace(address: "redis://reader:fixture@127.0.0.1/3", makeTransport: { _ in fixture })
+            let keys = try await session.scan("*", cursor: "0", verifyStandalone: true)
+            guard await fixture.finished, keys.cursor == "0", keys.values.isEmpty else {
+                throw RedisFailure("A standalone Redis scan did not start after checking server mode.")
+            }
+        }
+        for mode in ["cluster", "sentinel"] {
+            let fixture = RedisInspectionFixture([auth, (["INFO", "server"], info(mode))])
+            let session = try RedisWorkspace(address: "redis://reader:fixture@127.0.0.1/3", makeTransport: { _ in fixture })
+            do {
+                _ = try await session.scan("*", cursor: "0", verifyStandalone: true)
+                throw RedisFailure("A Redis \(mode) endpoint was accepted.")
+            } catch let error as RedisFailure where error.errorDescription == "Choose a standalone Redis endpoint for key browsing." {
+                guard await fixture.finished else { throw RedisFailure("Redis topology validation stopped before reading server mode.") }
+            }
+        }
+    }
+
+    static func check(makeTransport: @escaping TransportFactory) async throws {
+        let expirations: [(Int64, String)] = [
+            (-2, "Key unavailable"), (-1, "No expiration"), (0, "Less than 1 s"), (999, "Less than 1 s"),
+            (1_000, "1 s"), (61_999, "1 m 1 s"), (8_040_123, "2 h 14 m"), (93_600_000, "1 d 2 h")
+        ]
+        guard expirations.allSatisfy({ describeExpiration($0.0) == $0.1 })
+        else { throw RedisFailure("Redis expiration formatting failed.") }
+        let grouped = groupKeys([Data("shipment:101".utf8), Data([255, 58, 49]), Data("0xFF:1".utf8),
+            Data("shipment:west:102".utf8), Data("standalone".utf8), Data(":leading".utf8), Data()])
+        guard grouped.map(\.label) == ["shipment:*", "0xFF:*", "0xFF:*", "Other keys"],
+              grouped.map(\.indexes) == [[0, 3], [1], [2], [4, 5, 6]]
+        else { throw RedisFailure("Redis key grouping changed key identity or namespace order.") }
+        let endpoint = try parse("rediss://cowboy:p%40ss@[::1]:6380/3")
+        guard endpoint.host == "::1", endpoint.port == 6380, endpoint.database == 3,
+              endpoint.tls, endpoint.user == "cowboy", endpoint.password == "p@ss",
+              !endpoint.identity.contains("p@ss"), display(Data([255, 0, 9])) == "0xFF0009"
+        else { throw RedisFailure("Redis URI or binary preview checks failed.") }
+        guard hashCommandPreview(Data([34, 92, 0, 255]), filter: "", cursor: "42") == #"HSCAN "\"\\\x00\xFF" 42 MATCH "*" COUNT 100"#,
+              hashCommandPreview(Data(repeating: 0, count: 129), filter: "state:*", cursor: "0").contains("\"… 0 MATCH \"state:*\"")
+        else { throw RedisFailure("Hash command preview lost binary identity, cursor, filter, or truncation.") }
+        guard matchesScanPattern("", "*"), !matchesScanPattern("é", "e\u{301}"), !matchesScanPattern(" ", "*")
+        else { throw RedisFailure("Redis scan pattern comparison did not preserve the bytes sent to the server.") }
+        let longKey = String(repeating: "x", count: 300)
+        let textKey = clipboardKey(Data((longKey + "é").utf8))
+        let binaryKey = clipboardKey(Data(Array(longKey.utf8) + [0, 255]))
+        let emptyKey = clipboardKey(Data())
+        let controlKey = clipboardKey(Data("a\nb".utf8))
+        guard textKey.text == longKey + "é", !textKey.escaped, binaryKey.text == "\"" + longKey + "\\x00\\xFF\"",
+              binaryKey.escaped, emptyKey.text == "\"\"", emptyKey.escaped, controlKey.text == #""a\x0Ab""#, controlKey.escaped
+        else { throw RedisFailure("Redis clipboard formatting did not preserve the complete key.") }
+        for invalid in ["http://localhost", "redis://localhost/-1", "redis://localhost//", "redis://localhost?db=3",
+                        "redis://localhost:0", "redis://cowboy@localhost"] {
+            guard (try? parse(invalid)) == nil else { throw RedisFailure("An invalid Redis URI was accepted.") }
+        }
+        try await checkInspectionChanges()
+        try await checkTopology()
+        guard let uri = ProcessInfo.processInfo.environment["DBCOWBOY_TEST_REDIS_URI"] else { return }
+        let session = try RedisWorkspace(address: uri, makeTransport: makeTransport)
+        var cursor = "0"
+        var keys = Set<Data>()
+        var pages = 0
+        repeat {
+            let page = try await session.scan("scan:*", cursor: cursor, verifyStandalone: pages == 0)
+            keys.formUnion(page.values)
+            cursor = page.cursor
+            pages += 1
+        } while cursor != "0" && pages < 100
+        guard session.identity.hasSuffix(" · DB 3"), session.databaseName == "db3",
+              cursor == "0", pages > 1, keys.count == 280 else {
+            throw RedisFailure("Redis key scan, cursor handling or database selection failed.")
+        }
+        let hashKey = Data("shipment:2048".utf8)
+        let hash = try await session.inspect(hashKey, filter: "*", cursor: "0")
+        let filtered = try await session.inspect(hashKey, filter: "dest*", cursor: "0")
+        guard hash.type == "hash", hash.count == 4, hash.ttl > 0,
+              hash.entries.contains(where: { $0.name == "binary" && $0.value == "0xFF0009" }),
+              hash.entries.contains(where: { $0.name == "empty" && $0.value == "\"\"" }),
+              filtered.entries.count == 1, filtered.entries.first?.value == "Salt Lake City"
+        else { throw RedisFailure("Redis hash field filtering, TTL or binary preview failed.") }
+        let binary = try await session.inspect(Data("shipment:bin\0key".utf8), filter: "*", cursor: "0")
+        guard binary.entries.count == 1, binary.entries.first?.value == "54 pending" else {
+            throw RedisFailure("Redis could not inspect a binary key.")
+        }
+        for (key, type, value) in [("summary", "string", "54 pending"), ("stops", "list", "Boise"), ("tags", "set", "cold"),
+                                   ("priority", "zset", "2"), ("events", "stream", "state = received")] {
+            let item = try await session.inspect(Data("shipment:\(key)".utf8), filter: "*", cursor: "0")
+            guard item.type == type, item.ttl == -1, item.entries.contains(where: { $0.value == value }) else {
+                throw RedisFailure("Redis \(type) preview failed.")
+            }
+        }
+        let missing = try await session.inspect(Data("unrelated".utf8), filter: "*", cursor: "0")
+        guard missing.type == "none", missing.ttl == -2 else { throw RedisFailure("Redis read from the wrong database.") }
+        for (type, middle, end) in [("list", "101", "205"), ("zset", "cargo-101", "cargo-205"), ("stream", "1-101", "1-205")] {
+            let key = Data("page:\(type)".utf8)
+            let first = try await session.inspect(key, filter: "*", cursor: "0")
+            guard first.type == type, first.count == 205, first.entries.count == 100, first.cursor.hasPrefix("\(type):"),
+                  first.limited == (type == "stream"), !first.entries[0].value.contains("omitted") else {
+                throw RedisFailure("Redis \(type) first page failed.")
+            }
+            let next = try await session.inspect(key, filter: "*", cursor: first.cursor)
+            guard next.entries.count == 100, next.entries.first?.name == middle, !next.limited else {
+                throw RedisFailure("Redis \(type) second page failed.")
+            }
+            let last = try await session.inspect(key, filter: "*", cursor: next.cursor)
+            guard last.entries.count == 5, last.entries.last?.name == end, last.cursor == "0" else {
+                throw RedisFailure("Redis \(type) last page failed.")
+            }
+            let reset = try await session.inspect(key, filter: "*", cursor: type == "list" ? "zset:100" : "list:100")
+            guard reset.entries.first?.name == first.entries.first?.name else {
+                throw RedisFailure("A Redis continuation for a different data type must restart at the first page.")
+            }
+        }
+    }
+}

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/com/dbcowboy/App/Rowdy">
+    <file>01-welcome.png</file>
+    <file>03-connect.png</file>
+    <file>07-empty-search.png</file>
+    <file>rowdy-review.png</file>
+  </gresource>
+  <gresource prefix="/com/dbcowboy/App/Fonts">
+    <file>Manrope.ttf</file>
+    <file>LICENSE-Manrope.txt</file>
+  </gresource>
+</gresources>

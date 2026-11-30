@@ -10,18 +10,3 @@ TestResults/
 __pycache__/
 *.pyc
 crash.txt
-# Brand production material: review evidence, manifests, the retired site and duplicates of what the app ships.
-# The app's own copies live in src/DbCowboy/Assets; the logo kit, icons, characters, graphics and tokens are tracked in brand/.
-brand/STATUS.md
-brand/review-evidence/
-brand/site/
-brand/mascot-art/
-brand/characters/manifest.json
-brand/integration-manifest.json
-brand/SHA256SUMS.json
-brand/brand-kit.zip
-brand/logo-kit/handoff.json
-brand/logo-kit/manifest.json
-brand/logo-kit/qa-report.json
-# Internal review notes from development
-docs/ux/

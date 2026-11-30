@@ -1,0 +1,5 @@
+module CCql [system] {
+    header "shim.h"
+    link "cassandra"
+    export *
+}

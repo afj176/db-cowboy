@@ -1,92 +1,161 @@
 <div align="center">
 
-<img src="docs/images/rowdy.png" width="160" alt="Rowdy, the DB Cowboy mascot: a database cylinder wearing a copper cowboy hat">
+<img src="docs/images/rowdy.png" width="150" alt="Rowdy, the DB Cowboy mascot, tipping his copper hat">
 
 # DB Cowboy
 
-**Your data. Your frontier.** A native Windows workspace for PostgreSQL: SQL, tables, extensions and pgvector exploration.
+**One workspace for every database.** A free, native app for Windows, macOS and Linux.
 
-[Website](https://dbcowboy.site) · [Download](https://github.com/afj176/db-cowboy/releases/latest) · [Installer (x64)](https://github.com/afj176/db-cowboy/releases/latest/download/DbCowboy-Setup-x64.exe) · [Portable ZIP (x64)](https://github.com/afj176/db-cowboy/releases/latest/download/DbCowboy-win-x64.zip)
+[Website](https://dbcowboy.site) · [Download](https://github.com/afj176/db-cowboy/releases/latest) · [Build from source](#build-from-source)
 
 </div>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/home-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/images/home-light.png">
-  <img src="docs/images/home-light.png" alt="DB Cowboy Home page connected to a local Postgres database, with database facts and the way into each workspace">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/table-dark.png">
+  <img src="docs/images/table.png" alt="DB Cowboy showing the shipments table of a PostgreSQL database, with the connection rail on the left, the object list, the rows grid and the row inspector">
 </picture>
 
-## What it does
+DB Cowboy opens PostgreSQL, MongoDB, Redis, SQLite, MySQL and MariaDB, ArangoDB, and Cassandra and ScyllaDB in the
+same workspace: your saved connections on the left, the database's objects beside them, every table, collection, key
+or query in its own tab, and an inspector for the row or document you picked. New connections open read-only.
 
-- **SQL that keeps up with you.** Tabbed queries saved per connection, completion from the connected schema, formatting, EXPLAIN plans, snippets and history. Turn any result into a bar, line, area, scatter, donut or big-number chart and export it as PNG or SVG.
-- **Tables you can trust.** Browse rows, columns, indexes with usage counts, foreign keys and a relationship diagram. Inserts, edits and deletes are staged locally and applied in one transaction only after *Review & apply*.
-- **Read-only by default.** New connections start read-only; with it off, each run still asks before executing. Production connections can be marked so they stand out.
-- **Extensions, explained.** See what the server offers and what is installed, then install, update or remove with the exact statement shown first. Installed extensions with a dedicated view (Query stats for pg_stat_statements, Text similarity for pg_trgm, PostGIS, pg_cron and more) add their own page.
-- **Vector lab for pgvector.** Map stored `vector` and `halfvec` columns as a neighbour constellation, PCA atlas or similarity matrix, find the exact nearest rows, and check coverage and index recall. It explores embeddings you already have; it does not create them.
-- **Native and local.** A WinUI 3 app with Mica, light and dark themes, and a command search in the title bar (Ctrl+K).
+## What you can do
 
-## Screenshots
-
-| SQL with a chart | Tables |
+| Database | In DB Cowboy |
 | --- | --- |
-| <img src="docs/images/sql-chart-dark.png" alt="SQL page running a monthly revenue query with a stacked bar chart of the result"> | <img src="docs/images/tables-light.png" alt="Tables page showing the customers table rows next to the schema tree"> |
-| **Vector lab** | **Home, light theme** |
-| <img src="docs/images/vector-lab-dark.png" alt="Vector lab PCA atlas of a 384-dimension embedding column, colored by category"> | <img src="docs/images/home-light.png" alt="DB Cowboy Home page in the light theme"> |
+| **PostgreSQL** | Browse and filter rows, columns, indexes, foreign keys and a relationship diagram. Write SQL in tabs with completion, formatting, history, saved queries, estimated plans and charts. Stage row edits and apply them in one reviewed transaction. Install and manage extensions, and explore pgvector embeddings in Vector Lab. |
+| **MongoDB** | Browse collections and views, filter with Extended JSON, page through documents, preview aggregation pipelines stage by stage, and inspect typed BSON, indexes and validation rules. |
+| **Redis** | Scan keys grouped by prefix and inspect hashes, lists, sets, sorted sets, streams and strings, with TTL and type. Standalone servers. |
+| **SQLite** | Open a local file, browse tables and views, run read-only SQL and query plans, and check file integrity. |
+| **MySQL and MariaDB** | Browse tables and views, run read-only SQL, view JSON query plans, indexes and foreign keys, MySQL statement digests and MariaDB row history. |
+| **ArangoDB** | Browse document and edge collections, filter by field, inspect named graphs and follow edges to their documents. |
+| **Cassandra and ScyllaDB** | Browse keyspaces and tables with partition and clustering keys, TTL and indexes, and page through CQL `SELECT` results. |
+
+Across every database:
+
+- **Saved connections** with a name, a password kept in your system credential store, for the session, or asked for
+  each time, and a **Production** flag that keeps a warning in view. Paste a connection string and the fields fill in.
+- **Read-only by default.** Turn on editing for a session when you mean it. PostgreSQL changes are shown in full and
+  confirmed before they run; the other engines are read-only.
+- **SSH tunnels** for PostgreSQL. The first time you reach a bastion, DB Cowboy shows its key fingerprint and waits
+  for you to trust it before sending a password or key. Keys already in your own `known_hosts` are trusted.
+- **Verified TLS** for remote servers, with your own CA, client certificate and key where you need them.
+- **Command search** (Ctrl K, ⌘K on macOS) for actions, tables, connections and saved queries.
+- **Export** SQL and CQL results as CSV or JSON, and PostgreSQL charts as PNG or SVG.
+- **Light and dark** appearance that follows your system.
+
+<table>
+<tr>
+<td><img src="docs/images/query.png" alt="A SQL tab with a query and a stacked bar chart of packages per week"></td>
+<td><img src="docs/images/mongo.png" alt="A MongoDB collection with a document list and a typed field tree"></td>
+</tr>
+<tr>
+<td><img src="docs/images/connect.png" alt="The New connection dialog with the seven engines listed on the left"></td>
+<td><img src="docs/images/redis-dark.png" alt="A Redis hash in the dark appearance, marked as a production connection"></td>
+</tr>
+</table>
 
 ## Install
 
-Download from the [latest release](https://github.com/afj176/db-cowboy/releases/latest):
-
-| | File | Notes |
+| Platform | Download | Notes |
 | --- | --- | --- |
-| Installer | `DbCowboy-Setup-x64.exe` (~81 MB) | Per-user install, no administrator rights; adds a Start menu entry and an uninstaller. Requires Windows 11. |
-| Portable | `DbCowboy-win-x64.zip` (~95 MB) | Extract the whole folder anywhere and run `DbCowboy.exe`; keep the files next to it. |
+| Windows 11 x64 | `DbCowboy-Setup-x64.exe` | Installs for your user without administrator rights. SmartScreen may ask before it runs. |
+| Windows 10 2004+ or 11, x64 | `DbCowboy-win-x64.zip` | Portable. Extract and run `DbCowboy.exe`. |
+| macOS on Apple silicon | `DbCowboy-mac-arm64.dmg` | Open the disk image and drag DB Cowboy to Applications. If macOS says it can't check the app, Control-click it and choose **Open** the first time. A ZIP is also available. |
+| Ubuntu 24.04 amd64 | `DbCowboy-linux-amd64.deb` | `sudo apt install ./DbCowboy-linux-amd64.deb` |
 
-SHA-256 checksum files are attached to each release. The builds are not code-signed, so Windows SmartScreen may warn on first run: choose **More info → Run anyway**.
+Every release lists SHA-256 checksums in `SHA256SUMS.txt`.
 
-**Requirements:** Windows 11, or Windows 10 version 2004 (build 19041) or later with the portable ZIP; x64. The .NET and Windows App SDK runtimes are included. You need a PostgreSQL server to connect to: local, in Docker or remote.
-
-**Where settings live:** `%LOCALAPPDATA%\DbCowboy` holds `connections.json`, `workspace.json` and `history.json`. Set the `DBCOWBOY_DATA_HOME` environment variable to use another folder. For a self-contained portable copy, create an empty `portable.flag` file next to `DbCowboy.exe`; settings then go to a `data` folder beside it. Saved passwords are protected with Windows data protection for your account, or kept for the app session only.
+**Your data stays on your computer.** DB Cowboy has no account, telemetry or update check and talks only to the
+databases you connect to. Settings, saved connections, drafts and history live in `%LOCALAPPDATA%\DbCowboy` on
+Windows, `~/Library/Application Support/DB Cowboy` on macOS and `~/.config/db-cowboy` on Linux. Passwords go to
+Windows data protection, the macOS Keychain or the Secret Service on Linux, never into those files. On Windows, set
+`DBCOWBOY_DATA_HOME` to use another folder, or put an empty `portable.flag` next to `DbCowboy.exe` to keep everything
+in a `data` folder beside it.
 
 ## Build from source
 
-Prerequisites: Windows 10 2004+ or Windows 11, and the [.NET 10 SDK](https://dotnet.microsoft.com/download). The Windows App SDK and Windows SDK build tools come from NuGet. [Inno Setup 6](https://jrsoftware.org/isinfo.php) is needed only to build the installer.
+Each platform is its own native app that shares the same design and connection rules:
+
+| Folder | Stack |
+| --- | --- |
+| [`windows/`](windows/) | C# and WinUI 3 on .NET 10 |
+| [`mac/`](mac/) | Swift and SwiftUI, macOS 13 or later |
+| [`linux/`](linux/) | C++20, GTK 4 and libadwaita |
+
+**Windows** needs the .NET 10 SDK; [Inno Setup](https://jrsoftware.org/isinfo.php) 6.5.2 or later only for the installer.
 
 ```powershell
-# Debug build
-dotnet build src/DbCowboy/DbCowboy.csproj -c Debug -p:Platform=x64
-
-# Release payload and portable zip in artifacts\DbCowboy-<version>-win-x64
-.\scripts\Publish.ps1 -Version 0.43.2
-
-# ...plus the installer
-.\scripts\Publish.ps1 -Version 0.43.2 -Installer -InnoCompiler "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+dotnet build windows/src/DbCowboy/DbCowboy.csproj -c Debug -p:Platform=x64
+.\windows\scripts\Publish.ps1 -Version 1.2.3 -Installer -InnoCompiler "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
 ```
 
-`Publish.ps1` refuses to overwrite an existing release folder, so pass a version that has not been published yet. It also checks that no profile data ends up in the payload.
+**macOS** (Apple silicon) needs the Xcode command-line tools and Homebrew packages. The app, disk image and ZIP land in
+`mac/artifacts/`.
 
-To try the app against a disposable database, start a pgvector container, then run the app with `--integration-ui`; it connects a read-only profile to `127.0.0.1:55439 / cowboy_test`. Set `DBCOWBOY_DATA_HOME` first to keep the run out of your real profile.
+```sh
+brew install libpq mongo-c-driver@1 mysql-client@8.4 cassandra-cpp-driver
+bash mac/package.sh
+```
 
-```powershell
-docker run -d --name cowboy-test -p 127.0.0.1:55439:5432 -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=cowboy_test pgvector/pgvector:pg17
+**Linux** (Ubuntu 24.04):
+
+```sh
+sudo apt install cmake g++ pkg-config libgtk-4-dev libadwaita-1-dev libpq-dev libsecret-1-dev libjson-glib-dev \
+  libmongoc-dev libhiredis-dev libsqlite3-dev libmysqlclient-dev libcurl4-openssl-dev libuv1-dev libssl-dev \
+  zlib1g-dev glib-networking
+cmake -S linux -B linux/artifacts
+cmake --build linux/artifacts -j
+cpack --config linux/artifacts/CPackConfig.cmake -B linux/artifacts
 ```
 
 ### Checks
 
+The [Native builds](.github/workflows/build.yml) workflow gives each edition its own jobs: `windows` packages and
+tests the Windows app (with `windows-data` running its data layer against live servers), `mac` builds and tests the
+macOS app on a Mac, and `linux` builds, packages and tests the Linux app. No job builds or depends on another
+edition. The checks use disposable PostgreSQL, MongoDB, Redis, SQLite, MySQL, MariaDB, ArangoDB, Cassandra and
+ScyllaDB servers, seeded from [`.github/fixtures`](.github/fixtures). The fixtures also include optional extension
+data (Citus, pgmq, pg_cron, PostGIS, TimescaleDB) for checks that run when you set the matching `DBCOWBOY_TEST_*`
+variable against such a server. Locally:
+
 ```powershell
-dotnet run --project tests/DbCowboy.ChartChecks   # chart model and rendering; no database needed
-dotnet run --project tests/DbCowboy.Checks        # data layer; needs the container above (PostgreSQL 17 or 18)
-.\tests\ReleasePayloadChecks.ps1                  # release payload guard; no database needed
+# Windows: parsers and charts need no database
+dotnet run --project windows/tests/DbCowboy.RedisChecks -c Release -- --parser-only
+dotnet run --project windows/tests/DbCowboy.ChartChecks -c Release -- --no-db
+# Windows: data layer against a disposable local PostgreSQL 17 or 18 with pgvector
+$env:DBCOWBOY_CHECK_CONNECTION = 'Host=127.0.0.1;Port=55439;Database=cowboy_test;Username=postgres;SSL Mode=Disable'
+dotnet run --project windows/tests/DbCowboy.Checks -c Release
 ```
 
-`DbCowboy.VectorChecks` and `DbCowboy.ConnectionChecks` are read-only checks against a vector dataset. They need `DBCOWBOY_CHECK_CONNECTION` set to a local database (for example `Host=127.0.0.1;Port=55439;Database=cowboy_vectors;Username=postgres;SSL Mode=Disable`); `tests/DbCowboy.VectorChecks/fixture.sql` builds a suitable dataset in an empty pgvector database.
+```sh
+# The Linux executable carries its own checks
+dbcowboy --check-connections                      # saved connections and SSH host keys, no server needed
+DBCOWBOY_TEST_URL=postgresql://… dbcowboy --check # PostgreSQL data layer against a disposable server
+dbcowboy --startup-check                          # opens the window and drives the UI
+```
 
-More on the source layout and the release steps: [docs/README.md](docs/README.md).
+The macOS app runs `--startup-check` the same way, and `mac/tests` covers its packaging script.
 
-## Privacy
+### Releases
 
-Everything stays on your computer. DB Cowboy talks only to the PostgreSQL servers you connect to; it has no telemetry, accounts or update checks. The only other network use is when you click an extension's *Documentation* link, which opens in your browser.
+Label a pull request `version:patch`, `version:minor` or `version:major` to choose the next version; unlabeled changes
+are a patch. Pushing a `v1.2.3` tag runs [Release](.github/workflows/release.yml), which builds all three editions,
+uploads them with `SHA256SUMS.txt` to a draft, checks every upload and publishes it. The
+[website](https://dbcowboy.site) links to the latest release's files.
+
+To sign and notarize the macOS app, add the repository secrets `MAC_SIGNING_CERTIFICATE` (base64 Developer ID
+Application `.p12`), `MAC_SIGNING_PASSWORD`, `MAC_NOTARY_KEY` (base64 App Store Connect API key), `MAC_NOTARY_KEY_ID`
+and `MAC_NOTARY_ISSUER`. Without them the release still ships macOS with an ad hoc signature and says so in its notes.
+
+## Rowdy
+
+Rowdy is the database in the copper hat. He shows up where it helps: welcoming you, connecting, and when a search
+comes back empty. Each edition keeps the poses it uses with its own files (`windows/src/DbCowboy/Assets/Rowdy`,
+`windows/packaging/art`, `mac/Resources`, `linux/assets`), and CI checks that the shared ones stay identical. Please
+keep him as drawn, without recolouring or redrawing him.
 
 ## License
 
-[MIT](LICENSE). Third-party components are listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). The Manrope font is under the SIL Open Font License 1.1.
+[MIT](LICENSE). Third-party components and their licences are listed in
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). The Manrope font is under the SIL Open Font License 1.1.

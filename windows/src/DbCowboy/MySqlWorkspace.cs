@@ -1,0 +1,489 @@
+using System.Data;
+using System.Globalization;
+using System.Text.RegularExpressions;
+using MySqlConnector;
+
+namespace DbCowboy;
+
+internal sealed class MySqlWorkspace
+{
+    const int pageSize = 100;
+    const int resultLimit = 2_000;
+    internal sealed record Endpoint(string Host, uint Port, string Database, string User, string Password, bool Tls);
+    internal sealed record Relation(string Name, string Kind, string Engine)
+    {
+        public bool HasVersionHistory => Kind == "SYSTEM VERSIONED";
+        public bool HasTableMetadata => Kind is "BASE TABLE" or "SYSTEM VERSIONED";
+        public override string ToString() => $"{Name} · {Kind}";
+    }
+    internal sealed record Overview(string Engine, string Version, IReadOnlyList<Relation> Relations);
+    internal sealed record Result(DataTable Table, bool More);
+    internal sealed record VersionPair(int Newer, int Older, string Changes);
+    internal sealed record History(Result Preview, IReadOnlyList<VersionPair> Pairs)
+    {
+        public DataTable Difference(VersionPair pair)
+        {
+            var result = new DataTable { Locale = CultureInfo.InvariantCulture };
+            foreach (var title in new[] { "Column", "Older value", "Newer value", "Preview" }) result.Columns.Add(title, typeof(string));
+            var oldRow = Preview.Table.Rows[pair.Older];
+            var newRow = Preview.Table.Rows[pair.Newer];
+            for (int column = 0; column < pair.Changes.Length; column++)
+                if (pair.Changes[column] == '1')
+                    result.Rows.Add(Preview.Table.Columns[column].ColumnName, oldRow[column], newRow[column],
+                        Equals(oldRow[column], newRow[column]) ? "Changed beyond this preview" : "");
+            return result;
+        }
+    }
+
+    readonly Endpoint endpoint;
+    public string Identity => $"{(endpoint.Host.Contains(':') ? $"[{endpoint.Host}]" : endpoint.Host)}:{endpoint.Port}/{endpoint.Database}";
+
+    public MySqlWorkspace(string address) { endpoint = Parse(address); }
+
+    internal static Endpoint Parse(string address)
+    {
+        if (!Uri.TryCreate(address, UriKind.Absolute, out var uri) || uri.Scheme is not ("mysql" or "mariadb") ||
+            uri.HostNameType == UriHostNameType.Unknown || uri.Port == 0 || uri.Fragment.Length != 0 ||
+            uri.Query is not ("" or "?tls=verify-full" or "?tls=disable"))
+            throw new ArgumentException("Use a mysql:// or mariadb:// URI with an optional TLS setting.");
+        var credentials = uri.UserInfo.Split(':', 2);
+        var user = Uri.UnescapeDataString(credentials[0]);
+        var password = credentials.Length == 2 ? Uri.UnescapeDataString(credentials[1]) : "";
+        var path = uri.AbsolutePath;
+        var name = path.StartsWith('/') ? Uri.UnescapeDataString(path[1..]) : "";
+        if (name.Length == 0 || user.Length == 0 || name.Contains('/') || name.Contains('\0') || user.Contains('\0') || password.Contains('\0'))
+            throw new ArgumentException("Include one valid database name and username in the URI.");
+        if (uri.Query == "?tls=disable" && !uri.IsLoopback)
+            throw new ArgumentException("Use verified TLS for a remote MySQL or MariaDB server.");
+        return new Endpoint(uri.IdnHost.Trim('[', ']'), (uint)(uri.Port < 0 ? 3306 : uri.Port), name, user, password,
+            uri.Query == "?tls=verify-full" || !uri.IsLoopback);
+    }
+
+    /// <summary>The address to save, checked by <see cref="Parse"/>, and the password it carried.</summary>
+    internal static (string Address, string Password) SplitPassword(string address)
+    {
+        address = address.Trim();
+        return (EngineAddress.WithoutPassword(address), Parse(address).Password);
+    }
+
+    public Task<Overview> Discover(CancellationToken token) => Read(token, async (connection, transaction) =>
+    {
+        await using var command = Command(connection, transaction,
+            """
+            SELECT table_name, table_type, COALESCE(engine, '')
+            FROM information_schema.tables
+            WHERE table_schema = @database
+            ORDER BY table_type, table_name
+            """);
+        command.Parameters.AddWithValue("@database", endpoint.Database);
+        var relations = new List<Relation>();
+        await using (var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false))
+            while (await reader.ReadAsync(token).ConfigureAwait(false))
+                relations.Add(new Relation(reader.GetString(0), reader.GetString(1), reader.GetString(2)));
+        await using var versionCommand = Command(connection, transaction, "SELECT VERSION()");
+        var version = (string?)await versionCommand.ExecuteScalarAsync(token).ConfigureAwait(false) ?? connection.ServerVersion;
+        var engine = version.Contains("MariaDB", StringComparison.OrdinalIgnoreCase) ? "MariaDB" : "MySQL";
+        return new Overview(engine, version, relations);
+    });
+
+    public Task<Result> Structure(Relation relation, CancellationToken token) => Read(token, async (connection, transaction) =>
+    {
+        await using var command = Command(connection, transaction,
+            """
+            SELECT column_name AS `Column`, column_type AS `Type`, is_nullable AS `Nullable`,
+                   column_default AS `Default`, column_key AS `Key`, extra AS `Extra`,
+                   generation_expression AS `Expression`
+            FROM information_schema.columns
+            WHERE table_schema = @database AND table_name = @table
+            ORDER BY ordinal_position
+            """);
+        command.Parameters.AddWithValue("@database", endpoint.Database);
+        command.Parameters.AddWithValue("@table", relation.Name);
+        return await Materialize(command, resultLimit, token).ConfigureAwait(false);
+    });
+
+    public Task<Result> Browse(Relation relation, int page, CancellationToken token) => Read(token, async (connection, transaction) =>
+    {
+        if (page < 0) throw new ArgumentOutOfRangeException(nameof(page));
+        var keys = new List<string>();
+        await using (var keyCommand = Command(connection, transaction,
+            """
+            SELECT column_name FROM information_schema.statistics
+            WHERE table_schema = @database AND table_name = @table AND index_name = 'PRIMARY'
+            ORDER BY seq_in_index
+            """))
+        {
+            keyCommand.Parameters.AddWithValue("@database", endpoint.Database);
+            keyCommand.Parameters.AddWithValue("@table", relation.Name);
+            await using var reader = await keyCommand.ExecuteReaderAsync(token).ConfigureAwait(false);
+            while (await reader.ReadAsync(token).ConfigureAwait(false)) keys.Add(Quote(reader.GetString(0)));
+        }
+        var order = keys.Count == 0 ? "" : $" ORDER BY {string.Join(", ", keys)}";
+        await using var command = Command(connection, transaction,
+            $"SELECT * FROM {Quote(endpoint.Database)}.{Quote(relation.Name)}{order} LIMIT @limit OFFSET @offset");
+        command.Parameters.AddWithValue("@limit", pageSize + 1);
+        command.Parameters.AddWithValue("@offset", (long)page * pageSize);
+        return await Materialize(command, pageSize, token).ConfigureAwait(false);
+    });
+
+    public Task<Result> Indexes(Relation relation, CancellationToken token) => Read(token, async (connection, transaction) =>
+    {
+        await using var command = Command(connection, transaction, $"SHOW INDEX FROM {Quote(endpoint.Database)}.{Quote(relation.Name)}");
+        return await Materialize(command, resultLimit, token).ConfigureAwait(false);
+    });
+
+    public Task<Result> ForeignKeys(Relation relation, CancellationToken token) => Read(token, async (connection, transaction) =>
+    {
+        await using var command = Command(connection, transaction, """
+            SELECT k.constraint_name AS `Constraint`, k.ordinal_position AS `Position`, k.column_name AS `Column`,
+                   k.referenced_table_schema AS `Target schema`, k.referenced_table_name AS `Target table`,
+                   k.referenced_column_name AS `Target column`, r.update_rule AS `On update`, r.delete_rule AS `On delete`
+            FROM information_schema.key_column_usage k
+            LEFT JOIN information_schema.referential_constraints r
+              ON CAST(r.constraint_schema AS BINARY) = CAST(k.constraint_schema AS BINARY)
+             AND CAST(r.table_name AS BINARY) = CAST(k.table_name AS BINARY)
+             AND CAST(r.constraint_name AS BINARY) = CAST(k.constraint_name AS BINARY)
+            WHERE CAST(k.table_schema AS BINARY) = CAST(DATABASE() AS BINARY)
+              AND CAST(k.table_name AS BINARY) = CAST(@table AS BINARY) AND k.referenced_table_name IS NOT NULL
+            ORDER BY CAST(k.constraint_name AS BINARY), k.ordinal_position
+            LIMIT 2001
+            """);
+        command.Parameters.AddWithValue("@table", relation.Name);
+        return await Materialize(command, resultLimit, token).ConfigureAwait(false);
+    });
+
+    public Task<Result> Query(string source, bool plan, CancellationToken token) => Read(token, async (connection, transaction) =>
+    {
+        await using var mode = Command(connection, transaction, "SELECT @@SESSION.sql_mode");
+        var sqlMode = (string?)await mode.ExecuteScalarAsync(token).ConfigureAwait(false) ?? "";
+        ValidateQuery(source, sqlMode);
+        await using var command = Command(connection, transaction, plan ? $"EXPLAIN FORMAT=JSON {source}" : source);
+        return await Materialize(command, resultLimit, token).ConfigureAwait(false);
+    });
+
+    public Task<History> VersionHistory(Relation relation, CancellationToken token)
+    {
+        if (!relation.HasVersionHistory) throw new ArgumentException("Select a MariaDB system-versioned table.");
+        return Read(token, async (connection, transaction) =>
+        {
+            var table = $"{Quote(endpoint.Database)}.{Quote(relation.Name)}";
+            var period = await ReadSystemPeriod(connection, transaction, table, relation.Name, token).ConfigureAwait(false);
+            await using var columns = Command(connection, transaction, """
+                SELECT COLUMN_NAME FROM information_schema.columns
+                WHERE CAST(TABLE_SCHEMA AS BINARY) = CAST(DATABASE() AS BINARY) AND CAST(TABLE_NAME AS BINARY) = CAST(@name AS BINARY)
+                  AND EXTRA NOT LIKE '%INVISIBLE%'
+                ORDER BY ORDINAL_POSITION
+                """);
+            columns.Parameters.AddWithValue("@name", relation.Name);
+            var fields = new List<string>();
+            await using (var reader = await columns.ExecuteReaderAsync(token).ConfigureAwait(false))
+            {
+                while (await reader.ReadAsync(token).ConfigureAwait(false))
+                {
+                    var name = reader.GetString(0);
+                    if (!name.Equals(period.Start, StringComparison.OrdinalIgnoreCase) &&
+                        !name.Equals(period.End, StringComparison.OrdinalIgnoreCase)) fields.Add(name);
+                }
+            }
+            var start = "t." + Quote(period.Start);
+            var end = "t." + Quote(period.End);
+            var keys = new List<int>();
+            await using (var command = Command(connection, transaction, """
+                SELECT COLUMN_NAME FROM information_schema.statistics
+                WHERE CAST(TABLE_SCHEMA AS BINARY) = CAST(DATABASE() AS BINARY)
+                  AND CAST(TABLE_NAME AS BINARY) = CAST(@name AS BINARY) AND INDEX_NAME = 'PRIMARY'
+                ORDER BY SEQ_IN_INDEX
+                """))
+            {
+                command.Parameters.AddWithValue("@name", relation.Name);
+                await using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+                while (await reader.ReadAsync(token).ConfigureAwait(false))
+                {
+                    var name = reader.GetString(0);
+                    if (name.Equals(period.Start, StringComparison.OrdinalIgnoreCase) || name.Equals(period.End, StringComparison.OrdinalIgnoreCase)) continue;
+                    keys.Add(fields.FindIndex(field => field.Equals(name, StringComparison.OrdinalIgnoreCase)));
+                }
+            }
+            if (keys.Count == 0 || keys.Contains(-1) || fields.Count > 4000)
+            {
+                var projection = fields.Select(name => "t." + Quote(name)).Append($"{start} AS 'Valid from'").Append($"{end} AS 'Valid until'");
+                await using var simple = Command(connection, transaction,
+                    $"SELECT {string.Join(", ", projection)} FROM {table} FOR SYSTEM_TIME ALL AS t ORDER BY {start} DESC, {end} DESC LIMIT 101");
+                return new History(await Materialize(simple, 100, token).ConfigureAwait(false), []);
+            }
+            var source = fields.Select((name, index) => $"t.{Quote(name)} AS v{index}")
+                .Append($"{start} AS period_start").Append($"{end} AS period_end");
+            var order = "period_start DESC, period_end DESC, " + string.Join(", ", keys.Select(index => $"CAST(v{index} AS BINARY)"));
+            var sourceOrder = $"{start} DESC, {end} DESC, " + string.Join(", ", keys.Select(index => $"CAST(t.{Quote(fields[index])} AS BINARY)"));
+            var partition = string.Join(", ", keys.Select(index => $"CAST(numbered.v{index} AS BINARY)"));
+            var output = fields.Select((name, index) => $"v{index} AS {Quote(name)}")
+                .Append("period_start AS 'Valid from'").Append("period_end AS 'Valid until'");
+            var flags = string.Join(", ", fields.Select((_, index) =>
+                $"IF(CAST(v{index} AS BINARY) <=> LEAD(CAST(v{index} AS BINARY)) OVER versions_of_key, '0', '1')"));
+            await using var history = Command(connection, transaction, $"""
+                WITH preview AS (
+                    SELECT {string.Join(", ", source)}
+                    FROM {table} FOR SYSTEM_TIME ALL AS t ORDER BY {sourceOrder} LIMIT 101
+                ), numbered AS (
+                    SELECT preview.*, ROW_NUMBER() OVER (ORDER BY {order}) AS row_number_in_preview FROM preview
+                )
+                SELECT {string.Join(", ", output)},
+                       LEAD(numbered.row_number_in_preview) OVER versions_of_key AS older_row, CONCAT({flags}) AS changed_fields
+                FROM numbered
+                WINDOW versions_of_key AS (PARTITION BY {partition} ORDER BY numbered.row_number_in_preview)
+                ORDER BY numbered.row_number_in_preview
+                """);
+            var preview = await Materialize(history, 100, token).ConfigureAwait(false);
+            var pairs = new List<VersionPair>();
+            for (int index = 0; index < preview.Table.Rows.Count; index++)
+            {
+                var row = preview.Table.Rows[index];
+                if (row[fields.Count + 2] is string older && int.TryParse(older, out int number) &&
+                    number > index + 1 && number <= preview.Table.Rows.Count &&
+                    row[fields.Count + 3] is string changes && changes.Length == fields.Count)
+                    pairs.Add(new(index, number - 1, changes));
+            }
+            preview.Table.Columns.RemoveAt(fields.Count + 3);
+            preview.Table.Columns.RemoveAt(fields.Count + 2);
+            return new History(preview, pairs);
+        });
+    }
+
+    static async Task<(string Start, string End)> ReadSystemPeriod(MySqlConnection connection,
+        MySqlTransaction transaction, string table, string name, CancellationToken token)
+    {
+        try
+        {
+            await using var metadata = Command(connection, transaction, """
+                SELECT COLUMN_NAME, IS_SYSTEM_TIME_PERIOD_START, IS_SYSTEM_TIME_PERIOD_END
+                FROM information_schema.columns
+                WHERE CAST(TABLE_SCHEMA AS BINARY) = CAST(DATABASE() AS BINARY) AND CAST(TABLE_NAME AS BINARY) = CAST(@name AS BINARY)
+                  AND (IS_SYSTEM_TIME_PERIOD_START = 'YES' OR IS_SYSTEM_TIME_PERIOD_END = 'YES')
+                """);
+            metadata.Parameters.AddWithValue("@name", name);
+            await using var reader = await metadata.ExecuteReaderAsync(token).ConfigureAwait(false);
+            string? start = null, end = null;
+            while (await reader.ReadAsync(token).ConfigureAwait(false))
+            {
+                if (reader.GetString(1) == "YES") start = reader.GetString(0);
+                if (reader.GetString(2) == "YES") end = reader.GetString(0);
+            }
+            if (start is not null && end is not null) return (start, end);
+            if (start is not null || end is not null)
+                throw new InvalidOperationException("This account cannot read both system-period columns.");
+        }
+        catch (MySqlException error) when (error.Number == 1054)
+        {
+            // MariaDB before 11.4 does not expose the period flags.
+        }
+
+        // The absence of visible period flags also occurs with column-level grants.
+        try
+        {
+            await using var definition = Command(connection, transaction, $"SHOW CREATE TABLE {table}");
+            await using var reader = await definition.ExecuteReaderAsync(token).ConfigureAwait(false);
+            if (!await reader.ReadAsync(token).ConfigureAwait(false))
+                throw new InvalidOperationException("MariaDB did not return the versioned table definition.");
+            return LegacySystemPeriod(reader.GetString(1));
+        }
+        catch (MySqlException error) when (error.Number is 1044 or 1142 or 1143)
+        {
+            throw new InvalidOperationException("This account cannot verify the system-period columns.", error);
+        }
+    }
+
+    static readonly Regex SystemPeriod = new(
+        "^[ \t]*PERIOD[ \t]+FOR[ \t]+SYSTEM_TIME[ \t]*\\([ \t]*(" + PeriodIdentifier +
+        ")[ \t]*,[ \t]*(" + PeriodIdentifier + ")[ \t]*\\)[ \t]*,?[ \t]*\\r?$",
+        RegexOptions.IgnoreCase | RegexOptions.Multiline | RegexOptions.CultureInvariant);
+    const string PeriodIdentifier = """(?:\x60(?:[^\x60\r\n]|\x60\x60){1,128}\x60|"(?:[^"\r\n]|""){1,128}"|[^\x60"\s,()]{1,128})""";
+
+    static (string, string) LegacySystemPeriod(string ddl)
+    {
+        var match = SystemPeriod.Match(ddl);
+        static string Unquote(string value) => value[0] is '\x60' or '"'
+            ? value[1..^1].Replace(new string(value[0], 2), value[..1], StringComparison.Ordinal)
+            : value;
+        if (!match.Success && ddl.Contains("PERIOD FOR SYSTEM_TIME", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("MariaDB returned an unrecognized system-period definition.");
+        return match.Success ? (Unquote(match.Groups[1].Value), Unquote(match.Groups[2].Value)) : ("ROW_START", "ROW_END");
+    }
+
+    public Task<Result> StatementDigests(CancellationToken token) => Read(token, async (connection, transaction) =>
+    {
+        try
+        {
+            await using var enabled = Command(connection, transaction, "SELECT @@performance_schema");
+            var state = Convert.ToString(await enabled.ExecuteScalarAsync(token).ConfigureAwait(false), CultureInfo.InvariantCulture);
+            if (state is not ("1" or "ON" or "True"))
+                throw new InvalidOperationException("Performance Schema is disabled on this server.");
+            await using var command = Command(connection, transaction, """
+                SELECT DIGEST_TEXT AS 'Normalized statement', COUNT_STAR AS 'Calls',
+                       ROUND(SUM_TIMER_WAIT / 1000000000.0, 3) AS 'Total ms',
+                       ROUND(AVG_TIMER_WAIT / 1000000000.0, 3) AS 'Average ms',
+                       SUM_ROWS_EXAMINED AS 'Rows examined', SUM_ERRORS AS 'Errors', LAST_SEEN AS 'Last seen'
+                FROM performance_schema.events_statements_summary_by_digest
+                WHERE CAST(SCHEMA_NAME AS BINARY) = CAST(DATABASE() AS BINARY)
+                  AND DIGEST IS NOT NULL AND DIGEST_TEXT IS NOT NULL
+                ORDER BY SUM_TIMER_WAIT DESC, DIGEST
+                LIMIT 101
+                """);
+            return await Materialize(command, 100, token).ConfigureAwait(false);
+        }
+        catch (MySqlException error) when (error.Number is 1044 or 1142 or 1143 or 1227)
+        {
+            throw new InvalidOperationException("This account cannot read statement digests. Ask for SELECT on performance_schema.events_statements_summary_by_digest.", error);
+        }
+        catch (MySqlException error) when (error.Number is 1109 or 1146 or 1193)
+        {
+            throw new InvalidOperationException("This server does not expose Performance Schema statement digests.", error);
+        }
+    });
+
+    async Task<T> Read<T>(CancellationToken token, Func<MySqlConnection, MySqlTransaction, Task<T>> action)
+    {
+        var options = new MySqlConnectionStringBuilder
+        {
+            Server = endpoint.Host,
+            Port = endpoint.Port,
+            UserID = endpoint.User,
+            Password = endpoint.Password,
+            Database = endpoint.Database,
+            SslMode = endpoint.Tls ? MySqlSslMode.VerifyFull : MySqlSslMode.None,
+            Pooling = false,
+            ConnectionTimeout = 8,
+            DefaultCommandTimeout = 15,
+            AllowZeroDateTime = true
+        };
+        await using var connection = new MySqlConnection(options.ConnectionString);
+        await connection.OpenAsync(token).ConfigureAwait(false);
+        await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, true, token).ConfigureAwait(false);
+        return await action(connection, transaction).ConfigureAwait(false);
+    }
+
+    static MySqlCommand Command(MySqlConnection connection, MySqlTransaction transaction, string sql) =>
+        new(sql, connection, transaction);
+
+    static string Quote(string name) => $"`{name.Replace("`", "``")}`";
+
+    static async Task<Result> Materialize(MySqlCommand command, int maximum, CancellationToken token)
+    {
+        var table = new DataTable { Locale = CultureInfo.InvariantCulture };
+        await using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+        var headers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (var column = 0; column < reader.FieldCount; column++)
+        {
+            var title = reader.GetName(column);
+            if (title.Length == 0) title = $"Column {column + 1}";
+            var name = title;
+            for (int suffix = 2; !headers.Add(name); suffix++) name = $"{title} ({suffix})";
+            table.Columns.Add(name, typeof(string));
+        }
+        while (await reader.ReadAsync(token).ConfigureAwait(false))
+        {
+            if (table.Rows.Count == maximum) return new Result(table, true);
+            var values = new object[reader.FieldCount];
+            for (var column = 0; column < values.Length; column++)
+            {
+                if (reader.IsDBNull(column)) { values[column] = DBNull.Value; continue; }
+                if (reader.GetFieldType(column) == typeof(byte[]))
+                {
+                    var length = reader.GetBytes(column, 0, null, 0, 0);
+                    var bytes = new byte[Math.Min(length, 32)];
+                    reader.GetBytes(column, 0, bytes, 0, bytes.Length);
+                    values[column] = $"X'{Convert.ToHexString(bytes)}'{(length > bytes.Length ? "…" : "")} · {length} bytes";
+                    continue;
+                }
+                var value = Convert.ToString(reader.GetValue(column), CultureInfo.InvariantCulture) ?? "";
+                if (value.Length > 4_000)
+                {
+                    var end = char.IsHighSurrogate(value[3_999]) ? 3_999 : 4_000;
+                    value = value[..end] + "…";
+                }
+                values[column] = value.Replace("\0", "\\0", StringComparison.Ordinal);
+            }
+            table.Rows.Add(values);
+        }
+        return new Result(table, false);
+    }
+
+    static readonly HashSet<string> Forbidden = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "INTO", "LOCK", "UPDATE", "DELETE", "INSERT", "REPLACE", "CREATE", "ALTER", "DROP", "LOAD", "CALL", "SET",
+        "GRANT", "REVOKE", "TRUNCATE", "HANDLER", "KILL", "USE", "ANALYZE", "OPTIMIZE", "REPAIR",
+        "GET_LOCK", "RELEASE_LOCK", "RELEASE_ALL_LOCKS", "LOAD_FILE"
+    };
+
+    internal static void ValidateQuery(string sql, string sqlMode)
+    {
+        const string forbidden = "Run one read-only MySQL or MariaDB SELECT statement.";
+        if (string.IsNullOrWhiteSpace(sql) || sql.Length > 128 * 1024 || sql.Contains('\0'))
+            throw new ArgumentException(forbidden);
+        var modes = sqlMode.Split(',');
+        bool backslash = !modes.Contains("NO_BACKSLASH_ESCAPES", StringComparer.OrdinalIgnoreCase);
+        bool ansiQuotes = modes.Contains("ANSI_QUOTES", StringComparer.OrdinalIgnoreCase);
+        bool read = false, ended = false;
+        string? first = null;
+        int depth = 0;
+        for (int i = 0; i < sql.Length;)
+        {
+            var character = sql[i];
+            var next = i + 1 < sql.Length ? sql[i + 1] : '\0';
+            if (character is ' ' or '\r' or '\n' or '\t' or '\v' or '\f') { i++; continue; }
+            if (character == '#' || (character == '-' && next == '-' &&
+                (i + 2 == sql.Length || sql[i + 2] <= ' ' || sql[i + 2] == '\u007f')))
+            {
+                while (i < sql.Length && sql[i] is not ('\r' or '\n')) i++;
+                continue;
+            }
+            if (character == '/' && next == '*')
+            {
+                if (sql.AsSpan(i).StartsWith("/*!") || sql.AsSpan(i).StartsWith("/*+") ||
+                    sql.AsSpan(i).StartsWith("/*M!", StringComparison.OrdinalIgnoreCase))
+                    throw new ArgumentException("Executable comments are disabled in the read-only workspace.");
+                var close = sql.IndexOf("*/", i + 2, StringComparison.Ordinal);
+                if (close < 0) throw new ArgumentException(forbidden);
+                i = close + 2;
+                continue;
+            }
+            if (ended || (character == ':' && next == '=')) throw new ArgumentException(forbidden);
+            if (character == ';') { ended = true; i++; continue; }
+            if (character is '\'' or '"' or '`')
+            {
+                if (first is null) throw new ArgumentException(forbidden);
+                var escapes = backslash && (character == '\'' || (character == '"' && !ansiQuotes));
+                bool closed = false;
+                i++;
+                while (i < sql.Length)
+                {
+                    if (escapes && sql[i] == '\\') { i += 2; continue; }
+                    if (sql[i++] != character) continue;
+                    if (i < sql.Length && sql[i] == character) { i++; continue; }
+                    closed = true;
+                    break;
+                }
+                if (!closed) throw new ArgumentException(forbidden);
+                continue;
+            }
+            if (char.IsLetterOrDigit(character) || character is '_' or '$')
+            {
+                var start = i++;
+                while (i < sql.Length && (char.IsLetterOrDigit(sql[i]) || sql[i] is '_' or '$')) i++;
+                var word = sql[start..i];
+                if (first is null)
+                {
+                    first = word.ToUpperInvariant();
+                    if (first is not ("WITH" or "SELECT")) throw new ArgumentException(forbidden);
+                }
+                if (Forbidden.Contains(word)) throw new ArgumentException(forbidden);
+                if (depth == 0 && word.Equals("SELECT", StringComparison.OrdinalIgnoreCase)) read = true;
+                continue;
+            }
+            if (first is null) throw new ArgumentException(forbidden);
+            if (character == '(') depth++;
+            if (character == ')' && --depth < 0) throw new ArgumentException(forbidden);
+            i++;
+        }
+        if (!read || depth != 0) throw new ArgumentException(forbidden);
+    }
+}

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=DB Cowboy
+Comment=Browse and query databases
+Exec=dbcowboy
+Icon=com.dbcowboy.App
+Categories=Development;Database;
+Terminal=false
