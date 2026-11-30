@@ -140,6 +140,74 @@ internal sealed class MongoWorkspace : IDisposable
         return (documents, Math.Max(estimated, documents.Count));
     }
 
+    /// <summary>
+    /// A collection's Atlas Search and Vector Search indexes (README, MongoDB search). A server without search (no
+    /// mongot) answers with an error, which becomes the note.
+    /// </summary>
+    public async Task<MongoSearch.Reading> SearchIndexes(string name, CancellationToken token)
+    {
+        if (!collections.TryGetValue(name, out var source) || source.IsView) throw new ArgumentException("Select a collection to see its search indexes.");
+        var reading = new MongoSearch.Reading { Collection = name };
+        try
+        {
+            var pipeline = PipelineDefinition<BsonDocument, BsonDocument>.Create(new BsonDocument("$listSearchIndexes", new BsonDocument()));
+            using var cursor = await database.GetCollection<BsonDocument>(name).AggregateAsync(pipeline, new AggregateOptions { MaxTime = Timeout }, token);
+            foreach (var item in (await cursor.ToListAsync(token)).Take(100)) reading.Indexes.Add(MongoSearch.Read(item));
+        }
+        catch (MongoCommandException error) when (MongoSearch.NotEnabled(error.ErrorMessage ?? error.Message, error.Code))
+        {
+            reading.Note = MongoSearch.Unavailable;
+        }
+        reading.Indexes.Sort((a, b) => string.CompareOrdinal(a.Name, b.Name));
+        return reading;
+    }
+
+    /// <summary>
+    /// $search with words, or $vectorSearch with a vector in brackets, on one search index, best first, with each hit's
+    /// score from $meta (README, MongoDB search). Only reads.
+    /// </summary>
+    public async Task<SearchHits.Search> Search(string name, MongoSearch.Index index, string text, int limit, CancellationToken token)
+    {
+        if (!collections.TryGetValue(name, out var source) || source.IsView) throw new ArgumentException("Select a collection to search.");
+        var query = text.Trim();
+        if (query.Length == 0) throw new ArgumentException("Enter words to search for, or a vector like [0.1, 0.2].");
+        limit = Math.Clamp(limit, 1, 100);
+        bool vector = query.StartsWith('[');
+        if (vector != (index.Type == "vectorSearch"))
+            throw new ArgumentException(vector ? $"{index.Name} is an Atlas Search index; search it with words." : $"{index.Name} is a Vector Search index; search it with a vector like [0.1, 0.2].");
+        var stages = new List<BsonDocument> { vector ? MongoSearch.VectorStage(index, SearchHits.ParseVector(query), limit) : MongoSearch.TextStage(index.Name, query) };
+        if (!vector) stages.Add(new("$limit", limit));
+        stages.Add(new("$addFields", new BsonDocument("__score", new BsonDocument("$meta", vector ? "vectorSearchScore" : "searchScore"))));
+        foreach (var path in index.Vectors) stages.Add(new("$unset", path.Path));
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        List<BsonDocument> found;
+        try
+        {
+            using var cursor = await database.GetCollection<BsonDocument>(name).AggregateAsync(
+                PipelineDefinition<BsonDocument, BsonDocument>.Create(stages), new AggregateOptions { MaxTime = TimeSpan.FromSeconds(15), BatchSize = limit }, token);
+            found = await cursor.ToListAsync(token);
+        }
+        catch (MongoCommandException error) when (MongoSearch.NotEnabled(error.ErrorMessage ?? error.Message, error.Code))
+        {
+            throw new ArgumentException(MongoSearch.Unavailable);
+        }
+        catch (MongoCommandException error)
+        {
+            throw new ArgumentException($"MongoDB couldn't run that search: {error.ErrorMessage ?? error.Message}");
+        }
+        var relaxed = new JsonWriterSettings { OutputMode = JsonOutputMode.RelaxedExtendedJson };
+        var hits = found.Select(document =>
+        {
+            var score = document.TryGetValue("__score", out var value) && value.IsNumeric ? value.ToDouble() : 0;
+            var fields = document.Elements.Where(e => e.Name is not ("_id" or "__score")).Take(6)
+                .Select(e => (e.Name, e.Value.IsString ? e.Value.AsString : e.Value.ToJson(relaxed)))
+                .Select(f => (f.Name, f.Item2.Length > 160 ? f.Item2[..160] + "…" : f.Item2)).ToList();
+            var label = MongoSearch.Label(document);
+            return new SearchHits.Hit(label.Length > 60 ? label[..60] + "…" : label, score, "", fields, label);
+        }).ToList();
+        return new SearchHits.Search(vector ? "Vector" : "Text", $"{name} ({index.Name})", query, vector ? "vectorSearchScore" : "searchScore", false, hits, watch.Elapsed.TotalMilliseconds);
+    }
+
     public async Task<IReadOnlyList<Source>> RefreshCollections(CancellationToken token)
     {
         using var cursor = await database.ListCollectionNamesAsync(

@@ -11,6 +11,8 @@
     <Compile Include="../../src/DbCowboy/MongoWorkspace.cs" Link="MongoWorkspace.cs" />
     <Compile Include="../../src/DbCowboy/ServerOverview.cs" Link="ServerOverview.cs" />
     <Compile Include="../../src/DbCowboy/MongoSchema.cs" Link="MongoSchema.cs" />
+    <Compile Include="../../src/DbCowboy/MongoSearch.cs" Link="MongoSearch.cs" />
+    <Compile Include="../../src/DbCowboy/SearchHits.cs" Link="SearchHits.cs" />
     <Compile Include="../../src/DbCowboy/Figures.cs" Link="Figures.cs" />
     <Compile Include="../../src/DbCowboy/EngineAddress.cs" Link="EngineAddress.cs" />
   </ItemGroup>

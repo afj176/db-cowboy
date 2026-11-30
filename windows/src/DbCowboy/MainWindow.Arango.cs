@@ -114,8 +114,8 @@ public sealed partial class MainWindow
         int page = 0;
         bool more = false, changing = false;
 
-        Button? explorerOpen = null, servicesOpen = null;
-        Action? hideServices = null;
+        Button? explorerOpen = null, servicesOpen = null, searchOpen = null;
+        Action? hideServices = null, hideSearch = null;
         Func<Grid>? servicesOver = null;
         Action? hideExplorer = null;
         void UpdateControls()
@@ -139,6 +139,7 @@ public sealed partial class MainWindow
             graphSection.Visibility = !aqlMode && graph ? Visibility.Visible : Visibility.Collapsed;
             if (explorerOpen is not null) explorerOpen.IsEnabled = idle && graph;
             if (servicesOpen is not null) servicesOpen.IsEnabled = idle && connected;
+            if (searchOpen is not null) searchOpen.IsEnabled = idle && connected;
             graphSection.IsEnabled = idle;
             documentsPanel.Visibility = aqlMode || graph ? Visibility.Collapsed : Visibility.Visible;
             aqlPanel.Visibility = aqlMode ? Visibility.Visible : Visibility.Collapsed;
@@ -335,6 +336,7 @@ public sealed partial class MainWindow
             server?.Hide();
             hideExplorer?.Invoke();
             hideServices?.Invoke();
+            hideSearch?.Invoke();
             aqlMode = query;
             if (views.Tag is Action<int> select) select(query ? 1 : 0);
             UpdateControls();
@@ -623,13 +625,55 @@ public sealed partial class MainWindow
         });
         services.Open.Click += async (_, _) => await ReadServices();
         services.RefreshRequested += async () => await ReadServices();
-        servicesOver = services.Over;
+        // Search: views, analyzers and vector indexes (README, ArangoDB search).
+        var searchTarget = new ComboBox { Header = "View, vector index or analyzer", MinWidth = 260 };
+        var searchText = new TextBox { Header = "Words, vector or text", PlaceholderText = "parcel shipment   or   [0.1, 0.2, 0.3]", MinWidth = 300 };
+        var runSearch = Button("Search", accent: true);
+        runSearch.VerticalAlignment = VerticalAlignment.Bottom;
+        AutomationProperties.SetName(runSearch, "Run the search");
+        var search = new InsightPane(services.Over(), "Search", "Search this database's views and vector indexes, or try an analyzer",
+            "ArangoSearch and search-alias views ranked by BM25, vector indexes by their metric, and how an analyzer splits text",
+            Row(searchTarget, searchText, runSearch));
+        searchOpen = search.Open;
+        hideSearch = search.Hide;
+        Task RunSearch(bool run) => Work(run ? "Searching…" : "Reading views, analyzers and vector indexes…", async token =>
+        {
+            if (arangoSession is not { } current) return;
+            var reading = await current.SearchTargets(token);
+            token.ThrowIfCancellationRequested();
+            var chosen = searchTarget.SelectedItem as string;
+            var names = reading.Views.Select(ArangoSearch.TargetName).Concat(reading.Vectors.Select(ArangoSearch.TargetName))
+                .Concat(reading.Analyzers.Select(ArangoSearch.TargetName)).ToList();
+            searchTarget.ItemsSource = names;
+            searchTarget.SelectedItem = names.Contains(chosen ?? "") ? chosen : names.FirstOrDefault();
+            SearchHits.Search? found = null;
+            ArangoSearch.Analyzer? tried = null;
+            IReadOnlyList<string>? tokens = null;
+            if (run && searchTarget.SelectedItem is string target && !string.IsNullOrWhiteSpace(searchText.Text))
+            {
+                if (reading.Views.FirstOrDefault(v => ArangoSearch.TargetName(v) == target) is { } view)
+                    found = await current.SearchView(view, searchText.Text, SearchHits.DefaultLimit, token);
+                else if (reading.Vectors.FirstOrDefault(v => ArangoSearch.TargetName(v) == target) is { } vectors)
+                    found = await current.SearchVector(vectors, searchText.Text, SearchHits.DefaultLimit, token);
+                else if (reading.Analyzers.FirstOrDefault(a => ArangoSearch.TargetName(a) == target) is { } analyzer)
+                    (tried, tokens) = (analyzer, await current.Tokens(analyzer.Name, searchText.Text, token));
+            }
+            token.ThrowIfCancellationRequested();
+            search.Show(ArangoSearch.Report(reading, found, "", tried, tokens));
+            statusLine.Text = found is not null ? $"{found.Hits.Count:N0} results from {found.Target}"
+                : tokens is not null ? $"{tokens.Count:N0} tokens" : $"{reading.Views.Count:N0} views · {reading.Vectors.Count:N0} vector indexes";
+        });
+        search.Open.Click += async (_, _) => await RunSearch(false);
+        search.RefreshRequested += async () => await RunSearch(!string.IsNullOrWhiteSpace(searchText.Text));
+        runSearch.Click += async (_, _) => await RunSearch(true);
+        searchText.KeyDown += async (_, e) => { if (e.Key == Windows.System.VirtualKey.Enter) { e.Handled = true; await RunSearch(true); } };
+        servicesOver = search.Over;
         hideExplorer = explorer.Hide;
         explorer.Open.Click += async (_, _) => await Explore();
         draw.Click += async (_, _) => await Explore();
         explorer.RefreshRequested += async () => await Explore();
         explorer.Figure.Picked += async id => await Work("Drawing neighbours…", token => Traverse(id, false, token));
-        var layout = EnginePage(strip, header.Root, CommandRow([views], [explorer.Open, servicesOpen!, server.Open]), statusLine, servicesOver!());
+        var layout = EnginePage(strip, header.Root, CommandRow([views], [explorer.Open, servicesOpen!, searchOpen!, server.Open]), statusLine, servicesOver!());
         UpdateControls();
         return layout;
     }

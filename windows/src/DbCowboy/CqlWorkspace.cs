@@ -184,6 +184,75 @@ internal sealed class CqlWorkspace
         return new CqlModel.Model(table.Name, columns, indexed.Distinct().OrderBy(name => name, StringComparer.Ordinal).ToArray());
     }, token);
 
+    /// <summary>The keyspace's indexes and vector columns, with each table's key for labels (README, Cassandra search).</summary>
+    public Task<CqlSearch.Reading> SearchTargets(CancellationToken token) => Read(async session =>
+    {
+        var reading = new CqlSearch.Reading { Keyspace = endpoint.Keyspace };
+        var columns = new List<(string Table, string Column, string Kind, int Position, string Type)>();
+        foreach (var row in await Execute(session, new SimpleStatement(
+            "SELECT table_name, column_name, kind, position, type FROM system_schema.columns WHERE keyspace_name = ?", endpoint.Keyspace), token).ConfigureAwait(false))
+            columns.Add((row.GetValue<string>("table_name"), row.GetValue<string>("column_name"), row.GetValue<string>("kind"), row.GetValue<int>("position"), row.GetValue<string>("type")));
+        foreach (var row in await Execute(session, new SimpleStatement(
+            "SELECT table_name, index_name, kind, options FROM system_schema.indexes WHERE keyspace_name = ?", endpoint.Keyspace), token).ConfigureAwait(false))
+        {
+            var options = row.GetValue<IDictionary<string, string>>("options") ?? new Dictionary<string, string>();
+            reading.Indexes.Add(new(row.GetValue<string>("table_name"), row.GetValue<string>("index_name"), row.GetValue<string>("kind") ?? "",
+                options.TryGetValue("target", out var target) ? CqlModel.IndexTarget(target) : "", options.TryGetValue("class_name", out var type) ? type : "",
+                string.Join(", ", options.Where(o => o.Key is not ("target" or "class_name")).OrderBy(o => o.Key, StringComparer.Ordinal).Select(o => $"{o.Key}={o.Value}"))));
+        }
+        reading.Indexes.Sort((a, b) => a.Table != b.Table ? string.CompareOrdinal(a.Table, b.Table) : string.CompareOrdinal(a.Name, b.Name));
+        foreach (var table in columns.GroupBy(c => c.Table).OrderBy(g => g.Key, StringComparer.Ordinal))
+        {
+            reading.Keys[table.Key] = table.Where(c => c.Kind == "partition_key").OrderBy(c => c.Position)
+                .Concat(table.Where(c => c.Kind == "clustering").OrderBy(c => c.Position)).Select(c => c.Column).ToList();
+            reading.Others[table.Key] = table.Where(c => c.Kind is "regular" or "static" && CqlSearch.Dimensions(c.Type) == 0).Select(c => c.Column).Order(StringComparer.Ordinal).ToList();
+            foreach (var column in table.Where(c => CqlSearch.Dimensions(c.Type) > 0).OrderBy(c => c.Column, StringComparer.Ordinal))
+            {
+                var index = reading.Indexes.FirstOrDefault(i => i.Table == table.Key && i.Target == column.Column && CqlSearch.Sai(i.Class));
+                var similarity = index is null ? "" : index.Options.Split(", ").Select(o => o.Split('=', 2)).FirstOrDefault(o => o[0] == "similarity_function")?[1] ?? "COSINE";
+                reading.Vectors.Add(new(table.Key, column.Column, CqlSearch.Dimensions(column.Type), index?.Name ?? "", similarity.ToUpperInvariant()));
+            }
+        }
+        return reading;
+    }, token);
+
+    /// <summary>
+    /// The rows nearest a vector by ORDER BY … ANN OF, scored by the similarity the column's SAI index uses
+    /// (README, Cassandra search). Read at LOCAL_ONE, as ANN requires.
+    /// </summary>
+    public Task<SearchHits.Search> SearchVector(CqlSearch.Reading reading, CqlSearch.VectorColumn target, string text, int limit, CancellationToken token) => Read(async session =>
+    {
+        if (target.Index.Length == 0) throw new ArgumentException($"{target.Table}.{target.Column} has no storage-attached index; ANN OF needs one.");
+        var values = SearchHits.ParseVector(text);
+        if (target.Dimensions > 0 && values.Length != target.Dimensions)
+            throw new ArgumentException($"{target.Column} holds vectors of {target.Dimensions:N0} numbers; this one has {values.Length:N0}.");
+        var literal = CqlSearch.Literal(values);
+        var keys = reading.Keys.TryGetValue(target.Table, out var k) ? k : [];
+        var shown = (reading.Others.TryGetValue(target.Table, out var o) ? o : []).Take(4).ToList();
+        var selected = keys.Concat(shown).ToList();
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        RowSet rows;
+        try
+        {
+            rows = await Execute(session, new SimpleStatement(
+                $"SELECT {CqlSearch.ScoreFunction(target.Similarity)}({Identifier(target.Column)}, {literal}) AS score{string.Concat(selected.Select(c => ", " + Identifier(c)))} " +
+                $"FROM {Identifier(endpoint.Keyspace)}.{Identifier(target.Table)} ORDER BY {Identifier(target.Column)} ANN OF {literal} LIMIT {Math.Clamp(limit, 1, 100)}"), token).ConfigureAwait(false);
+        }
+        catch (InvalidQueryException error)
+        {
+            throw new ArgumentException($"The server couldn't run that search: {error.Message}");
+        }
+        var hits = new List<SearchHits.Hit>();
+        foreach (var row in rows)
+        {
+            string Value(string column) => row.GetValue<object>(column) is { } value ? Convert.ToString(value, CultureInfo.InvariantCulture) ?? "" : "";
+            var label = string.Join(" · ", keys.Select(Value));
+            var fields = shown.Select(c => (c, Value(c))).Select(f => (f.c, f.Item2.Length > 160 ? f.Item2[..160] + "…" : f.Item2)).ToList();
+            hits.Add(new(label, Convert.ToDouble(row.GetValue<object>("score"), CultureInfo.InvariantCulture), "", fields, label));
+        }
+        return new SearchHits.Search("Vector", $"{target.Table}.{target.Column}", text.Trim(), CqlSearch.ScoreFunction(target.Similarity).Replace('_', ' '), false, hits, watch.Elapsed.TotalMilliseconds);
+    }, token);
+
     /// <summary>
     /// Runs one read-only query with tracing on and reads back what the server recorded in system_traces (README,
     /// Cassandra tracing). The driver waits for the trace to be written.

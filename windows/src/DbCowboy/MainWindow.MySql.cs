@@ -63,8 +63,8 @@ public sealed partial class MainWindow
         bool changingRelations = false, paging = false, more = false;
 
         ServerPane server = null!;
-        Button? healthOpen = null, pluginsOpen = null;
-        Action? hidePlugins = null;
+        Button? healthOpen = null, pluginsOpen = null, searchOpen = null;
+        Action? hidePlugins = null, hideSearch = null;
         Func<Grid>? pluginsOver = null;
         Action? hideHealth = null;
 
@@ -73,6 +73,7 @@ public sealed partial class MainWindow
             server?.Hide();
             hideHealth?.Invoke();
             hidePlugins?.Invoke();
+            hideSearch?.Invoke();
             historySnapshot = null;
             comparisonPanel.Visibility = Visibility.Collapsed;
             versionPair.ItemsSource = null;
@@ -102,6 +103,7 @@ public sealed partial class MainWindow
             if (server is not null) server.Open.IsEnabled = idle && connected;
             if (healthOpen is not null) healthOpen.IsEnabled = idle && connected;
             if (pluginsOpen is not null) pluginsOpen.IsEnabled = idle && connected;
+            if (searchOpen is not null) searchOpen.IsEnabled = idle && connected;
             editor.IsEnabled = idle && connected;
             browse.IsEnabled = columns.IsEnabled = idle && selected;
             indexes.IsEnabled = foreignKeys.IsEnabled = idle && connected && schema.SelectedItem is MySqlWorkspace.Relation { HasTableMetadata: true };
@@ -266,7 +268,43 @@ public sealed partial class MainWindow
         });
         plugins.Open.Click += async (_, _) => await ReadPlugins();
         plugins.RefreshRequested += async () => await ReadPlugins();
-        pluginsOver = plugins.Over;
+        // Search: FULLTEXT indexes with MATCH … AGAINST, and vector columns with VEC_DISTANCE on MariaDB (README, MySQL search).
+        var searchTarget = new ComboBox { Header = "Full-text index or vector column", MinWidth = 260 };
+        var searchText = new TextBox { Header = "Words or vector", PlaceholderText = "parcel shipment   or   [0.1, 0.2, 0.3]", MinWidth = 300 };
+        var runSearch = Button("Search", accent: true);
+        runSearch.VerticalAlignment = VerticalAlignment.Bottom;
+        AutomationProperties.SetName(runSearch, "Run the search");
+        var search = new InsightPane(plugins.Over(), "Search", "Search this database's FULLTEXT indexes and vector columns",
+            "FULLTEXT indexes searched with MATCH … AGAINST, and VECTOR columns with their nearest rows on MariaDB",
+            Row(searchTarget, searchText, runSearch));
+        searchOpen = search.Open;
+        hideSearch = search.Hide;
+        Task RunSearch(bool run) => Work(run ? "Searching…" : "Reading full-text indexes and vector columns…", async token =>
+        {
+            if (mySqlSession is not { } current) return;
+            var reading = await current.SearchTargets(token);
+            token.ThrowIfCancellationRequested();
+            var chosen = searchTarget.SelectedItem as string;
+            var names = reading.FullTexts.Select(MySqlSearch.TargetName).Concat(reading.Vectors.Select(MySqlSearch.TargetName)).ToList();
+            searchTarget.ItemsSource = names;
+            searchTarget.SelectedItem = names.Contains(chosen ?? "") ? chosen : names.FirstOrDefault();
+            SearchHits.Search? found = null;
+            if (run && searchTarget.SelectedItem is string target && !string.IsNullOrWhiteSpace(searchText.Text))
+            {
+                if (reading.FullTexts.FirstOrDefault(f => MySqlSearch.TargetName(f) == target) is { } fullText)
+                    found = await current.SearchFullText(fullText, reading.Keys.TryGetValue(fullText.Table, out var key) ? key : [], searchText.Text, SearchHits.DefaultLimit, token);
+                else if (reading.Vectors.FirstOrDefault(v => MySqlSearch.TargetName(v) == target) is { } column)
+                    found = await current.SearchVector(reading, column, searchText.Text, SearchHits.DefaultLimit, token);
+            }
+            token.ThrowIfCancellationRequested();
+            search.Show(MySqlSearch.Report(reading, found, ""));
+            notice.Text = found is null ? $"{reading.FullTexts.Count:N0} full-text indexes · {reading.Vectors.Count:N0} vector columns" : $"{found.Hits.Count:N0} results from {found.Target}";
+        });
+        search.Open.Click += async (_, _) => await RunSearch(false);
+        search.RefreshRequested += async () => await RunSearch(!string.IsNullOrWhiteSpace(searchText.Text));
+        runSearch.Click += async (_, _) => await RunSearch(true);
+        searchText.KeyDown += async (_, e) => { if (e.Key == Windows.System.VirtualKey.Enter) { e.Handled = true; await RunSearch(true); } };
+        pluginsOver = search.Over;
         health.RefreshRequested += async () => await ReadHealth();
         health.Figure.Picked += key =>
         {
@@ -338,6 +376,7 @@ public sealed partial class MainWindow
             server.Hide();
             health.Hide();
             hidePlugins?.Invoke();
+            hideSearch?.Invoke();
             endpoint.Password = "";
             schema.ItemsSource = null;
             editor.Text = "";
@@ -398,7 +437,7 @@ public sealed partial class MainWindow
         engineConnectionStrips[MySqlRoute] = strip;
         var views = SegmentedButtons(0, browse, columns, indexes, foreignKeys, history);
         var modeRow = CommandRow([views], [chartToggle, previous, next, copyCsv, export]);
-        var queryCard = Surface(Stack(editor.Editor, CommandRow([run, plan, digests, server.Open, health.Open, pluginsOpen!, cancel], [editor.Library])), 14);
+        var queryCard = Surface(Stack(editor.Editor, CommandRow([run, plan, digests, server.Open, health.Open, pluginsOpen!, searchOpen!, cancel], [editor.Library])), 14);
         heading.Visibility = Visibility.Collapsed;
         var layout = EnginePage(strip, header.Root, modeRow, queryCard, notice, pluginsOver!());
         Controls();
