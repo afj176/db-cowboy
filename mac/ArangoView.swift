@@ -19,7 +19,6 @@ struct ArangoView: View {
     @Binding private var status: String
     @Binding private var operation: Task<Void, Never>?
     @Binding private var aql: AqlState
-    @State private var aqlSelection = NSRange(location: 0, length: 0)
     @Environment(\.trail) private var theme
     private let startup: EngineStartupProbe?
 
@@ -220,9 +219,8 @@ struct ArangoView: View {
                 EngineReadOnlyPill(engine: .arango)
             }
             VStack(alignment: .leading, spacing: 10) {
-                SQLEditor(text: $aql.text, selection: $aqlSelection, editable: operation == nil, language: .aql)
-                    .frame(minHeight: 120, idealHeight: 160, maxHeight: 220)
-                    .trailPanel()
+                EngineQueryBox(engine: .arango, identity: session.identity, language: .aql, text: $aql.text,
+                               parameters: $aql.parameters, height: 160, editable: operation == nil, report: { status = $0 })
                 TextField("Bind parameters (JSON)", text: $aql.parameters, prompt: Text(#"{"state": "received"}"#))
                     .trailField(mono: true)
                     .accessibilityLabel("AQL bind parameters")
@@ -232,16 +230,6 @@ struct ArangoView: View {
                         .disabled(aql.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     Button("Explain") { runAql(session, explain: true) }
                         .disabled(aql.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    Menu("Recent queries") {
-                        ForEach(aql.recent) { entry in
-                            Button(entry.title) {
-                                aql.text = entry.text
-                                aql.parameters = entry.parameters
-                            }
-                        }
-                    }
-                    .disabled(aql.recent.isEmpty)
-                    .fixedSize()
                     Spacer()
                 }
                 Text(aql.summary).font(.trail(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)

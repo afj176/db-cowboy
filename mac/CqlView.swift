@@ -206,9 +206,8 @@ struct CqlView: View {
                             .keyboardShortcut(.return, modifiers: .command)
                             .disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
-                    TextEditor(text: $query).font(.trailMono(12.5)).frame(height: 76)
-                        .scrollContentBackground(.hidden).padding(6).trailPanel()
-                        .accessibilityLabel("Read-only CQL query")
+                    EngineQueryBox(engine: .cql, identity: session.identity, language: .cql, text: $query,
+                                   editable: operation == nil, report: { status = $0 })
                 }
                 if !activeSource.isEmpty { TrailCaps(resultTitle) }
                 SqlResultTable(output: result.rows, options: $gridOptions)
@@ -372,9 +371,15 @@ struct CqlView: View {
             guard mode == activeMode, sameResultSource, let next = result.next else { return }
             token = next
         }
+        let started = Date()
         work("Reading CQL…") {
             try session.read(mode, source: source, token: token)
         } show: { response in
+            if mode == .query, move == .first {
+                _ = EngineConnectionLibrary.shared.record(.cql, identity: session.identity, text: source, parameters: "",
+                                                          rows: response.rows.rows.count,
+                                                          milliseconds: Int64(Date().timeIntervalSince(started) * 1000))
+            }
             switch move {
             case .first:
                 previousStarts.removeAll()

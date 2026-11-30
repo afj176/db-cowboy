@@ -236,9 +236,8 @@ struct SqliteView: View {
                         Button("Explain plan") { query(session, explain: true) }.buttonStyle(.trail)
                     }
                     .disabled(sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    TextEditor(text: $sql).font(.trailMono(12.5)).frame(height: 76)
-                        .scrollContentBackground(.hidden).padding(6).trailPanel()
-                        .accessibilityLabel("SQLite query")
+                    EngineQueryBox(engine: .sqlite, identity: session.file.path, language: .sqlite, text: $sql,
+                                   editable: operation == nil, report: { status = $0 })
                 }
                 TrailCaps(heading)
                 SqlResultTable(output: output, options: $gridOptions)
@@ -317,7 +316,12 @@ struct SqliteView: View {
 
     private func query(_ session: SqliteWorkspace, explain: Bool) {
         let source = sql
+        let started = Date()
         run(explain ? "Planning SQLite query…" : "Running SQLite query…", work: { try session.query(source, explain: explain) }) {
+            if !explain {
+                _ = EngineConnectionLibrary.shared.record(.sqlite, identity: session.file.path, text: source, parameters: "",
+                                                          rows: $0.rows.count, milliseconds: Int64(Date().timeIntervalSince(started) * 1000))
+            }
             output = $0
             paging = false
             heading = explain ? "SQLite query plan" : "SQLite query results"

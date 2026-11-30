@@ -218,6 +218,16 @@ struct EngineQuery: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+/// A query saved by name for one engine. Saved queries are shared by that engine's connections.
+struct EngineSavedQuery: Codable, Identifiable, Equatable, Sendable {
+    var id: String { "\(engine)\u{1}\(name)" }
+    let engine: String
+    let name: String
+    let text: String
+    let parameters: String
+    var at = Date()
+}
+
 struct StoredQueryHistory {
     var profileID: UUID?
     var entries: [SQLHistoryEntry]
@@ -331,6 +341,24 @@ struct WorkspaceStore: Sendable {
         list = Array(list.sorted { $0.at > $1.at }.prefix(500))
         try save(list, key: "engine-history")
         return list
+    }
+
+    func engineSavedQueries() throws -> [EngineSavedQuery] {
+        try load([EngineSavedQuery].self, key: "engine-saved-queries") ?? []
+    }
+
+    /// Saves a query under a name, replacing one of the same name for that engine.
+    func saveEngineQuery(_ query: EngineSavedQuery) throws {
+        var list = try engineSavedQueries()
+        list.removeAll { $0.engine == query.engine && $0.name.caseInsensitiveCompare(query.name) == .orderedSame }
+        list.append(query)
+        try save(list, key: "engine-saved-queries")
+    }
+
+    func deleteEngineQuery(engine: String, name: String) throws {
+        var list = try engineSavedQueries()
+        list.removeAll { $0.engine == engine && $0.name == name }
+        try save(list, key: "engine-saved-queries")
     }
 
     func vectorInvestigations(for id: UUID) throws -> VectorInvestigations {

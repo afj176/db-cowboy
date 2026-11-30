@@ -252,9 +252,8 @@ struct MySqlView: View {
                             Button("Explain plan") { query(session, plan: true) }.buttonStyle(.trail)
                         }
                         .disabled(sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        TextEditor(text: $sql).font(.trailMono(12.5)).frame(height: 76)
-                            .scrollContentBackground(.hidden).padding(6).trailPanel()
-                            .accessibilityLabel("SQL query")
+                        EngineQueryBox(engine: .mysql, identity: session.identity, language: .mysql, text: $sql,
+                                       editable: operation == nil, report: { status = $0 })
                     }
                     TrailCaps(heading)
                     SqlResultTable(output: output, options: $gridOptions)
@@ -448,7 +447,12 @@ struct MySqlView: View {
 
     private func query(_ session: MySqlWorkspace, plan: Bool) {
         let source = sql
+        let started = Date()
         work(plan ? "Planning query…" : "Running query…", operation: { try session.query(source, explain: plan) }) {
+            if !plan {
+                _ = EngineConnectionLibrary.shared.record(.mysql, identity: session.identity, text: source, parameters: "",
+                                                          rows: $0.rows.count, milliseconds: Int64(Date().timeIntervalSince(started) * 1000))
+            }
             historySnapshot = nil
             output = $0
             paging = false

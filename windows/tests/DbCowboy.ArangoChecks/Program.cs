@@ -79,6 +79,19 @@ Require(AqlLanguage.CompleteAt("FOR d IN sh", 11, catalog) is { Items: [{ Label:
     AqlLanguage.CompleteAt("RETURN LENG", 11, catalog) is { Items: [{ Insert: "LENGTH(" }] },
     "AQL completion offered the wrong words.");
 
+// The other engines' dialects: MySQL backticks and # comments, SQLite brackets, CQL $$ strings and // comments.
+static string Kinds(SqlDialect dialect, string text) =>
+    string.Join(" ", dialect.Tokens(text).Where(t => t.Kind != SqlTokenKind.Symbol).Select(t => t.Kind.ToString()[0]));
+Require(Kinds(SqlDialect.MySql, "SELECT `a b`, 'it\\'s' # note\nFROM t") == "K I S C K W" &&
+    Kinds(SqlDialect.Sqlite, "SELECT [a b], \"c\" -- x\nFROM t") == "K I I C K W" &&
+    Kinds(SqlDialect.Cql, "SELECT $$x$$ FROM t // y\nWHERE k = 1") == "K S K W C K W N",
+    "Engine SQL dialects were not tokenized by their own rules.");
+var tables = new List<Completion> { new("shipments", "shipments", "Table"), SqlDialect.Column("shipments", "state", "state") };
+Require(SqlDialect.MySql.CompleteAt("SELECT * FROM sh", 16, tables) is { Items: [{ Label: "shipments" }, ..] } &&
+    SqlDialect.MySql.CompleteAt("SELECT shipments.st", 19, tables) is { Items: [{ Label: "state" }] } &&
+    SqlDialect.Cql.CompleteAt("SELECT * FROM t WHERE x = 'sh", 29, tables) is null,
+    "Engine SQL completion offered the wrong words.");
+
 if (uri is null)
 {
     Require(args.Contains("--parser-only"), "Set DBCOWBOY_TEST_ARANGO_URI or pass --parser-only.");
