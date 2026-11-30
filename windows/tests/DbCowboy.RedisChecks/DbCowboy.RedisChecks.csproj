@@ -9,6 +9,7 @@
   <ItemGroup>
     <PackageReference Include="StackExchange.Redis" Version="3.4.35" />
     <Compile Include="../../src/DbCowboy/RedisWorkspace.cs" Link="RedisWorkspace.cs" />
+    <Compile Include="../../src/DbCowboy/ServerOverview.cs" Link="ServerOverview.cs" />
     <Compile Include="../../src/DbCowboy/EngineAddress.cs" Link="EngineAddress.cs" />
   </ItemGroup>
 </Project>

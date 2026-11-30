@@ -326,6 +326,43 @@ internal sealed class ArangoWorkspace
         _ => type.EndsWith("Node", StringComparison.Ordinal) ? type[..^4] : type
     };
 
+    /// <summary>The server's version, license and mode, and the AQL queries running now and recently slow.</summary>
+    public async Task<ServerOverview> ServerStatus(CancellationToken token)
+    {
+        var version = await Request(HttpMethod.Get, "_api/version?details=true", null, token).ConfigureAwait(false);
+        static string Text(JsonElement value, string name) => value.ValueKind == JsonValueKind.Object && value.TryGetProperty(name, out var member)
+            ? member.ValueKind == JsonValueKind.String ? member.GetString() ?? "" : member.ValueKind is JsonValueKind.Number ? member.GetRawText() : "" : "";
+        var details = version.TryGetProperty("details", out var found) ? found : default;
+        var facts = ServerFacts.Kept(
+            ("Version", Text(version, "version")),
+            ("License", Text(version, "license") switch { "enterprise" => "Enterprise", "community" => "Community", var other => other }),
+            ("Deployment", Text(details, "mode")),
+            ("Role", Text(details, "role")),
+            ("Storage engine", Text(details, "engine")),
+            ("Database", database));
+        var activity = ServerFacts.Table("Query", "State", "Seconds", "User", "Started", "AQL");
+        var notes = new List<string>();
+        foreach (var (path, label) in new[] { ("_api/query/current", "running"), ("_api/query/slow", "slow") })
+        {
+            try
+            {
+                var list = await Request(HttpMethod.Get, path, null, token).ConfigureAwait(false);
+                if (list.ValueKind != JsonValueKind.Array) continue;
+                foreach (var query in list.EnumerateArray().Take(100))
+                {
+                    var aql = Text(query, "query");
+                    activity.Rows.Add(Text(query, "id"), label == "slow" ? "Finished, slow" : Text(query, "state").OrIfEmpty("Running"),
+                        double.TryParse(Text(query, "runTime"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var time)
+                            ? time.ToString("N2", System.Globalization.CultureInfo.InvariantCulture) : "",
+                        Text(query, "user"), Text(query, "started"), aql.Length > 300 ? aql[..300] + "…" : aql);
+                }
+            }
+            catch (HttpRequestException error) { notes.Add($"The {label} query list is unavailable: {error.Message}"); }
+        }
+        notes.Insert(0, "AQL queries running now and recent slow queries in this database.");
+        return new ServerOverview(facts, activity, string.Join(" ", notes));
+    }
+
     static string DisplayError(HttpStatusCode status) => status switch
     {
         HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => "ArangoDB denied access. Check the account and database permissions.",

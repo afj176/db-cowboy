@@ -65,6 +65,7 @@ public sealed partial class MainWindow
         // ---- AQL view: editor, bind parameters, results or plan ----
         var documentsView = new Button { Content = "Documents" };
         var aqlView = new Button { Content = "AQL" };
+        ServerPane server = null!;
         AutomationProperties.SetName(documentsView, "Documents view");
         AutomationProperties.SetName(aqlView, "AQL view");
         var views = SegmentedButtons(0, documentsView, aqlView);
@@ -138,6 +139,7 @@ public sealed partial class MainWindow
             bool written = !string.IsNullOrWhiteSpace(editor.Text);
             runAql.IsEnabled = explainAql.IsEnabled = idle && connected && written;
             aql.IsEnabled = bindParameters.IsEnabled = idle && connected;
+            if (server is not null) server.Open.IsEnabled = idle && connected;
             copyResult.IsEnabled = idle && results.SelectedIndex >= 0;
             var chosen = collections.SelectedItem as ArangoWorkspace.Collection;
             var chosenGraph = graphs.SelectedItem as ArangoWorkspace.Graph;
@@ -323,6 +325,7 @@ public sealed partial class MainWindow
 
         void ShowMode(bool query)
         {
+            server?.Hide();
             aqlMode = query;
             if (views.Tag is Action<int> select) select(query ? 1 : 0);
             UpdateControls();
@@ -444,6 +447,7 @@ public sealed partial class MainWindow
         disconnect.Click += (_, _) =>
         {
             arangoSession = null;
+            server.Hide();
             address.Password = "";
             SetCollections([]);
             graphs.ItemsSource = null;
@@ -536,7 +540,19 @@ public sealed partial class MainWindow
         body.Children.Add(documentsPanel);
         body.Children.Add(new ScrollViewer { Content = graphSection, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
         body.Children.Add(aqlPanel);
-        var layout = EnginePage(strip, header.Root, views, statusLine, body);
+        server = new ServerPane(body, "ArangoDB");
+        Task ReadServer() => Work("Reading server status…", async token =>
+        {
+            if (arangoSession is not { } current) return;
+            var overview = await current.ServerStatus(token);
+            token.ThrowIfCancellationRequested();
+            server.Show(overview);
+            statusLine.Text = $"ArangoDB server · {overview.Activity.Rows.Count:N0} active";
+        });
+        server.Open.Click += async (_, _) => await ReadServer();
+        server.RefreshRequested += async () => await ReadServer();
+        server.Activity.Inspect += InspectCell;
+        var layout = EnginePage(strip, header.Root, CommandRow([views], [server.Open]), statusLine, server.Over());
         UpdateControls();
         return layout;
     }

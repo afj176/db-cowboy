@@ -62,8 +62,11 @@ public sealed partial class MainWindow
         int page = 0;
         bool changingRelations = false, paging = false, more = false;
 
+        ServerPane server = null!;
+
         void ShowResult(DataTable table)
         {
+            server?.Hide();
             historySnapshot = null;
             comparisonPanel.Visibility = Visibility.Collapsed;
             versionPair.ItemsSource = null;
@@ -90,6 +93,7 @@ public sealed partial class MainWindow
             connect.Content = connected ? "Switch connection" : "Connect";
             connect.IsEnabled = idle && !string.IsNullOrWhiteSpace(endpoint.Password);
             disconnect.IsEnabled = refresh.IsEnabled = schema.IsEnabled = digests.IsEnabled = idle && connected;
+            if (server is not null) server.Open.IsEnabled = idle && connected;
             editor.IsEnabled = idle && connected;
             browse.IsEnabled = columns.IsEnabled = idle && selected;
             indexes.IsEnabled = foreignKeys.IsEnabled = idle && connected && schema.SelectedItem is MySqlWorkspace.Relation { HasTableMetadata: true };
@@ -203,6 +207,24 @@ public sealed partial class MainWindow
             }
         });
 
+        var results = new Grid { RowSpacing = 12 };
+        results.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
+        results.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        results.Children.Add(chartHost);
+        results.Children.Add(planView);
+        Grid.SetRow(comparisonPanel, 1); results.Children.Add(comparisonPanel);
+        server = new ServerPane(results, "MySQL and MariaDB");
+        Task ReadServer() => Work("Reading server status…", async token =>
+        {
+            if (mySqlSession is not { } current) return;
+            var overview = await current.ServerStatus(token);
+            token.ThrowIfCancellationRequested();
+            server.Show(overview);
+            notice.Text = $"MySQL server · {overview.Activity.Rows.Count:N0} active";
+        });
+        server.Open.Click += async (_, _) => await ReadServer();
+        server.RefreshRequested += async () => await ReadServer();
+        server.Activity.Inspect += InspectCell;
         endpoint.PasswordChanged += (_, _) => Controls();
         history.Click += async (_, _) => await Work("Reading row versions…", async token =>
         {
@@ -262,6 +284,7 @@ public sealed partial class MainWindow
         disconnect.Click += (_, _) =>
         {
             mySqlSession = null;
+            server.Hide();
             endpoint.Password = "";
             schema.ItemsSource = null;
             editor.Text = "";
@@ -322,15 +345,9 @@ public sealed partial class MainWindow
         engineConnectionStrips[MySqlRoute] = strip;
         var views = SegmentedButtons(0, browse, columns, indexes, foreignKeys, history);
         var modeRow = CommandRow([views], [chartToggle, previous, next, copyCsv, export]);
-        var queryCard = Surface(Stack(editor.Editor, CommandRow([run, plan, digests, cancel], [editor.Library])), 14);
+        var queryCard = Surface(Stack(editor.Editor, CommandRow([run, plan, digests, server.Open, cancel], [editor.Library])), 14);
         heading.Visibility = Visibility.Collapsed;
-        var results = new Grid { RowSpacing = 12 };
-        results.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
-        results.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        results.Children.Add(chartHost);
-        results.Children.Add(planView);
-        Grid.SetRow(comparisonPanel, 1); results.Children.Add(comparisonPanel);
-        var layout = EnginePage(strip, header.Root, modeRow, queryCard, notice, results);
+        var layout = EnginePage(strip, header.Root, modeRow, queryCard, notice, server.Over());
         Controls();
         return layout;
     }

@@ -58,6 +58,7 @@ public sealed partial class MainWindow
         var nextKeyPage = Button("Next keys");
         var refresh = Button("Refresh key");
         var copyKey = Button("Copy key");
+        WrapRow? inspectorActions = null;
         var copyValue = Button("Copy value preview");
         var previousEntries = Button("Previous entries");
         var nextEntries = Button("Next entries");
@@ -107,10 +108,13 @@ public sealed partial class MainWindow
             return index >= 0 && index < entries.Count ? entries[index] : null;
         }
 
+        ServerPane server = null!;
+
         void UpdateControls()
         {
             var key = SelectedKey();
             bool idle = redisOperation is null, connected = redisSession is not null, selected = key is not null;
+            if (server is not null) server.Open.IsEnabled = idle && connected;
             address.IsEnabled = idle;
             connectRedis.Content = connected ? "Switch connection" : "Connect";
             connectRedis.IsEnabled = idle && !string.IsNullOrWhiteSpace(address.Password);
@@ -389,10 +393,11 @@ public sealed partial class MainWindow
             keyInspector.Children.Add(Fact("Type", char.ToUpperInvariant(inspectedType[0]) + inspectedType[1..] + (lastCount is { } n ? $" · {n:N0} {(isHash ? "fields" : inspectedType == "string" ? "bytes" : "entries")}" : "")));
             keyInspector.Children.Add(Fact("Expires in", RedisWorkspace.DescribeExpiration(lastTtl)));
             keyInspector.Children.Add(Fact("Logical database", redisSession is { } live ? $"db {live.Target.Database}" : "", last: true));
-            var copyRow = new WrapRow([copyKey, refresh]) { Margin = new Thickness(0, 10, 0, 0) };
-            if (copyKey.Parent is Panel old) old.Children.Remove(copyKey);
-            if (refresh.Parent is Panel oldRefresh) oldRefresh.Children.Remove(refresh);
-            keyInspector.Children.Add(copyRow);
+            // A control can have one parent: empty the previous row before the buttons join the new one. (Parent is
+            // not reliable for the children of a custom panel once that panel has left the tree.)
+            inspectorActions?.Children.Clear();
+            inspectorActions = new WrapRow([copyKey, refresh]) { Margin = new Thickness(0, 10, 0, 0) };
+            keyInspector.Children.Add(inspectorActions);
         }
 
         // ---- Page: connection strip, key header, Fields · Key details · TTL ----
@@ -402,10 +407,22 @@ public sealed partial class MainWindow
         viewRow.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
         viewRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         viewRow.Children.Add(keyViewSwitch);
-        var hintRow = Row(commandHint);
+        server = new ServerPane(inspectorTabs, "Redis");
+        Task ReadServer() => Work("Reading server status…", async token =>
+        {
+            if (redisSession is not { } current) return;
+            var overview = await current.ServerStatus(token);
+            token.ThrowIfCancellationRequested();
+            server.Show(overview);
+            notice.Text = $"Redis server · {overview.Activity.Rows.Count:N0} active";
+        });
+        server.Open.Click += async (_, _) => await ReadServer();
+        server.RefreshRequested += async () => await ReadServer();
+        server.Activity.Inspect += InspectCell;
+        var hintRow = Row(server.Open, commandHint);
         Grid.SetColumn(hintRow, 1); viewRow.Children.Add(hintRow);
         details.Visibility = Visibility.Collapsed;
-        var page = EnginePage(strip, header.Root, viewRow, notice, inspectorTabs);
+        var page = EnginePage(strip, header.Root, viewRow, notice, server.Over());
         RenderRedisInspector();
         UpdateControls();
         return page;

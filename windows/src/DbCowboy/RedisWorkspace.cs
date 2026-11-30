@@ -104,7 +104,10 @@ internal sealed class RedisWorkspace : IDisposable
             ConnectTimeout = 5_000,
             SyncTimeout = 5_000,
             AsyncTimeout = 5_000,
-            BacklogPolicy = BacklogPolicy.FailFast
+            BacklogPolicy = BacklogPolicy.FailFast,
+            // The library counts INFO and CLIENT LIST as admin commands. This workspace sends only the reads written
+            // in this class, never a command the user types, and the server's ACL still decides what is allowed.
+            AllowAdmin = true
         };
         var pending = ConnectionMultiplexer.ConnectAsync(options);
         ConnectionMultiplexer? connected = null;
@@ -130,6 +133,62 @@ internal sealed class RedisWorkspace : IDisposable
     {
         try { (await pending.ConfigureAwait(false)).Dispose(); }
         catch (RedisException) { }
+    }
+
+    /// <summary>Reads INFO into its sections' name and value pairs.</summary>
+    internal static Dictionary<string, string> ParseInfo(string text)
+    {
+        var values = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var line in text.Split('\n'))
+        {
+            var trimmed = line.TrimEnd('\r');
+            if (trimmed.Length == 0 || trimmed[0] == '#') continue;
+            var colon = trimmed.IndexOf(':');
+            if (colon > 0) values[trimmed[..colon]] = trimmed[(colon + 1)..];
+        }
+        return values;
+    }
+
+    /// <summary>
+    /// Version, uptime, memory, throughput, cache hit rate, persistence and replication from INFO, and the connected
+    /// clients from CLIENT LIST when the account may run it.
+    /// </summary>
+    public async Task<ServerOverview> ServerStatus(CancellationToken token)
+    {
+        // The library's own server calls, which it allows without admin mode; the server's ACL still decides.
+        var server = connection.GetServer(connection.GetEndPoints()[0]);
+        var info = ParseInfo(await server.InfoRawAsync().WaitAsync(token).ConfigureAwait(false) ?? "");
+        string Get(string name) => info.TryGetValue(name, out var value) ? value : "";
+        var product = Get("redis_version").Length > 0 ? "Redis" : "";
+        if (Get("server_name") is { Length: > 0 } name) product = char.ToUpperInvariant(name[0]) + name[1..];
+        var lastSave = long.TryParse(Get("rdb_last_save_time"), out var seconds) && seconds > 0
+            ? DateTimeOffset.FromUnixTimeSeconds(seconds).ToLocalTime().ToString("g", System.Globalization.CultureInfo.CurrentCulture) : "";
+        var facts = ServerFacts.Kept(
+            ("Version", $"{product} {Get("valkey_version").OrIfEmpty(Get("redis_version"))}".Trim()),
+            ("Mode", Get("redis_mode")),
+            ("Role", Get("role")),
+            ("Up for", ServerFacts.Uptime(ServerFacts.Number(Get("uptime_in_seconds")))),
+            ("Clients", Get("connected_clients")),
+            ("Memory in use", Get("used_memory_human").Length == 0 ? "" :
+                $"{Get("used_memory_human")} · peak {Get("used_memory_peak_human")}" + (Get("maxmemory_human") is { Length: > 0 } cap && cap != "0B" ? $" · limit {cap}" : "")),
+            ("Eviction policy", Get("maxmemory_policy")),
+            ("Operations per second", Get("instantaneous_ops_per_sec")),
+            ("Cache hit rate", ServerFacts.HitRate(ServerFacts.Number(Get("keyspace_hits")), ServerFacts.Number(Get("keyspace_misses")))),
+            ("Last snapshot", lastSave),
+            ("Append-only file", Get("aof_enabled") switch { "1" => "On", "0" => "Off", _ => "" }));
+        var activity = ServerFacts.Table("Client", "Address", "Name", "Database", "Seconds idle", "Last command");
+        string note;
+        try
+        {
+            foreach (var client in (await server.ClientListAsync().WaitAsync(token).ConfigureAwait(false)).Take(200))
+                activity.Rows.Add(client.Id.ToString(System.Globalization.CultureInfo.InvariantCulture), client.Address?.ToString() ?? "",
+                    client.Name ?? "", client.Database.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    client.IdleSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture), client.LastCommand ?? "");
+            note = "Connected clients. The connection DB Cowboy is using is included.";
+        }
+        catch (RedisServerException error) when (error.Message.Contains("NOPERM", StringComparison.Ordinal) || error.Message.Contains("permission", StringComparison.OrdinalIgnoreCase))
+        { note = "Listing clients needs the CLIENT LIST permission for this account."; }
+        return new ServerOverview(facts, activity, note);
     }
 
     Task<RedisResult> Execute(string command, CancellationToken token, params object[] arguments)

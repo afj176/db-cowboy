@@ -126,4 +126,11 @@ foreach (var (key, type, middle, end) in new[] {
     var reset = await workspace.Inspect(raw, "*", type == "list" ? "zset:100" : "list:100", token.Token);
     Require(reset.Entries[0] == first.Entries[0], "A Redis continuation for a different data type must restart at the first page.");
 }
-Console.WriteLine("Redis endpoint, bounded SCAN, field filtering, binary preview, TTL and data type checks passed.");
+// Server status from INFO, and the connected clients (the fixture account may run CLIENT LIST).
+var parsedInfo = RedisWorkspace.ParseInfo("# Server\r\nredis_version:8.0.2\r\nuptime_in_seconds:90\r\n\r\n# Stats\r\nkeyspace_hits:3\r\n");
+Require(parsedInfo["redis_version"] == "8.0.2" && parsedInfo["keyspace_hits"] == "3" && parsedInfo.Count == 3, "Redis INFO was not read.");
+var serverStatus = await workspace.ServerStatus(token.Token);
+Require(serverStatus.Facts.Any(fact => fact.Name == "Version" && fact.Value.Length > 0) &&
+    serverStatus.Facts.Any(fact => fact.Name == "Memory in use") && serverStatus.Activity.Rows.Count >= 1,
+    "Redis server status or client list failed.");
+Console.WriteLine("Redis endpoint, bounded SCAN, field filtering, binary preview, TTL, data type and server status checks passed.");

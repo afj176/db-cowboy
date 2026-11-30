@@ -340,6 +340,53 @@ internal sealed class MySqlWorkspace
         }
     });
 
+    /// <summary>
+    /// The server's version, uptime, connections, query rate and InnoDB buffer pool hit rate, and the connections that
+    /// are running something now. Without the PROCESS privilege the list holds only this account's connections.
+    /// </summary>
+    public Task<ServerOverview> ServerStatus(CancellationToken token) => Read(token, async (connection, transaction) =>
+    {
+        var status = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        await using (var read = Command(connection, transaction, """
+            SHOW GLOBAL STATUS WHERE Variable_name IN ('Uptime','Threads_connected','Threads_running','Questions',
+              'Slow_queries','Innodb_buffer_pool_read_requests','Innodb_buffer_pool_reads','Aborted_connects')
+            """))
+        await using (var reader = await read.ExecuteReaderAsync(token).ConfigureAwait(false))
+            while (await reader.ReadAsync(token).ConfigureAwait(false)) status[reader.GetString(0)] = reader.GetString(1);
+        string version = "", comment = "", limit = "";
+        await using (var read = Command(connection, transaction, "SELECT VERSION(), @@version_comment, @@max_connections"))
+        await using (var reader = await read.ExecuteReaderAsync(token).ConfigureAwait(false))
+            if (await reader.ReadAsync(token).ConfigureAwait(false))
+            {
+                version = reader.GetString(0);
+                comment = reader.IsDBNull(1) ? "" : reader.GetString(1);
+                limit = Convert.ToString(reader.GetValue(2), CultureInfo.InvariantCulture) ?? "";
+            }
+        string Get(string name) => status.TryGetValue(name, out var value) ? value : "";
+        var uptime = ServerFacts.Number(Get("Uptime"));
+        var questions = ServerFacts.Number(Get("Questions"));
+        var requests = ServerFacts.Number(Get("Innodb_buffer_pool_read_requests"));
+        var reads = ServerFacts.Number(Get("Innodb_buffer_pool_reads"));
+        var facts = ServerFacts.Kept(
+            ("Version", string.Join(" · ", new[] { version, comment }.Where(part => part.Length > 0))),
+            ("Up for", ServerFacts.Uptime(uptime)),
+            ("Connections", Get("Threads_connected").Length == 0 ? "" : $"{Get("Threads_connected")} of {limit} allowed"),
+            ("Running now", Get("Threads_running")),
+            ("Queries per second", uptime > 0 && double.IsFinite(questions) ? (questions / uptime).ToString("N1", CultureInfo.InvariantCulture) : ""),
+            ("Slow queries", Get("Slow_queries")),
+            ("Buffer pool hit rate", double.IsFinite(requests) && double.IsFinite(reads) ? ServerFacts.HitRate(requests - reads, reads) : ""),
+            ("Failed connection attempts", Get("Aborted_connects")));
+        await using var activity = Command(connection, transaction, """
+            SELECT ID AS `Connection`, USER AS `User`, HOST AS `Host`, DB AS `Database`, COMMAND AS `Command`,
+                   TIME AS `Seconds`, STATE AS `State`, LEFT(INFO, 300) AS `Statement`
+            FROM information_schema.PROCESSLIST WHERE COMMAND NOT IN ('Sleep', 'Daemon', 'Binlog Dump')
+            ORDER BY TIME DESC LIMIT 100
+            """);
+        var running = await Materialize(activity, 100, token).ConfigureAwait(false);
+        return new ServerOverview(facts, running.Table,
+            "Connections running something now, longest first. Idle connections are hidden. Without the PROCESS privilege only this account's connections are listed.");
+    });
+
     async Task<T> Read<T>(CancellationToken token, Func<MySqlConnection, MySqlTransaction, Task<T>> action)
     {
         var options = new MySqlConnectionStringBuilder

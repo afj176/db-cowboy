@@ -32,6 +32,8 @@ public sealed partial class MainWindow
         var header = ObjectHeader("cql");
         output.Inspect += InspectCell;
         var (chartHost, chartToggle) = ChartableResults(output, "CQL");
+        var server = new ServerPane(chartHost, "Cassandra and ScyllaDB");
+        output.ViewChanged += () => { if (server.Showing && cqlOperation is not null) server.Hide(); };
         var connect = Button("Connect", accent: true);
         var disconnect = Button("Disconnect");
         var refresh = Button("Refresh schema");
@@ -63,6 +65,7 @@ public sealed partial class MainWindow
             connect.Content = connected ? "Switch connection" : "Connect";
             connect.IsEnabled = idle && !string.IsNullOrWhiteSpace(endpoint.Password);
             disconnect.IsEnabled = refresh.IsEnabled = tables.IsEnabled = idle && connected;
+            server.Open.IsEnabled = idle && connected;
             editor.IsEnabled = idle && connected;
             rows.IsEnabled = columns.IsEnabled = indexes.IsEnabled = idle && connected && selected;
             run.IsEnabled = idle && connected && !string.IsNullOrWhiteSpace(editor.Text);
@@ -185,6 +188,17 @@ public sealed partial class MainWindow
                 : $"{response.Rows.Rows.Count:N0} {units}" + (continuation is { Length: > 0 } ? $" · More {units} available" : "");
         });
 
+        Task ReadServer() => Work("Reading server status…", async token =>
+        {
+            if (cqlSession is not { } current) return;
+            var overview = await current.ServerStatus(token);
+            token.ThrowIfCancellationRequested();
+            server.Show(overview);
+            notice.Text = $"CQL server · {overview.Activity.Rows.Count:N0} active";
+        });
+        server.Open.Click += async (_, _) => await ReadServer();
+        server.RefreshRequested += async () => await ReadServer();
+        server.Activity.Inspect += InspectCell;
         endpoint.PasswordChanged += (_, _) => UpdateControls();
         editor.Changed += UpdateControls;
         editor.Report = message => notice.Text = message;
@@ -213,6 +227,7 @@ public sealed partial class MainWindow
         disconnect.Click += (_, _) =>
         {
             cqlSession = null;
+            server.Hide();
             endpoint.Password = "";
             tables.ItemsSource = null;
             editor.Text = "";
@@ -268,9 +283,9 @@ public sealed partial class MainWindow
         engineConnectionStrips[CqlRoute] = strip;
         var views = SegmentedButtons(0, rows, columns, indexes);
         var modeRow = CommandRow([views], [chartToggle, previous, next, copyCsv, export]);
-        var queryCard = Surface(Stack(editor.Editor, CommandRow([run, cancel], [editor.Library])), 14);
+        var queryCard = Surface(Stack(editor.Editor, CommandRow([run, server.Open, cancel], [editor.Library])), 14);
         heading.Visibility = details.Visibility = Visibility.Collapsed;
-        var layout = EnginePage(strip, header.Root, modeRow, queryCard, notice, chartHost);
+        var layout = EnginePage(strip, header.Root, modeRow, queryCard, notice, server.Over());
         UpdateControls();
         return layout;
     }

@@ -167,3 +167,8 @@ Require(!lookup.Steps.Any(step => step.FullScan) && lookup.Steps.Any(step => ste
 var traversal = await session.ExplainAql("FOR v, e IN 1..1 OUTBOUND 'shipments/001' GRAPH 'registry' RETURN v._id", "", cancellation.Token);
 Require(traversal.Steps.Any(step => step.Label == "Graph traversal" && step.Detail == "registry"), "The AQL plan did not show the graph traversal.");
 Console.WriteLine("AQL parsing, read-only refusal, bind parameters, bounded results and execution plans passed.");
+var serverStatus = await session.ServerStatus(cancellation.Token);
+Require(serverStatus.Facts.Any(fact => fact.Name == "Version" && fact.Value.Length > 0) &&
+    serverStatus.Facts.Any(fact => fact.Name == "Database" && fact.Value == "cowboy_arango_fixture") &&
+    serverStatus.Activity.Columns.Contains("AQL") && serverStatus.ActivityNote.Length > 0, "ArangoDB server status failed.");
+Console.WriteLine("ArangoDB server status passed.");

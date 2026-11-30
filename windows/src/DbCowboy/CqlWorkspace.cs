@@ -65,6 +65,64 @@ internal sealed class CqlWorkspace
 
     static string Identifier(string name) => $"\"{name.Replace("\"", "\"\"")}\"";
 
+    /// <summary>
+    /// Cluster, version, data center and node count from the system tables, and the connected clients from
+    /// system_views.clients (Cassandra 4.0+) or system.clients (ScyllaDB).
+    /// </summary>
+    public Task<ServerOverview> ServerStatus(CancellationToken token) => Read(async session =>
+    {
+        var local = (await session.ExecuteAsync(new SimpleStatement(
+            "SELECT cluster_name, release_version, data_center, rack, partitioner, cql_version FROM system.local WHERE key = 'local'")
+            .SetConsistencyLevel(ConsistencyLevel.LocalOne)).WaitAsync(token).ConfigureAwait(false)).FirstOrDefault();
+        int peers = 0;
+        foreach (var table in new[] { "system.peers_v2", "system.peers" })
+        {
+            try
+            {
+                peers = (await session.ExecuteAsync(new SimpleStatement($"SELECT peer FROM {table}").SetConsistencyLevel(ConsistencyLevel.LocalOne))
+                    .WaitAsync(token).ConfigureAwait(false)).Count();
+                break;
+            }
+            catch (InvalidQueryException) { }
+        }
+        string Value(string column) => local is null ? "" : Convert.ToString(local.GetValue<object>(column), System.Globalization.CultureInfo.InvariantCulture) ?? "";
+        var facts = ServerFacts.Kept(
+            ("Engine", endpoint.Engine),
+            ("Cluster", Value("cluster_name")),
+            ("Version", Value("release_version")),
+            ("Data center", string.Join(" · ", new[] { Value("data_center"), Value("rack") }.Where(part => part.Length > 0))),
+            ("Nodes", $"{peers + 1:N0}"),
+            ("Partitioner", Value("partitioner").Split('.').Last()),
+            ("CQL", Value("cql_version")));
+        var activity = ServerFacts.Table("Address", "User", "Driver", "Requests", "Stage", "Keyspace");
+        string note = "Clients connected to this node.";
+        var read = false;
+        foreach (var (table, columns) in new[]
+        {
+            ("system_views.clients", "address, port, username, driver_name, driver_version, request_count, connection_stage, keyspace_name"),
+            ("system.clients", "address, port, username, driver_name, driver_version, request_count, connection_stage, keyspace_name")
+        })
+        {
+            try
+            {
+                foreach (var row in (await session.ExecuteAsync(new SimpleStatement($"SELECT {columns} FROM {table}").SetConsistencyLevel(ConsistencyLevel.LocalOne))
+                    .WaitAsync(token).ConfigureAwait(false)).Take(200))
+                {
+                    string Field(string name) => Convert.ToString(row.GetValue<object>(name), System.Globalization.CultureInfo.InvariantCulture) ?? "";
+                    activity.Rows.Add($"{Field("address")}:{Field("port")}", Field("username"),
+                        string.Join(" ", new[] { Field("driver_name"), Field("driver_version") }.Where(part => part.Length > 0)),
+                        Field("request_count"), Field("connection_stage"), Field("keyspace_name"));
+                }
+                read = true;
+                break;
+            }
+            catch (InvalidQueryException) { }
+            catch (UnauthorizedException) { note = "This account may not read the clients table."; read = true; break; }
+        }
+        if (!read) note = "This server has no clients table to read (it needs Cassandra 4.0 or later, or ScyllaDB).";
+        return new ServerOverview(facts, activity, note);
+    }, token);
+
     public Task<Catalogue> Discover(CancellationToken token) => Read(async session =>
     {
         var check = await Execute(session, new SimpleStatement("SELECT keyspace_name FROM system_schema.keyspaces WHERE keyspace_name = ?",

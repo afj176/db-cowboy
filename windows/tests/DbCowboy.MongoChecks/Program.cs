@@ -111,4 +111,10 @@ Require(initial.Limited && initial.Documents.Count == 50 && input.Documents.Sing
     !output.Documents.Single().Contains("details"), "Stage previews returned the wrong input, output, or window size.");
 var preview = await session.Read("shipments", "{}", false, token.Token);
 Require(preview.Documents.Count == 50 && preview.Limited, "The documents preview did not apply its limit.");
-Console.WriteLine("MongoDB collection access, typed BSON, filtering, aggregation, indexes, validation, and preview bounds passed.");
+// Server status: hello and buildInfo work for any account; serverStatus needs clusterMonitor, which the reader lacks.
+var serverStatus = await session.ServerStatus(token.Token);
+Require(serverStatus.Facts.Any(fact => fact.Name == "Version" && fact.Value.Length > 0) &&
+    serverStatus.Facts.Any(fact => fact.Name == "Role") &&
+    serverStatus.Facts.Any(fact => fact.Name == "Server status" && fact.Value.Contains("clusterMonitor", StringComparison.Ordinal)) &&
+    serverStatus.ActivityNote.Length > 0, "MongoDB server status failed.");
+Console.WriteLine("MongoDB collection access, typed BSON, filtering, aggregation, indexes, validation, preview bounds and server status passed.");

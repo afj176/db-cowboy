@@ -807,7 +807,8 @@ public sealed partial class MainWindow
         var connect = RequireControl<Button>(RedisRoute, control => Equals(control.Content, "Connect"));
         var nextKeys = RequireControl<Button>(RedisRoute, control => Equals(control.Content, "Next keys"));
         var backKeys = RequireControl<Button>(RedisRoute, control => Equals(control.Content, "Previous keys"));
-        var refresh = RequireControl<Button>(RedisRoute, control => Equals(control.Content, "Refresh key"));
+        // Refresh key sits in the inspector column and joins the window once a key is selected.
+        Button Refresh() => RequireControl<Button>(RedisRoute, control => Equals(control.Content, "Refresh key"));
         var scan = RequireControl<Button>(RedisRoute, control => Equals(control.Content, "Scan"));
         var notice = RequireControl<TextBlock>(RedisRoute, control => control.Name == "RedisWorkspaceNotice");
 
@@ -846,7 +847,7 @@ public sealed partial class MainWindow
         keyPattern.Text = "missing:*";
         await AwaitStartupFixture(() => previousKeys.Visibility == Visibility.Visible && previousFields.Visibility == Visibility.Visible &&
             entries.Items.Count == 4 && !nextKeys.IsEnabled, "Redis edited patterns retain prior results");
-        InvokeStartupButton(refresh, RedisRoute);
+        InvokeStartupButton(Refresh(), RedisRoute);
         await AwaitStartupFixture(() => redisOperation is null && previousFields.Visibility == Visibility.Collapsed && entries.Items.Count == 1 &&
             entries.Items[0]?.ToString()?.Contains("Salt Lake City", StringComparison.Ordinal) == true, "Redis fresh filtered hash");
         InvokeStartupButton(scan, RedisRoute);
@@ -1349,7 +1350,8 @@ public sealed partial class MainWindow
     /// <summary>Finds a control on a route's page or, for the engines, in its object explorer in the sidebar.</summary>
     T? FindControl<T>(string route, Predicate<T> matches) where T : FrameworkElement =>
         FindVisualControl(pages[route], matches) ??
-        (engineExplorers.TryGetValue(route, out var explorer) ? FindVisualControl(explorer, matches) : null);
+        (engineExplorers.TryGetValue(route, out var explorer) ? FindVisualControl(explorer, matches) : null) ??
+        (inspectors.TryGetValue(route, out var inspector) ? FindVisualControl(inspector, matches) : null);
 
     static T? FindVisualControl<T>(DependencyObject? rootElement, Predicate<T> matches) where T : FrameworkElement
     {

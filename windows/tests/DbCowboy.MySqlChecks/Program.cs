@@ -158,4 +158,10 @@ if (Environment.GetEnvironmentVariable("DBCOWBOY_TEST_MYSQL_DIGEST_URI") is { } 
 }
 else if (Environment.GetEnvironmentVariable("DBCOWBOY_TEST_MYSQL_DIGEST_DISABLED") == "1")
     await ExpectDigestError("Performance Schema is disabled");
-Console.WriteLine($"{expected} schema browsing, paging, generated columns, read-only SQL and query plans passed.");
+// Server status: the version and connections, and at least this account's own running statement.
+var serverStatus = await session.ServerStatus(deadline.Token);
+Require(serverStatus.Facts.Any(fact => fact.Name == "Version" && fact.Value.Length > 0) &&
+    serverStatus.Facts.Any(fact => fact.Name == "Connections") &&
+    serverStatus.Activity.Columns.Contains("Statement") && serverStatus.Activity.Rows.Count >= 1,
+    "MySQL or MariaDB server status or activity failed.");
+Console.WriteLine($"{expected} schema browsing, paging, generated columns, read-only SQL, query plans and server status passed.");

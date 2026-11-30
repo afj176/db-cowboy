@@ -76,4 +76,10 @@ Require(second.Rows.Rows.Count == 5 && second.Continuation is null &&
 var query = await session.Query("SELECT ttl(note) AS remaining, note FROM shipments WHERE depot = 'western' AND sequence = 2", null, deadline.Token);
 Require(query.Rows.Rows.Count == 1 && (string)query.Rows.Rows[0]["note"] == "Shipment 2" &&
     int.TryParse((string)query.Rows.Rows[0]["remaining"], out var ttl) && ttl > 0, "CQL fault or TTL query failed.");
-Console.WriteLine($"{session.Engine} keyspace, partition metadata, native paging, TTL and typed values passed.");
+// Server status: the node and cluster from the system tables, and the clients table where the server has one.
+var serverStatus = await session.ServerStatus(deadline.Token);
+Require(serverStatus.Facts.Any(fact => fact.Name == "Engine" && fact.Value == session.Engine) &&
+    serverStatus.Facts.Any(fact => fact.Name == "Nodes" && fact.Value == "1") && serverStatus.ActivityNote.Length > 0 &&
+    (session.Engine != "Cassandra" || serverStatus.Activity.Rows.Count >= 1),
+    $"CQL server status failed: {serverStatus.ActivityNote}");
+Console.WriteLine($"{session.Engine} keyspace, partition metadata, native paging, TTL, typed values and server status passed.");
