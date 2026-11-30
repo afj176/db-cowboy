@@ -25,6 +25,13 @@ public sealed class SqlEditor : Grid
     bool coloring; string lastText = "";
     public event Action? Changed;
     public List<Completion> Catalog { get; set; } = [];
+    /// <summary>The language this editor colors and completes. PostgreSQL unless a workspace sets another.</summary>
+    internal EditorLanguage Language
+    {
+        get => language;
+        set { language = value; AutomationProperties.SetName(box, $"{value.Name} editor"); lastText = ""; Schedule(); UpdateCaret(); }
+    }
+    EditorLanguage language = EditorLanguage.PostgreSql;
     public RichEditBox Input => box;
     public int Caret => box.Document.Selection.StartPosition;
     public string Text
@@ -111,7 +118,7 @@ public sealed class SqlEditor : Grid
     void UpdateCaret()
     {
         var text = Text; int at = Math.Clamp(Caret, 0, text.Length); var before = text[..at]; int line = 1 + before.Count(c => c == '\r'); int column = at - before.LastIndexOf('\r');
-        caret.Text = $"Ln {line}, Col {column}     PostgreSQL     UTF-8     Ctrl+Space to complete";
+        caret.Text = $"Ln {line}, Col {column}     {language.Name}     UTF-8     Ctrl+Space to complete";
     }
     void Colorize()
     {
@@ -121,7 +128,7 @@ public sealed class SqlEditor : Grid
         {
             var baseColor = ActualTheme == ElementTheme.Light ? Windows.UI.Color.FromArgb(255, 0x17, 0x22, 0x1D) : Windows.UI.Color.FromArgb(255, 0xE8, 0xEF, 0xEA);
             box.Document.GetRange(0, sql.Length).CharacterFormat.ForegroundColor = baseColor;
-            foreach (var token in SqlLanguage.Tokens(sql))
+            foreach (var token in language.Tokens(sql))
             {
                 bool light = ActualTheme == ElementTheme.Light;
                 var rgb = token.Kind switch { SqlTokenKind.Keyword => light ? (0x9A, 0x34, 0x12) : (0xF0, 0xA2, 0x7A), SqlTokenKind.String => light ? (0x17, 0x60, 0x4F) : (0x8F, 0xDC, 0xC0), SqlTokenKind.Comment => light ? (0x7C, 0x87, 0x7F) : (0x7E, 0x93, 0x88), SqlTokenKind.Number => light ? (0x7A, 0x4B, 0x9C) : (0xC9, 0xA6, 0xE8), SqlTokenKind.Identifier => light ? (0x2F, 0x4A, 0x63) : (0x9C, 0xC2, 0xE4), _ => (-1, -1, -1) };
@@ -130,11 +137,11 @@ public sealed class SqlEditor : Grid
         }
         finally { coloring = false; }
     }
-    public void Format() { string selected = SelectedText; if (selected.Length > 0) box.Document.Selection.SetText(TextSetOptions.None, SqlLanguage.Format(selected)); else Text = SqlLanguage.Format(Text); }
+    public void Format() { if (language.Format is not { } format) return; string selected = SelectedText; if (selected.Length > 0) box.Document.Selection.SetText(TextSetOptions.None, format(selected)); else Text = format(Text); }
     public void Complete()
     {
         var sql = Text;
-        var result = SqlLanguage.CompleteAt(sql, Caret, Catalog);
+        var result = language.CompleteAt(sql, Caret, Catalog);
         if (result is null || result.Value.Items.Count == 0)
         {
             pendingCompletion = null;

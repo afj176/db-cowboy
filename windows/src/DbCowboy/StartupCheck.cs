@@ -50,7 +50,7 @@ internal sealed class StartupCheck
               (MongoFixtureVerified ? " MongoDB aggregation provenance verified against the local fixture." : "") +
               (RedisFixtureVerified ? " Redis paging and database switching verified against the local fixture." : "") +
               (SqliteFixtureVerified ? " SQLite paging, read-only behavior, and file integrity verified." : "") +
-              (ArangoFixtureVerified ? " ArangoDB edge navigation verified against the local fixture." : "") +
+              (ArangoFixtureVerified ? " ArangoDB edge navigation and the AQL view verified against the local fixture." : "") +
               (MySqlFixtureVerified ? " MySQL paging, read-only behavior, and statement digest controls verified." : "") +
               (MariaDbFixtureVerified ? " MariaDB paging, read-only behavior, and version comparison verified." : "") +
               (CqlFixtureEngine is { } engine ? $" {engine} paging, read cancellation, and secondary indexes verified against the local fixture." : "")
@@ -1306,6 +1306,31 @@ public sealed partial class MainWindow
         await Until(() => browse.IsEnabled && documents.Items.Count == 0 && previousRead.Visibility == Visibility.Collapsed, "empty filter result");
         filter.Text = "\"received\"";
         await Until(() => previousRead.Visibility == Visibility.Visible, "editing a successful empty preview marks it as a previous read");
+
+        // AQL view: a query with a bind parameter, a refused write, and the plan.
+        Invoke(Named<Button>("AQL view"));
+        var editor = Find<SqlEditor>(control => control.Language == EditorLanguage.Aql) ?? throw new InvalidOperationException("Missing AQL editor.");
+        var parameters = Named<TextBox>("AQL bind parameters");
+        var results = Named<ListView>("AQL results");
+        var run = Named<Button>("Run AQL query");
+        var explain = Named<Button>("Explain AQL query");
+        editor.Text = "FOR s IN shipments FILTER s.state == @state RETURN s._key";
+        parameters.Text = "{\"state\": \"received\"}";
+        await Until(() => run.IsEnabled, "AQL controls");
+        Invoke(run);
+        await Until(() => run.IsEnabled && results.Items.OfType<string>().SequenceEqual(["001"]) &&
+            Named<ComboBox>("Recent AQL queries").Items.OfType<EngineQuery>().Any(entry => entry.Text == editor.Text), "AQL query with a bind parameter");
+        editor.Text = "FOR s IN shipments REMOVE s IN shipments";
+        await Until(() => run.IsEnabled, "AQL write controls");
+        Invoke(run);
+        await Until(() => run.IsEnabled && Find<TextBlock>(control => control.Text.StartsWith("This query changes data.", StringComparison.Ordinal)) is not null &&
+            results.Items.OfType<string>().SequenceEqual(["001"]), "refused AQL write");
+        editor.Text = "FOR s IN shipments FILTER s.state == 'received' RETURN s";
+        await Until(() => explain.IsEnabled, "AQL explain controls");
+        Invoke(explain);
+        await Until(() => explain.IsEnabled && Find<TextBlock>(control => control.Text == "Full collection scan") is not null, "AQL plan");
+        Invoke(Named<Button>("Documents view"));
+        await Until(() => browse.IsEnabled, "back to documents");
     }
 
     T RequireControl<T>(string route, Predicate<T> matches, string? name = null) where T : FrameworkElement =>
