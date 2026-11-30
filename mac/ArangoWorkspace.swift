@@ -122,18 +122,20 @@ struct ArangoWorkspace: Sendable {
             let body: Data
             #if canImport(FoundationNetworking)
             let (data, response) = try await Self.session.data(for: request)
-            try Self.verify(response)
+            try Self.verifySize(response)
             guard data.count <= Self.responseLimit else { throw Failure("The ArangoDB response exceeded the preview limit.") }
             body = data
+            try Self.verify(response, body: body)
             #else
             let (bytes, response) = try await Self.session.bytes(for: request)
-            try Self.verify(response)
+            try Self.verifySize(response)
             var data = Data()
             for try await byte in bytes {
                 guard data.count < Self.responseLimit else { throw Failure("The ArangoDB response exceeded the preview limit.") }
                 data.append(byte)
             }
             body = data
+            try Self.verify(response, body: body)
             #endif
             if allowEmpty && body.isEmpty { return [:] }
             guard let response = try JSONSerialization.jsonObject(with: body) as? [String: Any]
@@ -146,17 +148,30 @@ struct ArangoWorkspace: Sendable {
         }
     }
 
-    private static func verify(_ response: URLResponse) throws {
+    private static func verifySize(_ response: URLResponse) throws {
         guard let http = response as? HTTPURLResponse else { throw Failure("ArangoDB returned an unexpected response.") }
         if http.statusCode == 401 || http.statusCode == 403 {
             throw Failure("ArangoDB denied access. Check the account and database permissions.")
         }
-        if !(200...299).contains(http.statusCode) {
-            throw Failure("ArangoDB declined the request (HTTP \(http.statusCode)).")
-        }
         if http.expectedContentLength > Self.responseLimit {
             throw Failure("The ArangoDB response exceeded the preview limit.")
         }
+    }
+
+    private static func verify(_ response: URLResponse, body: Data) throws {
+        guard let http = response as? HTTPURLResponse else { throw Failure("ArangoDB returned an unexpected response.") }
+        guard !(200...299).contains(http.statusCode) else { return }
+        if let message = queryError(status: http.statusCode, body: body) { throw Failure(message) }
+        throw Failure("ArangoDB declined the request (HTTP \(http.statusCode)).")
+    }
+
+    /// The server's own message for a query error (AQL syntax, a missing collection or bind parameter).
+    static func queryError(status: Int, body: Data) -> String? {
+        guard status == 400 || status == 404, body.count <= 64 * 1024,
+              let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let number = object["errorNum"] as? Int, let message = object["errorMessage"] as? String, !message.isEmpty,
+              number == 1203 || (1500..<1600).contains(number) else { return nil }
+        return "ArangoDB: \(message)"
     }
 
     func collections() async throws -> [Collection] {
@@ -219,7 +234,289 @@ struct ArangoWorkspace: Sendable {
         return Page(documents: preview, more: more || documents.count > preview.count)
     }
 
+    // MARK: AQL
+
+    static let aqlRowLimit = 100
+    private static let aqlTextLimit = 256 * 1024
+
+    /// What ArangoDB's parser reported: the collections a query names and the bind parameters it declares.
+    struct AqlCheck: Sendable {
+        let collections: [String]
+        let parameters: [String]
+    }
+
+    struct AqlRow: Identifiable, Sendable {
+        let id: Int
+        let title: String
+        let json: String
+    }
+
+    struct AqlResult: Sendable {
+        let rows: [AqlRow]
+        let more: Bool
+        let seconds: Double
+        let scannedFull: Int
+        let scannedIndex: Int
+        let warnings: [String]
+    }
+
+    /// One step of an execution plan, in the order the server runs it. Cost is the running total.
+    struct AqlStep: Identifiable, Sendable {
+        let id: Int
+        let depth: Int
+        let label: String
+        let detail: String
+        let items: Double
+        let cost: Double
+        let fullScan: Bool
+    }
+
+    struct AqlPlan: Sendable {
+        let steps: [AqlStep]
+        let rules: [String]
+        let cost: Double
+        let indexes: [String]
+        let warnings: [String]
+    }
+
+    private static let modifyingNodes: Set<String> = ["insert", "update", "replace", "remove", "upsert"]
+
+    /// Whether ArangoDB's syntax tree contains an operation that writes. The server parses the query, so comments,
+    /// strings and odd spacing can't hide a write the way they can from a text check.
+    static func modifies(_ nodes: Any?) -> Bool {
+        guard let nodes = nodes as? [Any] else { return false }
+        for case let node as [String: Any] in nodes {
+            if let type = node["type"] as? String, modifyingNodes.contains(type) { return true }
+            if modifies(node["subNodes"]) { return true }
+        }
+        return false
+    }
+
+    /// Reads the bind parameters box: empty, or one JSON object.
+    static func bindParameters(_ text: String) throws -> [String: Any] {
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return [:] }
+        guard text.utf8.count <= aqlTextLimit else { throw Failure("The bind parameters are too large to send.") }
+        guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else {
+            throw Failure("Enter bind parameters as one JSON object, like {\"state\": \"received\"}.")
+        }
+        return object
+    }
+
+    /// Asks the server to parse the query and refuses one that would write.
+    func checkAql(_ query: String) async throws -> AqlCheck {
+        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw Failure("Enter an AQL query.") }
+        guard query.utf8.count <= Self.aqlTextLimit else { throw Failure("The AQL query is too large to send.") }
+        let parsed = try await request("_api/query", method: "POST", json: ["query": query])
+        guard let tree = parsed["ast"] as? [Any] else { throw Failure("ArangoDB did not return a parsed query.") }
+        if Self.modifies(tree) {
+            throw Failure("This query changes data. DB Cowboy runs AQL read-only, so INSERT, UPDATE, REPLACE, REMOVE and UPSERT are refused.")
+        }
+        return AqlCheck(collections: parsed["collections"] as? [String] ?? [], parameters: parsed["bindVars"] as? [String] ?? [])
+    }
+
+    /// The values for the parameters the query declares. Extra values are dropped.
+    private static func bind(_ check: AqlCheck, _ values: [String: Any]) throws -> [String: Any] {
+        if let missing = check.parameters.first(where: { values[$0] == nil }) {
+            throw Failure("Add a value for @\(missing) in the bind parameters.")
+        }
+        return values.filter { check.parameters.contains($0.key) }
+    }
+
+    private static func warnings(_ holder: [String: Any]?) -> [String] {
+        (holder?["warnings"] as? [[String: Any]] ?? []).compactMap { $0["message"] as? String }.filter { !$0.isEmpty }
+    }
+
+    static func describe(_ value: Any, index: Int) -> String {
+        switch value {
+        case let object as [String: Any]:
+            if let id = object["_id"] as? String { return id }
+            return "Object \(index + 1) · \(object.count) fields"
+        case let array as [Any]: return "Array \(index + 1) · \(array.count) items"
+        case let text as String: return text.count > 60 ? String(text.prefix(60)) + "…" : text
+        case is NSNull: return "null"
+        default:
+            let data = (try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed])) ?? Data()
+            return String(decoding: data, as: UTF8.self)
+        }
+    }
+
+    func runAql(_ query: String, parameters: String) async throws -> AqlResult {
+        let values = try Self.bindParameters(parameters)
+        let check = try await checkAql(query)
+        let response = try await request("_api/cursor", method: "POST", json: [
+            "query": query, "bindVars": try Self.bind(check, values), "batchSize": Self.aqlRowLimit + 1, "ttl": 10,
+            "memoryLimit": 64 * 1024 * 1024, "options": ["maxRuntime": 12]
+        ])
+        let more = response["hasMore"] as? Bool ?? false
+        if more, let cursor = response["id"] as? String, !cursor.isEmpty, cursor.utf8.allSatisfy({ (48...57).contains($0) }) {
+            _ = try? await request("_api/cursor/\(cursor)", method: "DELETE", allowEmpty: true)
+        }
+        guard let values = response["result"] as? [Any] else { throw Failure("ArangoDB returned an unexpected result.") }
+        let rows = try values.prefix(Self.aqlRowLimit).enumerated().map { index, value in
+            let data = try JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes, .fragmentsAllowed])
+            return AqlRow(id: index, title: Self.describe(value, index: index), json: String(decoding: data, as: UTF8.self))
+        }
+        let extra = response["extra"] as? [String: Any]
+        let stats = extra?["stats"] as? [String: Any]
+        return AqlResult(rows: rows, more: more || values.count > rows.count,
+                         seconds: (stats?["executionTime"] as? NSNumber)?.doubleValue ?? 0,
+                         scannedFull: (stats?["scannedFull"] as? NSNumber)?.intValue ?? 0,
+                         scannedIndex: (stats?["scannedIndex"] as? NSNumber)?.intValue ?? 0,
+                         warnings: Self.warnings(extra))
+    }
+
+    func explainAql(_ query: String, parameters: String) async throws -> AqlPlan {
+        let values = try Self.bindParameters(parameters)
+        let check = try await checkAql(query)
+        let response = try await request("_api/explain", method: "POST", json: ["query": query, "bindVars": try Self.bind(check, values)])
+        guard let plan = response["plan"] as? [String: Any], let nodes = plan["nodes"] as? [[String: Any]] else {
+            throw Failure("ArangoDB did not return an execution plan.")
+        }
+        let (steps, indexes) = Self.planSteps(nodes)
+        return AqlPlan(steps: steps, rules: plan["rules"] as? [String] ?? [],
+                       cost: (plan["estimatedCost"] as? NSNumber)?.doubleValue ?? 0, indexes: indexes,
+                       warnings: Self.warnings(response))
+    }
+
+    /// A plain name for a plan node type. The empty name hides the node.
+    static func stepLabel(_ type: String) -> String {
+        switch type {
+        case "SingletonNode": return ""
+        case "EnumerateCollectionNode": return "Full collection scan"
+        case "IndexNode": return "Index lookup"
+        case "FilterNode": return "Filter"
+        case "CalculationNode": return "Calculate"
+        case "SortNode": return "Sort"
+        case "LimitNode": return "Limit"
+        case "ReturnNode": return "Return"
+        case "CollectNode": return "Collect"
+        case "EnumerateListNode": return "Loop over a list"
+        case "TraversalNode": return "Graph traversal"
+        case "ShortestPathNode": return "Shortest path"
+        case "EnumeratePathsNode": return "Find paths"
+        case "EnumerateViewNode": return "Search a view"
+        case "SubqueryStartNode": return "Subquery"
+        case "SubqueryEndNode": return "End of subquery"
+        case "JoinNode": return "Join"
+        case "MaterializeNode": return "Fetch documents"
+        case "NoResultsNode": return "No results"
+        case "WindowNode": return "Window"
+        default: return type.hasSuffix("Node") ? String(type.dropLast(4)) : type
+        }
+    }
+
+    /// Turns ArangoDB's plan nodes into readable steps. Subqueries are indented between their start and end.
+    static func planSteps(_ nodes: [[String: Any]]) -> ([AqlStep], [String]) {
+        var steps: [AqlStep] = []
+        var indexes: [String] = []
+        var depth = 0
+        for node in nodes {
+            let type = node["type"] as? String ?? ""
+            if type == "SubqueryEndNode" { depth = max(0, depth - 1) }
+            let label = stepLabel(type)
+            guard !label.isEmpty else { continue }
+            let collection = node["collection"] as? String ?? ""
+            var detail = collection
+            if let used = node["indexes"] as? [[String: Any]] {
+                let names = used.map { "\($0["name"] as? String ?? "") (\($0["type"] as? String ?? ""))" }
+                indexes += names.map { collection.isEmpty ? $0 : "\(collection) · \($0)" }
+                detail = [collection, names.joined(separator: ", ")].filter { !$0.isEmpty }.joined(separator: " · ")
+            }
+            if type == "EnumerateViewNode" { detail = node["view"] as? String ?? "" }
+            if type == "TraversalNode" {
+                detail = node["graph"] as? String ?? (node["graph"] as? [String])?.joined(separator: ", ") ?? ""
+            }
+            if type == "LimitNode" {
+                detail = "offset \((node["offset"] as? NSNumber)?.intValue ?? 0), limit \((node["limit"] as? NSNumber)?.intValue ?? 0)"
+            }
+            steps.append(AqlStep(id: steps.count, depth: depth, label: label, detail: detail,
+                                 items: (node["estimatedNrItems"] as? NSNumber)?.doubleValue ?? 0,
+                                 cost: (node["estimatedCost"] as? NSNumber)?.doubleValue ?? 0,
+                                 fullScan: type == "EnumerateCollectionNode"))
+            if type == "SubqueryStartNode" { depth += 1 }
+        }
+        var seen = Set<String>()
+        return (steps, indexes.filter { seen.insert($0).inserted })
+    }
+
+    /// Checks of the AQL helpers that need no server.
+    static func checkAqlHelpers() throws {
+        func json(_ text: String) -> Any? { try? JSONSerialization.jsonObject(with: Data(text.utf8)) }
+        guard !modifies(json(#"[{"type":"root","subNodes":[{"type":"for","subNodes":[{"type":"collection"}]},{"type":"return"}]}]"#)),
+              modifies(json(#"[{"type":"root","subNodes":[{"type":"let","subNodes":[{"type":"subquery","subNodes":[{"type":"remove"}]}]}]}]"#)),
+              modifies(json(#"[{"type":"root","subNodes":[{"type":"upsert"}]}]"#))
+        else { throw Failure("AQL writes were not found in the parsed query.") }
+        guard try bindParameters(" ").isEmpty, (try bindParameters(#"{"@coll":"shipments"}"#))["@coll"] as? String == "shipments"
+        else { throw Failure("AQL bind parameters were not read.") }
+        for invalid in ["[1]", "\"text\"", "{"] where (try? bindParameters(invalid)) != nil {
+            throw Failure("Invalid AQL bind parameters were accepted.")
+        }
+        let nodes = json(#"""
+            [{"type":"SingletonNode","estimatedCost":1,"estimatedNrItems":1},
+             {"type":"EnumerateCollectionNode","collection":"shipments","estimatedCost":55,"estimatedNrItems":53},
+             {"type":"SubqueryStartNode","estimatedCost":56,"estimatedNrItems":53},
+             {"type":"IndexNode","collection":"routes","indexes":[{"name":"edge","type":"edge"}],"estimatedCost":90,"estimatedNrItems":60},
+             {"type":"SubqueryEndNode","estimatedCost":91,"estimatedNrItems":53},
+             {"type":"LimitNode","offset":0,"limit":20,"estimatedCost":92,"estimatedNrItems":20},
+             {"type":"ReturnNode","estimatedCost":112,"estimatedNrItems":20}]
+            """#) as? [[String: Any]] ?? []
+        let (steps, indexes) = planSteps(nodes)
+        guard steps.count == 6, steps[0].label == "Full collection scan", steps[0].fullScan, steps[0].detail == "shipments",
+              steps[2].label == "Index lookup", steps[2].depth == 1, steps[2].detail == "routes · edge (edge)",
+              steps[3].label == "End of subquery", steps[3].depth == 0, steps[4].detail == "offset 0, limit 20",
+              indexes == ["routes · edge (edge)"]
+        else { throw Failure("AQL plan steps were not read in order with subqueries indented.") }
+        let spans = AqlLanguage.highlights("FOR d IN @@coll /* x */ FILTER d.`a b` == 'it' // note\nRETURN d")
+        guard spans.filter({ $0.syntax == .keyword }).count == 4, spans.filter({ $0.syntax == .comment }).count == 2,
+              spans.filter({ $0.syntax == .identifier }).count == 2, spans.filter({ $0.syntax == .string }).count == 1
+        else { throw Failure("AQL highlighting did not recognise the query.") }
+        guard queryError(status: 400, body: Data(#"{"errorNum":1501,"errorMessage":"syntax error near 'x' at position 1:5"}"#.utf8))
+                == "ArangoDB: syntax error near 'x' at position 1:5",
+              queryError(status: 500, body: Data(#"{"errorNum":1501,"errorMessage":"x"}"#.utf8)) == nil,
+              queryError(status: 404, body: Data(#"{"errorNum":1228,"errorMessage":"database not found"}"#.utf8)) == nil
+        else { throw Failure("ArangoDB query errors were not reported with the server's message.") }
+    }
+
+    /// AQL against a live server: its parser decides what writes, and nothing that writes is sent to run.
+    func checkAqlServer() async throws {
+        let parsed = try await checkAql("FOR s IN shipments FILTER s.state == @state RETURN s")
+        guard parsed.collections == ["shipments"], parsed.parameters == ["state"] else {
+            throw Failure("ArangoDB did not report the query's collections and parameters.")
+        }
+        for write in ["FOR s IN shipments UPDATE s WITH { seen: true } IN shipments",
+                      "LET gone = (FOR s IN shipments REMOVE s IN shipments RETURN 1) RETURN gone",
+                      "/* RETURN 1 */ INSERT { _key: 'x' } INTO shipments"] {
+            do {
+                _ = try await runAql(write, parameters: "")
+                throw Failure("A writing AQL query was sent: \(write)")
+            } catch let failure as Failure where failure.errorDescription?.hasPrefix("This query changes data.") == true {}
+        }
+        do {
+            _ = try await runAql("FOR s IN shipments RETRN s", parameters: "")
+            throw Failure("An AQL syntax error was accepted.")
+        } catch let failure as Failure where failure.errorDescription?.contains("RETRN") == true {}
+        do {
+            _ = try await runAql("FOR s IN shipments FILTER s.state == @state RETURN s", parameters: "")
+            throw Failure("A missing bind parameter was sent.")
+        } catch let failure as Failure where failure.errorDescription?.contains("@state") == true {}
+        let received = try await runAql("FOR s IN shipments FILTER s.state == @state RETURN s._key",
+                                        parameters: #"{"state":"received","unused":1}"#)
+        guard received.rows.map(\.title) == ["001"], !received.more, received.scannedFull == 53 else {
+            throw Failure("An AQL query with a bind parameter returned the wrong rows or statistics.")
+        }
+        let bounded = try await runAql("FOR i IN 1..250 RETURN { i }", parameters: "")
+        guard bounded.rows.count == Self.aqlRowLimit, bounded.more, bounded.rows[0].json.contains("\"i\" : 1") else {
+            throw Failure("AQL results were not limited to the first page.")
+        }
+        let scan = try await explainAql("FOR s IN shipments FILTER s.state == 'received' RETURN s", parameters: "")
+        let lookup = try await explainAql("FOR s IN shipments FILTER s._key == @key RETURN s", parameters: #"{"key":"001"}"#)
+        guard scan.steps.contains(where: { $0.fullScan && $0.detail == "shipments" }), scan.steps.last?.label == "Return",
+              !lookup.steps.contains(where: \.fullScan), lookup.indexes.contains(where: { $0.contains("primary") })
+        else { throw Failure("The AQL plan did not show the full scan or the primary index.") }
+    }
+
     static func check() async throws {
+        try checkAqlHelpers()
         let remote = try ArangoWorkspace(address: "https://cowboy:p%40ss@db.example.org:443/warehouse")
         guard remote.identity.hasSuffix("/warehouse"), !remote.identity.contains("p@ss") else {
             throw Failure("ArangoDB endpoint identity exposed credentials.")
@@ -267,5 +564,6 @@ struct ArangoWorkspace: Sendable {
         guard unavailable.documents.isEmpty, !unavailable.more else {
             throw Failure("A missing vertex matched another document.")
         }
+        try await session.checkAqlServer()
     }
 }

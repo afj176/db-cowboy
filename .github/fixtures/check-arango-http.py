@@ -54,6 +54,40 @@ def browse(collection, rows, *, offset=0, field=None, value=None):
     return ("POST", f"{PREFIX}/cursor", body, 201, {"result": rows, "hasMore": False})
 
 
+def parse(query, collections, parameters, write=None):
+    """The parser's answer: a read-only tree, or one holding the named write operation."""
+    tree = [{"type": "for", "subNodes": [{"type": "collection", "name": name} for name in collections]}]
+    tree.append({"type": write, "subNodes": []} if write else {"type": "return", "subNodes": []})
+    return ("POST", f"{PREFIX}/query", {"query": query}, 200,
+            {"parsed": True, "collections": collections, "bindVars": parameters,
+             "ast": [{"type": "root", "subNodes": tree}], "warnings": []})
+
+
+def cursor(query, bindings, rows, *, more=False):
+    body = {"query": query, "bindVars": bindings, "batchSize": 101, "ttl": 10,
+            "memoryLimit": 64 * 1024 * 1024, "options": {"maxRuntime": 12}}
+    payload = {"result": rows, "hasMore": more,
+               "extra": {"stats": {"scannedFull": 53 if "shipments" in query else 0, "scannedIndex": 0,
+                                   "executionTime": 0.0004}, "warnings": []}}
+    if more:
+        payload["id"] = "77"
+    return ("POST", f"{PREFIX}/cursor", body, 201, payload)
+
+
+def explain(query, bindings, index):
+    scan = ({"type": "IndexNode", "collection": "shipments", "estimatedCost": 2, "estimatedNrItems": 1,
+             "indexes": [{"name": "primary", "type": "primary"}]} if index else
+            {"type": "EnumerateCollectionNode", "collection": "shipments", "estimatedCost": 55, "estimatedNrItems": 53})
+    nodes = [{"type": "SingletonNode", "estimatedCost": 1, "estimatedNrItems": 1}, scan,
+             {"type": "ReturnNode", "estimatedCost": 60, "estimatedNrItems": 53}]
+    return ("POST", f"{PREFIX}/explain", {"query": query, "bindVars": bindings}, 200,
+            {"plan": {"nodes": nodes, "rules": ["use-indexes"] if index else [], "estimatedCost": 60}, "warnings": []})
+
+
+RECEIVED = "FOR s IN shipments FILTER s.state == @state RETURN s._key"
+SCAN = "FOR s IN shipments FILTER s.state == 'received' RETURN s"
+
+
 def requests(mode):
     catalogue = [
         ("GET", f"{PREFIX}/collection?excludeSystem=true", None, 200, COLLECTIONS),
@@ -68,6 +102,10 @@ def requests(mode):
             browse("shipments", SHIPMENTS[50:], offset=50),
             browse("shipments", SHIPMENTS[:1], field="state", value="received"),
             browse("shipments", [], field="state", value="unknown"),
+            # AQL view: a query with a bind parameter, a refused write, and a plan.
+            parse(RECEIVED, ["shipments"], ["state"]), cursor(RECEIVED, {"state": "received"}, ["001"]),
+            parse("FOR s IN shipments REMOVE s IN shipments", ["shipments"], [], write="remove"),
+            parse(SCAN, ["shipments"], []), explain(SCAN, {}, index=False),
         ]
     return catalogue + [
         first,
@@ -78,6 +116,22 @@ def requests(mode):
         found,
         browse("routes", [DANGLING], field="_key", value="dangling"),
         missing,
+        # AQL: ArangoDB's parser decides what writes; a syntax error carries the server's message.
+        parse("FOR s IN shipments FILTER s.state == @state RETURN s", ["shipments"], ["state"]),
+        parse("FOR s IN shipments UPDATE s WITH { seen: true } IN shipments", ["shipments"], [], write="update"),
+        parse("LET gone = (FOR s IN shipments REMOVE s IN shipments RETURN 1) RETURN gone", ["shipments"], [], write="remove"),
+        parse("/* RETURN 1 */ INSERT { _key: 'x' } INTO shipments", ["shipments"], [], write="insert"),
+        ("POST", f"{PREFIX}/query", {"query": "FOR s IN shipments RETRN s"}, 400,
+         {"code": 400, "error": True, "errorNum": 1501,
+          "errorMessage": "unexpected qualifier 'RETRN', expecting 'SEARCH' or 'OPTIONS' near 's' at position 1:26"}),
+        parse("FOR s IN shipments FILTER s.state == @state RETURN s", ["shipments"], ["state"]),
+        parse(RECEIVED, ["shipments"], ["state"]), cursor(RECEIVED, {"state": "received"}, ["001"]),
+        parse("FOR i IN 1..250 RETURN { i }", [], []),
+        cursor("FOR i IN 1..250 RETURN { i }", {}, [{"i": i} for i in range(1, 102)], more=True),
+        ("DELETE", f"{PREFIX}/cursor/77", None, 202, {"id": "77", "error": False, "code": 202}),
+        parse(SCAN, ["shipments"], []), explain(SCAN, {}, index=False),
+        parse("FOR s IN shipments FILTER s._key == @key RETURN s", ["shipments"], ["key"]),
+        explain("FOR s IN shipments FILTER s._key == @key RETURN s", {"key": "001"}, index=True),
     ]
 
 

@@ -201,6 +201,23 @@ struct SQLHistoryEntry: Codable, Identifiable {
     var elapsedMilliseconds: Int64? = nil
 }
 
+/// A query run against one of the non-PostgreSQL engines. The text and parameters never include a password.
+struct EngineQuery: Codable, Identifiable, Equatable, Sendable {
+    var id = UUID()
+    let engine: String
+    let identity: String
+    let text: String
+    let parameters: String
+    var at = Date()
+    let rows: Int
+    let milliseconds: Int64
+
+    var title: String {
+        let line = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: " ")
+        return line.count > 80 ? String(line.prefix(80)) + "…" : line
+    }
+}
+
 struct StoredQueryHistory {
     var profileID: UUID?
     var entries: [SQLHistoryEntry]
@@ -293,6 +310,27 @@ struct WorkspaceStore: Sendable {
 
     func saveEngineConnections(_ connections: [EngineConnection]) throws {
         try save(connections, key: "engine-connections")
+    }
+
+    /// Recent engine queries, newest first. Running the same text again moves it to the top instead of adding a copy.
+    func engineHistory() throws -> [EngineQuery] {
+        try load([EngineQuery].self, key: "engine-history") ?? []
+    }
+
+    /// Adds a query and keeps the 50 newest per engine and connection. A file that can't be read is left as it is.
+    func addEngineQuery(_ query: EngineQuery) throws -> [EngineQuery] {
+        var list = try engineHistory()
+        list.removeAll { $0.engine == query.engine && $0.identity == query.identity && $0.text == query.text && $0.parameters == query.parameters }
+        list.insert(query, at: 0)
+        var counts: [String: Int] = [:]
+        list = list.filter { item in
+            let key = "\(item.engine)\u{1}\(item.identity)"
+            counts[key, default: 0] += 1
+            return counts[key]! <= 50
+        }
+        list = Array(list.sorted { $0.at > $1.at }.prefix(500))
+        try save(list, key: "engine-history")
+        return list
     }
 
     func vectorInvestigations(for id: UUID) throws -> VectorInvestigations {

@@ -6,6 +6,7 @@ struct SQLEditor: NSViewRepresentable {
     @Binding var selection: NSRange
     var editable: Bool
     var focusRequest = 0
+    var language: QueryLanguage = .sql
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
 
@@ -29,7 +30,7 @@ struct SQLEditor: NSViewRepresentable {
         editor.allowsUndo = true
         editor.font = .monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
         editor.textContainerInset = NSSize(width: 6, height: 6)
-        editor.setAccessibilityLabel("SQL statement")
+        editor.setAccessibilityLabel(language == .aql ? "AQL query" : "SQL statement")
         context.coordinator.schedule(editor, appearance: syntaxAppearance)
         return scroll
     }
@@ -92,8 +93,9 @@ struct SQLEditor: NSViewRepresentable {
             pendingHighlight?.cancel()
             highlightRevision += 1
             let revision = highlightRevision
+            let language = parent.language
             let worker = DispatchWorkItem { [weak self, weak editor] in
-                let spans = appearance == .highContrast ? [] : SQLLanguage.highlights(text)
+                let spans = appearance == .highContrast ? [] : language.highlights(text)
                 DispatchQueue.main.async { [weak self, weak editor] in
                     guard let self, self.highlightRevision == revision, let editor,
                           editor.string == text, !editor.hasMarkedText(), let layout = editor.layoutManager else { return }

@@ -80,6 +80,19 @@ final class EngineConnectionLibrary: ObservableObject {
         reload()
     }
 
+    /// Recent queries for one engine connection, newest first.
+    func history(_ engine: EngineKind, identity: String) -> [EngineQuery] {
+        ((try? store.engineHistory()) ?? []).filter { $0.engine == engine.rawValue && $0.identity == identity }
+    }
+
+    /// Records a query that ran. Returns the connection's recent queries afterwards.
+    func record(_ engine: EngineKind, identity: String, text: String, parameters: String, rows: Int, milliseconds: Int64) -> [EngineQuery] {
+        let query = EngineQuery(engine: engine.rawValue, identity: identity, text: text, parameters: parameters, rows: rows,
+                                milliseconds: milliseconds)
+        _ = try? store.addEngineQuery(query)
+        return history(engine, identity: identity)
+    }
+
     private func reload() {
         do {
             let loaded = try store.engineConnections()
