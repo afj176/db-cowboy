@@ -132,6 +132,14 @@ def requests(mode):
         parse(SCAN, ["shipments"], []), explain(SCAN, {}, index=False),
         parse("FOR s IN shipments FILTER s._key == @key RETURN s", ["shipments"], ["key"]),
         explain("FOR s IN shipments FILTER s._key == @key RETURN s", {"key": "001"}, index=True),
+        # Server status: the version, then the running and slow query lists.
+        ("GET", f"{PREFIX}/version?details=true", None, 200,
+         {"server": "arango", "version": "3.12.4", "license": "community",
+          "details": {"mode": "server", "role": "SINGLE", "engine": "rocksdb"}}),
+        ("GET", f"{PREFIX}/query/current", None, 200, []),
+        ("GET", f"{PREFIX}/query/slow", None, 200,
+         [{"id": "41", "query": "FOR s IN shipments RETURN s", "runTime": 1.25, "state": "finished",
+           "user": "cowboy_reader", "started": "2026-01-01T00:00:00Z"}]),
     ]
 
 
