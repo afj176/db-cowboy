@@ -109,7 +109,8 @@ public sealed partial class MainWindow
         }
 
         ServerPane server = null!;
-        Button? memoryOpen = null;
+        Button? memoryOpen = null, modulesOpen = null;
+        Action? hideModules = null;
         Action? hidePanes = null;
 
         void UpdateControls()
@@ -118,6 +119,7 @@ public sealed partial class MainWindow
             bool idle = redisOperation is null, connected = redisSession is not null, selected = key is not null;
             if (server is not null) server.Open.IsEnabled = idle && connected;
             if (memoryOpen is not null) memoryOpen.IsEnabled = idle && connected;
+            if (modulesOpen is not null) modulesOpen.IsEnabled = idle && connected;
             address.IsEnabled = idle;
             connectRedis.Content = connected ? "Switch connection" : "Connect";
             connectRedis.IsEnabled = idle && !string.IsNullOrWhiteSpace(address.Password);
@@ -259,10 +261,10 @@ public sealed partial class MainWindow
             keyViews[0].Content = isHash ? "Fields" : "Entries";
             lastCount = result.Count; lastTtl = result.TtlMilliseconds;
             details.Text = missing ? "The key has expired or been removed." :
-                $"{RedisWorkspace.Display(key)} · {result.Type} · {(result.TtlMilliseconds >= 0 ? $"Expires in {ttl}" : ttl)}";
+                $"{RedisWorkspace.Display(key)} · {RedisModules.TypeName(result.Type)} · {(result.TtlMilliseconds >= 0 ? $"Expires in {ttl}" : ttl)}";
             metadata.Text = $"Logical database  db{session.Target.Database}\n" +
-                (missing ? "Key unavailable" : $"Type  {result.Type}") +
-                (result.Count is { } count ? $"\n{(isHash ? "Fields" : result.Type == "string" ? "Bytes" : "Entries")}  {count:N0}" : "");
+                (missing ? "Key unavailable" : $"Type  {RedisModules.TypeName(result.Type)}") +
+                (result.Count is { } count ? $"\n{(isHash ? "Fields" : result.Type == "string" ? "Bytes" : result.Type == "TSDB-TYPE" ? "Samples" : result.Type == "ReJSON-RL" ? "Values" : "Entries")}  {count:N0}" : "");
             expiration.Text = result.TtlMilliseconds >= 0
                 ? $"Expires in {ttl}\nPTTL at last read  {result.TtlMilliseconds:N0} ms\nRefresh key to read the current TTL."
                 : ttl;
@@ -429,7 +431,7 @@ public sealed partial class MainWindow
         var memory = new InsightPane(server.Over(), "Memory", "Show where this Redis database's memory goes",
             "A treemap of key prefixes by memory, the biggest keys, and their encodings, from a sample of keys");
         memoryOpen = memory.Open;
-        hidePanes = () => { memory.Hide(); server.Hide(); };
+        hidePanes = () => { memory.Hide(); server.Hide(); hideModules?.Invoke(); };
         Task ReadMemory() => Work("Measuring keys…", async token =>
         {
             if (redisSession is not { } current) return;
@@ -448,10 +450,25 @@ public sealed partial class MainWindow
             keyPattern.Text = RedisMemory.Pattern(prefix);
             await Search(RedisPageMove.First);
         };
-        var hintRow = Row(server.Open, memory.Open, commandHint);
+        // Modules: Redis's equivalent of extensions (README, Redis modules).
+        var modules = new InsightPane(memory.Over(), "Modules", "Show this Redis server's modules, Search indexes and module keys",
+            "The loaded modules (JSON, Search, time series, probabilistic types), Search indexes and the module keys in a sample");
+        modulesOpen = modules.Open;
+        Task ReadModules() => Work("Reading modules…", async token =>
+        {
+            if (redisSession is not { } current) return;
+            var reading = await current.Modules(token);
+            token.ThrowIfCancellationRequested();
+            modules.Show(RedisModules.Report(reading));
+            notice.Text = $"{reading.Modules.Count:N0} modules · {reading.Keys.Count:N0} module keys in the sample";
+        }, seconds: 45);
+        modules.Open.Click += async (_, _) => await ReadModules();
+        modules.RefreshRequested += async () => await ReadModules();
+        hideModules = modules.Hide;
+        var hintRow = Row(server.Open, memory.Open, modules.Open, commandHint);
         Grid.SetColumn(hintRow, 1); viewRow.Children.Add(hintRow);
         details.Visibility = Visibility.Collapsed;
-        var page = EnginePage(strip, header.Root, viewRow, notice, memory.Over());
+        var page = EnginePage(strip, header.Root, viewRow, notice, modules.Over());
         RenderRedisInspector();
         UpdateControls();
         return page;

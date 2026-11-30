@@ -256,10 +256,11 @@ class RedisView : public EnginePage {
         const bool missing = inspection.type == "none", hash = inspection.type == "hash";
         gtk_stack_page_set_title(entriesPage, hash ? "Fields" : "Entries");
         set(details, missing ? "The key has expired or been removed." :
-            RedisWorkspace::display(key) + " · " + inspection.type + " · " + expiration);
-        auto metadata = "Logical database  " + database + (missing ? "\nKey unavailable" : "\nType  " + inspection.type);
+            RedisWorkspace::display(key) + " · " + RedisModules::typeName(inspection.type) + " · " + expiration);
+        auto metadata = "Logical database  " + database + (missing ? "\nKey unavailable" : "\nType  " + RedisModules::typeName(inspection.type));
         if (inspection.count >= 0)
-            metadata += std::string("\n") + (hash ? "Fields" : inspection.type == "string" ? "Bytes" : "Entries") +
+            metadata += std::string("\n") + (hash ? "Fields" : inspection.type == "string" ? "Bytes" : inspection.type == "TSDB-TYPE" ? "Samples"
+                : inspection.type == "ReJSON-RL" ? "Values" : "Entries") +
                 "  " + std::to_string(inspection.count);
         set(keyMetadata, metadata);
         set(keyExpiration, inspection.ttl < 0 ? expiration : expiration +
@@ -612,6 +613,16 @@ public:
         g_signal_connect_swapped(serverButton, "clicked", G_CALLBACK(+[](RedisView* view) {
             if (!view->session) return;
             ServerWindow::open(GTK_WINDOW(view->window), "Redis", [current = view->session](GCancellable* cancel) { return current->serverStatus(cancel); });
+        }), this);
+        // Modules: Redis's equivalent of extensions (README, Redis modules).
+        auto modulesButton = gtk_button_new_with_label("Modules");
+        gtk_widget_add_css_class(modulesButton, "flat");
+        gtk_widget_set_tooltip_text(modulesButton, "The loaded modules (JSON, Search, time series, probabilistic types), Search indexes and the module keys in a sample");
+        gtk_box_append(GTK_BOX(sidebar), modulesButton);
+        g_signal_connect_swapped(modulesButton, "clicked", G_CALLBACK(+[](RedisView* view) {
+            if (!view->session) return;
+            InsightWindow::open(GTK_WINDOW(view->window), "Redis modules", "Modules, Search indexes and module keys",
+                [current = view->session](GCancellable* cancel) { return RedisModules::report(current->modules(cancel)); });
         }), this);
         // Memory: a sample of keys measured with MEMORY USAGE, grouped by prefix (README, Redis memory).
         auto memoryButton = gtk_button_new_with_label("Memory");

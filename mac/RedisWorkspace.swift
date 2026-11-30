@@ -521,9 +521,129 @@ struct RedisWorkspace: Sendable {
                 guard unread.count == 2 else { throw RedisFailure("Redis returned an incomplete stream entry.") }
                 result.cursor = "stream:\(Self.display(try unread[0].bytes()))"
             }
-        default: break
+        case "ReJSON-RL":
+            // A JSON document, one entry per leaf by its path.
+            let document = Self.text(try await wire.command("JSON.GET", key: key, "$"), raw: true)
+            let flat = try RedisModules.flattenJson(document.isEmpty ? "null" : document, limit: Self.previewLimit)
+            result.count = Int64(flat.leaves.count)
+            result.entries = flat.leaves.enumerated().map { Entry(id: $0.offset, name: $0.element.path, value: $0.element.value) }
+            result.limited = flat.limited
+        case "TSDB-TYPE":
+            // A time series: its newest samples, newest first.
+            let details = Self.pairs(try await wire.command("TS.INFO", key: key))
+            result.count = details.first { $0.0 == "totalSamples" }.flatMap { Int64($0.1) }
+            let points = (try? await wire.command("TS.REVRANGE", key: key, "-", "+", "COUNT", "100").members()) ?? []
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(identifier: "UTC")
+            formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS'Z'"
+            for point in points {
+                let pair = (try? point.members()) ?? []
+                let stamp = pair.first.flatMap { Int64(Self.text($0)) }.map { formatter.string(from: Date(timeIntervalSince1970: Double($0) / 1000)) } ?? ""
+                result.entries.append(Entry(id: result.entries.count, name: stamp, value: pair.count > 1 ? Self.text(pair[1]) : ""))
+            }
+            result.limited = (result.count ?? 0) > Int64(result.entries.count)
+        case "TopK-TYPE":
+            result.entries = Self.pairs(try await wire.command("TOPK.LIST", key: key, "WITHCOUNT")).enumerated()
+                .map { Entry(id: $0.offset, name: $0.element.0, value: $0.element.1) }
+            result.count = Int64(result.entries.count)
+        default:
+            // Other module types show their INFO reply.
+            if let summary = RedisModules.summaryCommand(type), !summary.fields.isEmpty {
+                result.entries = Self.pairs(try await wire.command(summary.command, key: key)).enumerated()
+                    .map { Entry(id: $0.offset, name: $0.element.0, value: $0.element.1) }
+            }
         }
         return result
+    }
+
+    /// A reply as text: strings shown safely (or as they are, for JSON), numbers, and nested replies as their parts joined.
+    private static func text(_ reply: RedisReply, raw: Bool = false) -> String {
+        switch reply {
+        case .data(let bytes): raw ? String(decoding: bytes, as: UTF8.self) : display(bytes)
+        case .number(let value): String(value)
+        case .array(let items): "[" + items.map { text($0) }.joined(separator: ", ") + "]"
+        case .failure, .missing: ""
+        }
+    }
+
+    /// The name and value pairs of a flat INFO-style reply (BF.INFO, TS.INFO, FT.INFO and the like).
+    private static func pairs(_ reply: RedisReply) -> [(String, String)] {
+        guard case .array(let items) = reply else { return [] }
+        return stride(from: 0, to: items.count - 1, by: 2).map { (text(items[$0], raw: true), text(items[$0 + 1], raw: true)) }
+    }
+
+    /// The loaded modules, Search indexes and the module keys in a sample of up to 2,000 keys (README, Redis modules).
+    /// FT._LIST and FT.INFO need their own permissions; without them the indexes say so.
+    func modules() async throws -> RedisModules.Reading {
+        try await withConnection { wire in
+            var reading = RedisModules.Reading()
+            let info = ServerFacts.parseInfo(Self.text(try await wire.command("INFO", "server"), raw: true))
+            if let version = info["redis_version"] { reading.server = "Redis \(version)" }
+            reading.modules = RedisModules.parseModules(Self.text(try await wire.command("INFO", "modules"), raw: true))
+            if reading.modules.contains(where: { $0.name == "search" }) {
+                if case .array(let list) = try await wire.command("FT._LIST", allowUnavailable: true) {
+                    var indexes: [RedisModules.SearchIndex]? = []
+                    for name in list.map({ Self.text($0, raw: true) }).sorted().prefix(100) {
+                        guard case .array(let details) = try await wire.command("FT.INFO", allowUnavailable: true, name) else { indexes = nil; break }
+                        var index = RedisModules.SearchIndex(name: name, on: "", prefixes: "", documents: 0, fields: "")
+                        for i in stride(from: 0, to: details.count - 1, by: 2) {
+                            switch Self.text(details[i], raw: true) {
+                            case "index_definition":
+                                for (key, value) in Self.pairs(details[i + 1]) {
+                                    if key == "key_type" { index.on = value } else if key == "prefixes" { index.prefixes = value.trimmingCharacters(in: CharacterSet(charactersIn: "[]")) }
+                                }
+                            case "attributes":
+                                if case .array(let attributes) = details[i + 1] {
+                                    index.fields = attributes.map { attribute in
+                                        let parts = Self.pairs(attribute)
+                                        let name = parts.first { $0.0 == "attribute" }?.1 ?? "", kind = parts.first { $0.0 == "type" }?.1 ?? ""
+                                        return "\(name) \(kind)".trimmingCharacters(in: .whitespaces)
+                                    }.joined(separator: ", ")
+                                }
+                            case "num_docs":
+                                index.documents = Int64(Double(Self.text(details[i + 1], raw: true)) ?? 0)
+                            default: break
+                            }
+                        }
+                        indexes?.append(index)
+                    }
+                    reading.indexes = indexes
+                }
+                if reading.indexes == nil { reading.indexNote = "Listing Search indexes needs the FT._LIST and FT.INFO permissions for this account." }
+            } else {
+                reading.indexNote = "The Search module isn't loaded."
+            }
+            reading.databaseSize = try await wire.command("DBSIZE").count()
+            var seen = Set<Data>()
+            var keys: [Data] = []
+            var cursor = "0"
+            var rounds = 0
+            repeat {
+                let (next, members) = try Self.scanParts(try await wire.command("SCAN", cursor, "COUNT", "1000"))
+                for member in members {
+                    let key = try member.bytes()
+                    if keys.count < RedisMemory.sampleSize, seen.insert(key).inserted { keys.append(key) }
+                }
+                cursor = next
+                rounds += 1
+            } while cursor != "0" && keys.count < RedisMemory.sampleSize && rounds < 200
+            reading.sampled = keys.count
+            let types = keys.isEmpty ? [] : try await wire.pipeline(keys.map { [Data("TYPE".utf8), $0] })
+            for (key, reply) in zip(keys, types) where reading.keys.count < 200 {
+                let type = Self.text(reply, raw: true)
+                guard RedisModules.keyTypes[type] != nil else { continue }
+                var summary = ""
+                if let command = RedisModules.summaryCommand(type) {
+                    let answer = try await wire.pipeline([[Data(command.command.utf8), key]])[0]
+                    if case .failure = answer { summary = "Summarising needs \(command.command)." }
+                    else if command.fields.isEmpty { summary = "Root " + Self.text(answer, raw: true).trimmingCharacters(in: CharacterSet(charactersIn: "[]")) }
+                    else { summary = RedisModules.summarize(Self.pairs(answer), command.fields) }
+                }
+                reading.keys.append(RedisModules.ModuleKey(key: Self.display(key), type: type, summary: summary))
+            }
+            return reading
+        }
     }
 
     private static func entryContinuation(type: String, cursor: String) throws -> String {
@@ -761,6 +881,36 @@ struct RedisWorkspace: Sendable {
             guard reset.entries.first?.name == first.entries.first?.name else {
                 throw RedisFailure("A Redis continuation for a different data type must restart at the first page.")
             }
+        }
+        // Modules: Redis 8 ships JSON, Search, time series and Bloom; the fixture adds a key of each and a Search index.
+        let modules = try await session.modules()
+        let modulesReport = RedisModules.report(modules)
+        if modules.modules.contains(where: { $0.name == "ReJSON" }) {
+            guard modules.modules.contains(where: { $0.name == "search" && $0.uses.contains("ReJSON") }),
+                  let index = modules.indexes?.first, modules.indexes?.count == 1, index.name == "module_index", index.on == "JSON", index.documents == 1,
+                  index.fields.contains("name"), modules.keys.contains(where: { $0.key == "module:json" && $0.summary == "Root object" }),
+                  modules.keys.contains(where: { $0.key == "module:temps" && $0.summary.contains("totalSamples 2") }),
+                  modules.keys.contains(where: { $0.key == "module:seen" && $0.summary.contains("Number of items inserted 1") }),
+                  modulesReport.figure != nil, modulesReport.sections[2].table.rows.count == modules.keys.count else {
+                throw RedisFailure("Redis modules were read wrongly.")
+            }
+            let json = try await session.inspect(Data("module:json".utf8), filter: "*", cursor: "0")
+            let temps = try await session.inspect(Data("module:temps".utf8), filter: "*", cursor: "0")
+            let seen = try await session.inspect(Data("module:seen".utf8), filter: "*", cursor: "0")
+            guard json.entries.map({ "\($0.name)=\($0.value)" }) == [#"$.name="Durango""#, "$.stops[0]=1", "$.stops[1]=2", "$.cold=true", #"$.route.from="Boise""#],
+                  temps.count == 2, temps.entries.first?.name == "2023-11-14 22:14:20.000Z", temps.entries.first?.value == "4.25",
+                  seen.entries.contains(where: { $0.name == "Capacity" }) else {
+                throw RedisFailure("Redis module keys did not open in the inspector.")
+            }
+        } else {
+            guard modules.modules.isEmpty, modules.keys.isEmpty, modulesReport.caption.contains("no modules") else {
+                throw RedisFailure("A server without modules reported some.")
+            }
+        }
+        guard RedisModules.parseModules("# Modules\r\nmodule:name=search,ver=80001,api=1,filters=0,usedby=[],using=[ReJSON|x],options=[handle-io-errors]\r\n")
+                == [RedisModules.Module(name: "search", version: "8.0.1", usedBy: "", uses: "ReJSON, x")],
+              try RedisModules.flattenJson(#"[{"a b":[],"c":{}}]"#, limit: 10).leaves.map({ "\($0.path)=\($0.value)" }) == [#"$["a b"]=[]"#, "$.c={}"] else {
+            throw RedisFailure("Redis module lines or JSON paths were read wrongly.")
         }
         // Memory: every key in the fixture database is measured, grouped by prefix, with its type, encoding and expiry.
         let memory = try await session.memory()

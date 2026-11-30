@@ -241,6 +241,109 @@ internal sealed class RedisWorkspace : IDisposable
         return new RedisMemory.Sample(size, measured, complete && measured.Count == keys.Count, lfu, info);
     }
 
+    /// <summary>A reply as text: bulk strings, numbers and simple strings; nested replies as their parts joined.</summary>
+    static string Text(RedisResult result)
+    {
+        if (result.IsNull) return "";
+        if (result.Resp2Type == ResultType.Array)
+            return "[" + string.Join(", ", ((RedisResult[]?)result ?? []).Select(Text)) + "]";
+        if (result.Resp2Type == ResultType.BulkString) return Display((byte[]?)result ?? []);
+        return result.ToString() ?? "";
+    }
+
+    /// <summary>The name and value pairs of a flat INFO-style reply (BF.INFO, TS.INFO, FT.INFO and the like).</summary>
+    static List<(string Name, string Value)> Pairs(RedisResult result)
+    {
+        var items = (RedisResult[]?)result ?? [];
+        var pairs = new List<(string, string)>();
+        for (int i = 0; i + 1 < items.Length; i += 2) pairs.Add((Text(items[i]), Text(items[i + 1])));
+        return pairs;
+    }
+
+    /// <summary>
+    /// The loaded modules, Search indexes and the module keys in a sample of up to 2,000 keys (README, Redis modules).
+    /// FT._LIST and FT.INFO need their own permissions; without them the indexes say so.
+    /// </summary>
+    public async Task<RedisModules.Reading> Modules(CancellationToken token)
+    {
+        var reading = new RedisModules.Reading();
+        var server = connection.GetServer(connection.GetEndPoints()[0]);
+        var info = await server.InfoRawAsync().WaitAsync(token).ConfigureAwait(false) ?? "";
+        var values = ParseInfo(info);
+        reading.Server = values.TryGetValue("redis_version", out var version) ? "Redis " + version : "";
+        reading.Modules.AddRange(RedisModules.ParseModules(await server.InfoRawAsync("modules").WaitAsync(token).ConfigureAwait(false) ?? ""));
+        if (reading.Modules.Any(m => m.Name == "search"))
+        {
+            try
+            {
+                var names = ((RedisResult[]?)await Execute("FT._LIST", token).ConfigureAwait(false) ?? []).Select(Text).Order(StringComparer.Ordinal).Take(100).ToList();
+                reading.Indexes = [];
+                foreach (var name in names)
+                {
+                    var raw = (RedisResult[]?)await Execute("FT.INFO", token, name).ConfigureAwait(false) ?? [];
+                    string on = "", prefixes = "", fields = "";
+                    long documents = 0;
+                    for (int i = 0; i + 1 < raw.Length; i += 2)
+                    {
+                        switch (Text(raw[i]))
+                        {
+                            case "index_definition":
+                                foreach (var (key, value) in Pairs(raw[i + 1]))
+                                    if (key == "key_type") on = value; else if (key == "prefixes") prefixes = value.Trim('[', ']');
+                                break;
+                            case "attributes":
+                                fields = string.Join(", ", ((RedisResult[]?)raw[i + 1] ?? []).Select(attribute =>
+                                {
+                                    var parts = Pairs(attribute);
+                                    string Part(string n) => parts.FirstOrDefault(p => p.Name == n).Value ?? "";
+                                    return $"{Part("attribute")} {Part("type")}".Trim();
+                                }));
+                                break;
+                            case "num_docs":
+                                long.TryParse(Text(raw[i + 1]), NumberStyles.Float, CultureInfo.InvariantCulture, out documents);
+                                break;
+                        }
+                    }
+                    reading.Indexes.Add(new(name, on, prefixes, documents, fields));
+                }
+            }
+            catch (RedisServerException error) when (error.Message.Contains("NOPERM", StringComparison.Ordinal) || error.Message.Contains("permission", StringComparison.OrdinalIgnoreCase))
+            {
+                reading.Indexes = null;
+                reading.IndexNote = "Listing Search indexes needs the FT._LIST and FT.INFO permissions for this account.";
+            }
+        }
+        else reading.IndexNote = "The Search module isn't loaded.";
+        reading.DatabaseSize = (long)await Execute("DBSIZE", token).ConfigureAwait(false);
+        var keys = new List<byte[]>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        string cursor = "0";
+        int rounds = 0;
+        do
+        {
+            var (next, found) = ReadScan(await Execute("SCAN", token, cursor, "COUNT", 1000).ConfigureAwait(false));
+            foreach (var key in found.Select(Bytes)) if (keys.Count < RedisMemory.SampleSize && seen.Add(Convert.ToBase64String(key))) keys.Add(key);
+            cursor = next;
+        } while (cursor != "0" && keys.Count < RedisMemory.SampleSize && ++rounds < 200);
+        reading.Sampled = keys.Count;
+        var types = await Task.WhenAll(keys.Select(key => database.ExecuteAsync("TYPE", (RedisKey)key))).WaitAsync(token).ConfigureAwait(false);
+        foreach (var (key, type) in keys.Zip(types.Select(t => t.ToString() ?? "")).Where(pair => RedisModules.KeyTypes.ContainsKey(pair.Second)).Take(200))
+        {
+            string summary = "";
+            if (RedisModules.SummaryCommand(type) is { } command)
+            {
+                try
+                {
+                    var reply = await Execute(command.Command, token, (RedisKey)key).ConfigureAwait(false);
+                    summary = command.Fields.Length == 0 ? "Root " + Text(reply).Trim('[', ']') : RedisModules.Summarize(Pairs(reply), command.Fields);
+                }
+                catch (RedisServerException) { summary = $"Summarising needs {command.Command}."; }
+            }
+            reading.Keys.Add(new(Display(key), type, summary));
+        }
+        return reading;
+    }
+
     Task<RedisResult> Execute(string command, CancellationToken token, params object[] arguments)
     {
         token.ThrowIfCancellationRequested();
@@ -327,7 +430,33 @@ internal sealed class RedisWorkspace : IDisposable
                     nextStream = $"stream:{Display(Bytes(unread[0]))}";
                 }
                 return new Inspection(type, ttl, streamCount, entries, nextStream, limited);
+            case "ReJSON-RL":
+                // A JSON document, one entry per leaf by its path.
+                var document = Text(await Execute("JSON.GET", token, key, "$").ConfigureAwait(false));
+                var (leaves, cut) = RedisModules.FlattenJson(document.Length == 0 ? "null" : document, MaxPreview);
+                return new Inspection(type, ttl, leaves.Count, leaves.Select(leaf => new Entry(leaf.Path, leaf.Value)).ToArray(), "0", cut);
+            case "TSDB-TYPE":
+                // A time series: its newest samples, newest first.
+                var series = Pairs(await Execute("TS.INFO", token, key).ConfigureAwait(false));
+                long.TryParse(series.FirstOrDefault(p => p.Name == "totalSamples").Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var samples);
+                var points = (RedisResult[]?)await Execute("TS.REVRANGE", token, key, "-", "+", "COUNT", EntryPageSize).ConfigureAwait(false) ?? [];
+                return new Inspection(type, ttl, samples, points.Select(point =>
+                {
+                    var pair = (RedisResult[]?)point ?? [];
+                    var stamp = pair.Length > 0 && long.TryParse(Text(pair[0]), NumberStyles.Integer, CultureInfo.InvariantCulture, out var ms)
+                        ? DateTimeOffset.FromUnixTimeMilliseconds(ms).ToString("yyyy-MM-dd HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture) : "";
+                    return new Entry(stamp, pair.Length > 1 ? Text(pair[1]) : "");
+                }).ToArray(), "0", samples > points.Length);
+            case "TopK-TYPE":
+                var top = Pairs(await Execute("TOPK.LIST", token, key, "WITHCOUNT").ConfigureAwait(false));
+                return new Inspection(type, ttl, top.Count, top.Select(item => new Entry(item.Name, item.Value)).ToArray(), "0", false);
             default:
+                // Other module types show their INFO reply; core types the server added later show nothing.
+                if (RedisModules.SummaryCommand(type) is { Fields.Length: > 0 } summary)
+                {
+                    var described = Pairs(await Execute(summary.Command, token, key).ConfigureAwait(false));
+                    return new Inspection(type, ttl, null, described.Select(item => new Entry(item.Name, item.Value)).ToArray(), "0", false);
+                }
                 return new Inspection(type, ttl, null, [], "0", false);
         }
 

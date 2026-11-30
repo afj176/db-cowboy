@@ -3,6 +3,7 @@
 #include "engine_uri.hpp"
 #include "server_overview.hpp"
 #include "redis_memory.hpp"
+#include "redis_modules.hpp"
 
 #include <gio/gio.h>
 #include <hiredis/hiredis.h>
@@ -208,6 +209,35 @@ private:
             return reply;
         }
     };
+
+    // A reply as text: bulk and simple strings shown safely, numbers, and nested replies as their parts joined.
+    static std::string text(const redisReply* reply) {
+        if (!reply) return "";
+        switch (reply->type) {
+            case REDIS_REPLY_STRING: case REDIS_REPLY_STATUS: case REDIS_REPLY_VERB: return display(std::string_view(reply->str, reply->len));
+            case REDIS_REPLY_INTEGER: return std::to_string(reply->integer);
+            case REDIS_REPLY_DOUBLE: return reply->str ? std::string(reply->str, reply->len) : "";
+            case REDIS_REPLY_ARRAY: case REDIS_REPLY_SET: case REDIS_REPLY_MAP: {
+                std::string joined = "[";
+                for (size_t i = 0; i < reply->elements; ++i) joined += (i ? ", " : "") + text(reply->element[i]);
+                return joined + "]";
+            }
+            default: return "";
+        }
+    }
+
+    // The name and value pairs of a flat INFO-style reply (BF.INFO, TS.INFO, FT.INFO and the like).
+    static std::vector<std::pair<std::string, std::string>> pairs(const redisReply* reply) {
+        std::vector<std::pair<std::string, std::string>> result;
+        if (!reply || (reply->type != REDIS_REPLY_ARRAY && reply->type != REDIS_REPLY_MAP)) return result;
+        for (size_t i = 0; i + 1 < reply->elements; i += 2) result.emplace_back(text(reply->element[i]), text(reply->element[i + 1]));
+        return result;
+    }
+
+    // Strings in a JSON reply are raw; display() would quote them.
+    static std::string raw(const redisReply* reply) {
+        return reply && (reply->type == REDIS_REPLY_STRING || reply->type == REDIS_REPLY_STATUS) ? std::string(reply->str, reply->len) : text(reply);
+    }
 
     static bool validCursor(std::string_view cursor) {
         if (cursor.empty()) return false;
@@ -455,6 +485,82 @@ public:
         return sample;
     }
 
+    // The loaded modules, Search indexes and the module keys in a sample of up to 2,000 keys (README, Redis modules).
+    // FT._LIST and FT.INFO need their own permissions; without them the indexes say so.
+    RedisModules::Reading modules(GCancellable* cancellation) const {
+        Connection connection(*this, cancellation);
+        RedisModules::Reading reading;
+        const auto info = ServerFacts::parseInfo(std::string(bytes(*connection.call({"INFO", "server"}))));
+        if (info.contains("redis_version")) reading.server = "Redis " + info.at("redis_version");
+        reading.modules = RedisModules::parseModules(std::string(bytes(*connection.call({"INFO", "modules"}))));
+        if (std::ranges::any_of(reading.modules, [](const auto& m) { return m.name == "search"; })) {
+            if (const auto list = connection.call({"FT._LIST"}, true)) {
+                std::vector<std::string> names;
+                for (size_t i = 0; i < list->elements; ++i) names.push_back(raw(list->element[i]));
+                std::ranges::sort(names);
+                if (names.size() > 100) names.resize(100);
+                reading.indexes.emplace();
+                for (const auto& name : names) {
+                    const auto details = connection.call({"FT.INFO", name}, true);
+                    if (!details) { reading.indexes.reset(); break; }
+                    RedisModules::SearchIndex index{name, "", "", 0, ""};
+                    for (size_t i = 0; i + 1 < details->elements; i += 2) {
+                        const auto field = raw(details->element[i]);
+                        const auto value = details->element[i + 1];
+                        if (field == "index_definition") {
+                            for (const auto& [key, item] : pairs(value)) {
+                                if (key == "key_type") index.on = item;
+                                else if (key == "prefixes") index.prefixes = item.size() >= 2 ? item.substr(1, item.size() - 2) : item;
+                            }
+                        } else if (field == "attributes") {
+                            for (size_t a = 0; a < value->elements; ++a) {
+                                const auto parts = pairs(value->element[a]);
+                                std::string attribute, type;
+                                for (const auto& [key, item] : parts) { if (key == "attribute") attribute = item; else if (key == "type") type = item; }
+                                index.fields += (index.fields.empty() ? "" : ", ") + attribute + " " + type;
+                            }
+                        } else if (field == "num_docs") index.documents = std::atoll(text(value).c_str());
+                    }
+                    reading.indexes->push_back(index);
+                }
+            }
+            if (!reading.indexes) reading.indexNote = "Listing Search indexes needs the FT._LIST and FT.INFO permissions for this account.";
+        } else reading.indexNote = "The Search module isn't loaded.";
+        reading.databaseSize = integer(*connection.call({"DBSIZE"}));
+        std::set<std::string> seen;
+        std::vector<std::string> keys;
+        std::string cursor = "0";
+        int rounds = 0;
+        do {
+            const auto reply = connection.call({"SCAN", cursor, "COUNT", "1000"});
+            const auto& page = scanResponse(*reply, cursor);
+            for (size_t i = 0; i < page.elements; ++i) {
+                const std::string key(bytes(*page.element[i]));
+                if (keys.size() < RedisMemory::sampleSize && seen.insert(key).second) keys.push_back(key);
+            }
+        } while (cursor != "0" && keys.size() < RedisMemory::sampleSize && ++rounds < 200);
+        reading.sampled = keys.size();
+        std::vector<std::vector<std::string>> typeCommands;
+        for (const auto& key : keys) typeCommands.push_back({"TYPE", key});
+        const auto types = keys.empty() ? std::vector<Reply>{} : connection.pipeline(typeCommands);
+        for (size_t i = 0; i < keys.size() && reading.keys.size() < 200; ++i) {
+            const auto type = raw(types[i].get());
+            if (!RedisModules::keyTypes().contains(type)) continue;
+            std::string summary;
+            if (const auto command = RedisModules::summaryCommand(type)) {
+                const auto reply = connection.pipeline({{command->first, keys[i]}});
+                if (reply[0] && reply[0]->type == REDIS_REPLY_ERROR) summary = "Summarising needs " + command->first + ".";
+                else if (command->second.empty()) {
+                    auto root = text(reply[0].get());
+                    if (root.size() >= 2 && root.front() == '[') root = root.substr(1, root.size() - 2);
+                    summary = "Root " + root;
+                } else summary = RedisModules::summarize(pairs(reply[0].get()), command->second);
+            }
+            reading.keys.push_back({display(keys[i]), type, summary});
+        }
+        return reading;
+    }
+
     KeyPage scan(std::string_view pattern, std::string_view cursor, GCancellable* cancellation, bool verifyStandalone = false) const {
         if (!validCursor(cursor)) throw std::invalid_argument("The Redis scan cursor is invalid.");
         Connection connection(*this, cancellation, verifyStandalone);
@@ -542,6 +648,37 @@ private:
                 if (unread.elements != 2) throw std::runtime_error("Redis returned an incomplete stream entry.");
                 result.cursor = "stream:" + display(bytes(*unread.element[0]));
             }
+        } else if (result.type == "ReJSON-RL") {
+            // A JSON document, one entry per leaf by its path.
+            const auto document = raw(connection.call({"JSON.GET", key, "$"}).get());
+            auto [leaves, cut] = RedisModules::flattenJson(document.empty() ? "null" : document, entryLimit);
+            result.count = static_cast<int64_t>(leaves.size());
+            for (auto& [path, value] : leaves) result.entries.push_back({std::move(path), std::move(value)});
+            result.limited = cut;
+        } else if (result.type == "TSDB-TYPE") {
+            // A time series: its newest samples, newest first.
+            for (const auto& [name, value] : pairs(connection.call({"TS.INFO", key}).get())) if (name == "totalSamples") result.count = std::atoll(value.c_str());
+            const auto points = connection.call({"TS.REVRANGE", key, "-", "+", "COUNT", std::to_string(entryPageSize)});
+            for (size_t i = 0; i < points->elements; ++i) {
+                const auto* point = points->element[i];
+                std::string stamp;
+                if (point->elements > 0) {
+                    const auto ms = std::atoll(text(point->element[0]).c_str());
+                    std::unique_ptr<GDateTime, decltype(&g_date_time_unref)> when(g_date_time_new_from_unix_utc(ms / 1000), g_date_time_unref);
+                    std::unique_ptr<char, decltype(&g_free)> formatted(when ? g_date_time_format(when.get(), "%Y-%m-%d %H:%M:%S") : g_strdup(""), g_free);
+                    char milliseconds[8];
+                    g_snprintf(milliseconds, sizeof milliseconds, ".%03lldZ", ms % 1000);
+                    stamp = std::string(formatted.get()) + milliseconds;
+                }
+                result.entries.push_back({stamp, point->elements > 1 ? text(point->element[1]) : ""});
+            }
+            result.limited = result.count > static_cast<int64_t>(result.entries.size());
+        } else if (result.type == "TopK-TYPE") {
+            for (auto& [name, value] : pairs(connection.call({"TOPK.LIST", key, "WITHCOUNT"}).get())) result.entries.push_back({name, value});
+            result.count = static_cast<int64_t>(result.entries.size());
+        } else if (const auto summary = RedisModules::summaryCommand(result.type); summary && !summary->second.empty()) {
+            // Other module types show their INFO reply.
+            for (auto& [name, value] : pairs(connection.call({summary->first, key}).get())) result.entries.push_back({name, value});
         }
         return result;
     }

@@ -116,7 +116,34 @@ int runRedisCheck() {
                 memoryReport.sections.at(0).table.rows.size() == prefixes.size(), "The Redis memory sample was wrong.");
             require(RedisMemory::pattern("a*b?[c]") == R"(a\*b\?\[c\]:*)" && RedisMemory::prefixOf("user:1:name") == "user" &&
                 RedisMemory::prefixOf(":lead").empty() && RedisMemory::prefixOf("plain").empty(), "Redis prefix patterns were not escaped.");
-            std::cout << "Redis endpoint, bounded SCAN, field filtering, binary preview, TTL, data type, server status and memory checks passed.\n";
+            // Modules: Redis 8 ships JSON, Search, time series and Bloom; the fixture adds a key of each and a Search index.
+            const auto modules = redis.modules(nullptr);
+            const auto modulesReport = RedisModules::report(modules);
+            auto moduleKey = [&](const char* key) { return std::ranges::find(modules.keys, std::string(key), &RedisModules::ModuleKey::key); };
+            if (std::ranges::any_of(modules.modules, [](const auto& m) { return m.name == "ReJSON"; })) {
+                require(std::ranges::any_of(modules.modules, [](const auto& m) { return m.name == "search" && m.uses.find("ReJSON") != std::string::npos; }) &&
+                    modules.indexes && modules.indexes->size() == 1 && modules.indexes->at(0).name == "module_index" && modules.indexes->at(0).on == "JSON" &&
+                    modules.indexes->at(0).documents == 1 && modules.indexes->at(0).fields.find("name") != std::string::npos &&
+                    moduleKey("module:json") != modules.keys.end() && moduleKey("module:json")->summary == "Root object" &&
+                    moduleKey("module:temps") != modules.keys.end() && moduleKey("module:temps")->summary.find("totalSamples 2") != std::string::npos &&
+                    moduleKey("module:seen") != modules.keys.end() && moduleKey("module:seen")->summary.find("Number of items inserted 1") != std::string::npos &&
+                    modulesReport.figure && modulesReport.sections.at(2).table.rows.size() == modules.keys.size(), "Redis modules were read wrongly.");
+                // The inspector opens module keys: JSON by path, a time series newest first, a Bloom filter's info.
+                const auto json = redis.inspect("module:json", "*", "0", nullptr);
+                const auto temps = redis.inspect("module:temps", "*", "0", nullptr);
+                const auto seen = redis.inspect("module:seen", "*", "0", nullptr);
+                std::vector<std::string> leaves;
+                for (const auto& entry : json.entries) leaves.push_back(entry.name + "=" + entry.value);
+                require(leaves == std::vector<std::string>{"$.name=\"Durango\"", "$.stops[0]=1", "$.stops[1]=2", "$.cold=true", "$.route.from=\"Boise\""} &&
+                    temps.count == 2 && temps.entries.at(0).name == "2023-11-14 22:14:20.000Z" && temps.entries.at(0).value == "4.25" &&
+                    std::ranges::any_of(seen.entries, [](const auto& e) { return e.name == "Capacity"; }), "Redis module keys did not open in the inspector.");
+            } else require(modules.modules.empty() && modules.keys.empty() && modulesReport.caption.find("no modules") != std::string::npos,
+                "A server without modules reported some.");
+            const auto listed = RedisModules::parseModules("# Modules\r\nmodule:name=search,ver=80001,api=1,filters=0,usedby=[],using=[ReJSON|x],options=[handle-io-errors]\r\n");
+            const auto flat = RedisModules::flattenJson(R"([{"a b":[],"c":{}}])", 10).first;
+            require(listed.size() == 1 && listed[0].name == "search" && listed[0].version == "8.0.1" && listed[0].usedBy.empty() && listed[0].uses == "ReJSON, x" &&
+                flat == std::vector<std::pair<std::string, std::string>>{{"$[\"a b\"]", "[]"}, {"$.c", "{}"}}, "Redis module lines or JSON paths were read wrongly.");
+            std::cout << "Redis endpoint, bounded SCAN, field filtering, binary preview, TTL, data type, server status, memory and module checks passed.\n";
             return 0;
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';

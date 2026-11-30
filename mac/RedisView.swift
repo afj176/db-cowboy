@@ -320,6 +320,10 @@ struct RedisView: View {
                               title: selectedKey.map { RedisWorkspace.display($0) } ?? session.databaseName,
                               mono: selectedKey != nil, type: headerBadge, meta: headerMeta) {
                 EngineServerButton(title: "Redis", load: { [session] in try await session.serverStatus() })
+                InsightButton(label: "Modules", systemImage: "puzzlepiece.extension",
+                              help: "The loaded modules (JSON, Search, time series, probabilistic types), Search indexes and the module keys in a sample",
+                              title: "Show this Redis server's modules, Search indexes and module keys", subtitle: "Modules, Search indexes and module keys",
+                              load: { [session] in RedisModules.report(try await session.modules()) })
                 InsightButton(label: "Memory", systemImage: "memorychip",
                               help: "A treemap of key prefixes by memory, the biggest keys, and their encodings, from a sample of keys",
                               title: "Show where this Redis database's memory goes", subtitle: "Where this database's memory goes",
@@ -359,7 +363,7 @@ struct RedisView: View {
                             if detail.type == "none" {
                                 Text("Key unavailable")
                             } else {
-                                LabeledContent("Type", value: detail.type)
+                                LabeledContent("Type", value: RedisModules.typeName(detail.type))
                                 if let count = detail.count {
                                     LabeledContent(countLabel(detail), value: count.formatted())
                                 }
