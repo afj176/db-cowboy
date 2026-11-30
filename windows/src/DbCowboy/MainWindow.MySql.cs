@@ -37,6 +37,8 @@ public sealed partial class MainWindow
         var comparison = new ResultGrid { Height = 160, InitialTitle = "Changed columns" };
         output.Inspect += InspectCell;
         comparison.Inspect += InspectCell;
+        var (chartHost, chartToggle) = ChartableResults(output, "MySQL");
+        var planView = new PlanStepsView { Visibility = Visibility.Collapsed };
         var comparisonNote = Text("", 12);
         var comparisonPanel = Stack(versionPair, comparisonNote, comparison);
         comparisonPanel.Visibility = Visibility.Collapsed;
@@ -66,6 +68,8 @@ public sealed partial class MainWindow
             comparisonPanel.Visibility = Visibility.Collapsed;
             versionPair.ItemsSource = null;
             comparison.Show(new DataTable());
+            planView.Visibility = Visibility.Collapsed;
+            chartHost.Visibility = Visibility.Visible;
             output.Show(table);
         }
 
@@ -185,6 +189,18 @@ public sealed partial class MainWindow
             ShowResult(result.Table);
             heading.Text = explain ? "Query plan" : "Query results";
             notice.Text = $"{result.Table.Rows.Count:N0} rows" + (result.More ? " · Preview limited" : "");
+            if (explain && result.Table.Rows.Count > 0 && result.Table.Rows[0][0] is string json)
+            {
+                try
+                {
+                    var steps = PlanSteps.MySql(json);
+                    planView.Show(steps, PlanSteps.Summary(steps));
+                    planView.Visibility = Visibility.Visible;
+                    chartHost.Visibility = Visibility.Collapsed;
+                    notice.Text = $"Plan with {steps.Count:N0} steps" + (steps.Any(step => step.FullScan) ? " · includes a full table scan" : "");
+                }
+                catch (System.Text.Json.JsonException) { }
+            }
         });
 
         endpoint.PasswordChanged += (_, _) => Controls();
@@ -305,13 +321,14 @@ public sealed partial class MainWindow
         var strip = Surface(ScrollTools(Row(saved.Picker, endpoint, connect, disconnect, saved.Save, saved.Remove, saved.Badge)), 12);
         engineConnectionStrips[MySqlRoute] = strip;
         var views = SegmentedButtons(0, browse, columns, indexes, foreignKeys, history);
-        var modeRow = CommandRow([views], [previous, next, copyCsv, export]);
+        var modeRow = CommandRow([views], [chartToggle, previous, next, copyCsv, export]);
         var queryCard = Surface(Stack(editor.Editor, CommandRow([run, plan, digests, cancel], [editor.Library])), 14);
         heading.Visibility = Visibility.Collapsed;
         var results = new Grid { RowSpacing = 12 };
         results.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
         results.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        results.Children.Add(output);
+        results.Children.Add(chartHost);
+        results.Children.Add(planView);
         Grid.SetRow(comparisonPanel, 1); results.Children.Add(comparisonPanel);
         var layout = EnginePage(strip, header.Root, modeRow, queryCard, notice, results);
         Controls();

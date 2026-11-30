@@ -78,6 +78,13 @@ try
     var query = sqlite.Query("SELECT id AS value, note AS value FROM outbound WHERE id = 2; -- one statement", false, CancellationToken.None);
     Require(query.Table.Columns.Contains("value (2)") && (string)query.Table.Rows[0][1] == "Shipment 2", "SQLite SELECT or duplicate aliases failed.");
     Require(sqlite.Query("SELECT * FROM outbound WHERE id = 9", true, CancellationToken.None).Table.Rows.Count == 1, "SQLite query plan failed.");
+    // The drawn plan: a rowid read is a lookup; a filter on an unindexed column scans the table.
+    var lookupSteps = PlanSteps.Sqlite(sqlite.Query("SELECT * FROM outbound WHERE id = 9", true, CancellationToken.None).Table);
+    var scanSteps = PlanSteps.Sqlite(sqlite.Query("SELECT id FROM \"ship\"\"ments\" WHERE packet IS NULL ORDER BY copy", true, CancellationToken.None).Table);
+    Require(lookupSteps is [{ Label: "Index lookup", FullScan: false }] &&
+        scanSteps.Any(step => step is { Label: "Full table scan", FullScan: true }) &&
+        scanSteps.Any(step => step.Label == "Sort with a temporary b-tree"),
+        $"The SQLite plan steps were wrong: {string.Join(" / ", lookupSteps.Concat(scanSteps).Select(step => $"{step.Depth}:{step.Label}:{step.Detail}"))}");
 
     foreach (var sql in new[] { "DELETE FROM \"ship\"\"ments\"", "PRAGMA query_only=OFF", "PRAGMA main.integrity_check", "ATTACH ':memory:' AS other",
         "SELECT load_extension('omitted')", "CREATE TEMP TABLE disabled(id)", "SELECT 1; SELECT 2" })

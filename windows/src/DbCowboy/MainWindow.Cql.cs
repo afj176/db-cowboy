@@ -31,6 +31,7 @@ public sealed partial class MainWindow
         var output = new ResultGrid { InitialTitle = "CQL workspace", InitialMessage = "Choose a table in the sidebar or run a SELECT query." };
         var header = ObjectHeader("cql");
         output.Inspect += InspectCell;
+        var (chartHost, chartToggle) = ChartableResults(output, "CQL");
         var connect = Button("Connect", accent: true);
         var disconnect = Button("Disconnect");
         var refresh = Button("Refresh schema");
@@ -266,10 +267,10 @@ public sealed partial class MainWindow
         var strip = Surface(ScrollTools(Row(saved.Picker, endpoint, connect, disconnect, saved.Save, saved.Remove, saved.Badge)), 12);
         engineConnectionStrips[CqlRoute] = strip;
         var views = SegmentedButtons(0, rows, columns, indexes);
-        var modeRow = CommandRow([views], [previous, next, copyCsv, export]);
+        var modeRow = CommandRow([views], [chartToggle, previous, next, copyCsv, export]);
         var queryCard = Surface(Stack(editor.Editor, CommandRow([run, cancel], [editor.Library])), 14);
         heading.Visibility = details.Visibility = Visibility.Collapsed;
-        var layout = EnginePage(strip, header.Root, modeRow, queryCard, notice, output);
+        var layout = EnginePage(strip, header.Root, modeRow, queryCard, notice, chartHost);
         UpdateControls();
         return layout;
     }

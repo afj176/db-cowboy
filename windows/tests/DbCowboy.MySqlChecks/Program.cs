@@ -122,6 +122,22 @@ Require(result.Table.Columns.Contains("value (2)") && (string)result.Table.Rows[
 var plan = await session.Query("SELECT * FROM shipments WHERE id=9", true, deadline.Token);
 Require(plan.Table.Rows.Count == 1 && ((string)plan.Table.Rows[0][0]).Contains("query_block", StringComparison.Ordinal),
     "MySQL or MariaDB query plan preview failed.");
+// The drawn plan: a primary-key read is a lookup; a filter on an unindexed column scans the whole table.
+var lookupSteps = PlanSteps.MySql((string)plan.Table.Rows[0][0]);
+var scanPlan = await session.Query("SELECT id FROM shipments WHERE note_copy = 'Shipment 2 copy'", true, deadline.Token);
+var scanSteps = PlanSteps.MySql((string)scanPlan.Table.Rows[0][0]);
+Require(lookupSteps.Count > 0 && lookupSteps[0].Label.StartsWith("Query block", StringComparison.Ordinal) &&
+    !lookupSteps.Any(step => step.FullScan) &&
+    scanSteps.Any(step => step is { FullScan: true, Label: "Full table scan" } && step.Detail.StartsWith("shipments", StringComparison.Ordinal)),
+    $"The MySQL or MariaDB plan steps were wrong: {string.Join(" / ", lookupSteps.Concat(scanSteps).Select(step => $"{step.Depth}:{step.Label}:{step.Detail}"))}");
+// Recorded plans of both servers' shapes: a filesort around a scan, and a two-table join.
+var sorted = PlanSteps.MySql("""{"query_block":{"select_id":1,"cost_info":{"query_cost":"5.55"},"ordering_operation":{"using_filesort":true,"table":{"table_name":"shipments","access_type":"ALL","rows_examined_per_scan":53,"cost_info":{"prefix_cost":"5.55"},"attached_condition":"(`shipments`.`state` = 'x')"}}}}""");
+var joined = PlanSteps.MySql("""{"query_block":{"select_id":1,"nested_loop":[{"table":{"table_name":"a","access_type":"ALL","rows":12}},{"table":{"table_name":"b","access_type":"eq_ref","key":"PRIMARY","rows":1}}]}}""");
+Require(sorted is [{ Label: "Query block 1", Cost: 5.55 }, { Label: "Sort", Depth: 1 }, { Label: "Full table scan", Depth: 2, Rows: 53, FullScan: true } scan] &&
+    scan.Note.StartsWith("Filter:", StringComparison.Ordinal) &&
+    joined is [_, { Label: "Nested loop join", Depth: 1 }, { Label: "Full table scan", Detail: "a", Rows: 12 }, { Label: "Index lookup", Detail: "b · key PRIMARY", Depth: 2 }] &&
+    PlanSteps.Summary(joined).First() == "Full scans: a.",
+    "Recorded MySQL and MariaDB plans were not read as steps.");
 async Task ExpectDigestError(string expectedError)
 {
     try { await session.StatementDigests(deadline.Token); }

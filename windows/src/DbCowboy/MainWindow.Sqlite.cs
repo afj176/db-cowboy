@@ -34,6 +34,8 @@ public sealed partial class MainWindow
         };
         var header = ObjectHeader("sqlite");
         output.Inspect += InspectCell;
+        var (chartHost, chartToggle) = ChartableResults(output, "SQLite");
+        var planView = new PlanStepsView { Visibility = Visibility.Collapsed };
         AutomationProperties.SetName(relations, "SQLite tables and views");
         var resultHeading = Text("Results", 15);
         var rows = Button("Rows");
@@ -48,7 +50,9 @@ public sealed partial class MainWindow
         var integrity = Button("Check file integrity");
         var cancel = Button("Cancel");
         var export = Button("Export visible rows");
-        bool replacing = false, pagination = false, more = false;
+        bool replacing = false, pagination = false, more = false, showingPlan = false;
+        // Any other result replaces a plan on screen.
+        output.ViewChanged += () => { if (planView.Visibility == Visibility.Visible && !showingPlan) { planView.Visibility = Visibility.Collapsed; chartHost.Visibility = Visibility.Visible; } };
         int page = 0;
 
         void UpdateControls()
@@ -153,8 +157,16 @@ public sealed partial class MainWindow
             if (!plan) sql.Record(statement, "", result.Table.Rows.Count, clock.ElapsedMilliseconds);
             pagination = false;
             resultHeading.Text = plan ? "SQLite query plan" : "SQLite query results";
+            var steps = plan ? PlanSteps.Sqlite(result.Table) : [];
+            showingPlan = steps.Count > 0;
             output.Show(result.Table);
-            notice.Text = $"{result.Table.Rows.Count:N0} rows" + (result.MoreRows ? " · Preview limited" : "");
+            showingPlan = false;
+            planView.Visibility = steps.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            chartHost.Visibility = steps.Count > 0 ? Visibility.Collapsed : Visibility.Visible;
+            if (steps.Count > 0) planView.Show(steps, PlanSteps.Summary(steps));
+            notice.Text = steps.Count > 0
+                ? $"Plan with {steps.Count:N0} steps" + (steps.Any(step => step.FullScan) ? " · includes a full table scan" : "")
+                : $"{result.Table.Rows.Count:N0} rows" + (result.MoreRows ? " · Preview limited" : "");
         });
 
         Task ShowMetadata(string title, string empty, string unit,
@@ -297,10 +309,13 @@ public sealed partial class MainWindow
         var strip = Surface(ScrollTools(Row(saved.Picker, openFile, closeFile, integrity, saved.Save, saved.Remove, saved.Badge)), 12);
         engineConnectionStrips[SqliteRoute] = strip;
         var views = SegmentedButtons(0, rows, structure, indexes, foreignKeys);
-        var modeRow = CommandRow([views], [definition, previous, next, export]);
+        var modeRow = CommandRow([views], [chartToggle, definition, previous, next, export]);
         var sqlCard = Surface(Stack(sql.Editor, CommandRow([execute, explain, cancel], [sql.Library])), 14);
         resultHeading.Visibility = Visibility.Collapsed;
-        var layout = EnginePage(strip, header.Root, modeRow, sqlCard, notice, output);
+        var resultArea = new Grid();
+        resultArea.Children.Add(chartHost);
+        resultArea.Children.Add(planView);
+        var layout = EnginePage(strip, header.Root, modeRow, sqlCard, notice, resultArea);
         UpdateControls();
         return layout;
     }

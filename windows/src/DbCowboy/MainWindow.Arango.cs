@@ -91,8 +91,7 @@ public sealed partial class MainWindow
         var copyResult = Button("Copy JSON");
         var resultSummary = Muted("Run a query to see its results here. Queries are checked by ArangoDB and refused if they would change data.", 12.5);
         resultSummary.TextWrapping = TextWrapping.Wrap;
-        var planSteps = new StackPanel { Spacing = 0 };
-        var planScroll = new ScrollViewer { Content = planSteps, Padding = new Thickness(16, 12, 16, 12), VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Visibility = Visibility.Collapsed };
+        var planView = new PlanStepsView { Visibility = Visibility.Collapsed };
         var resultList = Themed(new Border { Child = results, Width = 300, BorderThickness = new Thickness(0, 0, 1, 0) }, (b, dark) => b.BorderBrush = HighContrast ? SystemText() : BrandUi.LineBrush(dark));
         var resultDetail = new ScrollViewer { Content = Stack(resultJson, copyResult), Padding = new Thickness(16, 12, 16, 12), VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
         var resultBrowser = new Grid();
@@ -102,7 +101,7 @@ public sealed partial class MainWindow
         Grid.SetColumn(resultDetail, 1); resultBrowser.Children.Add(resultDetail);
         var resultArea = new Grid();
         resultArea.Children.Add(resultBrowser);
-        resultArea.Children.Add(planScroll);
+        resultArea.Children.Add(planView);
         var aqlPanel = EnginePage(Surface(Stack(editor, bindParameters, CommandRow([runAql, explainAql], [aql.Library])), 14), resultSummary, Surface(resultArea, 0, 12));
         aqlPanel.Visibility = Visibility.Collapsed;
         IReadOnlyList<JsonElement> aqlRows = [];
@@ -347,38 +346,13 @@ public sealed partial class MainWindow
 
         void ShowPlan(ArangoWorkspace.AqlPlan plan)
         {
-            planSteps.Children.Clear();
-            planSteps.Children.Add(Eyebrow("Execution plan · steps in the order the server runs them"));
-            foreach (var step in plan.Steps)
-            {
-                var row = new Grid { ColumnSpacing = 12, Padding = new Thickness(12 + step.Depth * 20, 8, 12, 8) };
-                row.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-                row.ColumnDefinitions.Add(new() { Width = new GridLength(110) });
-                row.ColumnDefinitions.Add(new() { Width = new GridLength(110) });
-                var name = Text(step.Label, 13.5);
-                name.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
-                if (step.FullScan) Themed(name, (t, dark) => t.Foreground = HighContrast ? SystemText() : new SolidColorBrush(Trail.Of(dark).Accent));
-                var label = Stack(name);
-                label.Spacing = 2;
-                if (step.Detail.Length > 0) label.Children.Add(Muted(step.Detail, 12));
-                if (step.FullScan) label.Children.Add(Muted("Reads every document. An index on the filtered fields would avoid this.", 12));
-                var items = Muted($"{step.Items:N0} items", 12.5); items.HorizontalAlignment = HorizontalAlignment.Right;
-                var cost = Muted($"cost {step.Cost:N1}", 12.5); cost.HorizontalAlignment = HorizontalAlignment.Right;
-                Grid.SetColumn(items, 1); Grid.SetColumn(cost, 2);
-                row.Children.Add(label); row.Children.Add(items); row.Children.Add(cost);
-                AutomationProperties.SetName(row, $"{step.Label}, {step.Detail}, about {step.Items:N0} items");
-                planSteps.Children.Add(Themed(new Border { Child = row, BorderThickness = new Thickness(0, 0, 0, 1) }, (b, dark) => b.BorderBrush = HighContrast ? SystemText() : BrandUi.LineBrush(dark)));
-            }
-            var facts = Stack(Eyebrow("Summary"),
-                Muted($"Estimated cost {plan.Cost:N1}", 12.5),
-                Muted(plan.Indexes.Count == 0 ? "No index is used." : "Indexes used: " + string.Join(", ", plan.Indexes), 12.5),
-                Muted(plan.Rules.Count == 0 ? "No optimizer rules applied." : "Optimizer rules: " + string.Join(", ", plan.Rules), 12.5));
-            foreach (var warning in plan.Warnings) facts.Children.Add(Muted("Warning: " + warning, 12.5));
-            foreach (var child in facts.Children.OfType<TextBlock>()) child.TextWrapping = TextWrapping.Wrap;
-            facts.Margin = new Thickness(0, 14, 0, 0);
-            planSteps.Children.Add(facts);
+            planView.Show(plan.Steps.Select(step => new PlanStep(step.Depth, step.Label, step.Detail, step.Items, step.Cost, step.FullScan)).ToArray(),
+                new[] { $"Estimated cost {plan.Cost:N1}",
+                        plan.Indexes.Count == 0 ? "No index is used." : "Indexes used: " + string.Join(", ", plan.Indexes),
+                        plan.Rules.Count == 0 ? "No optimizer rules applied." : "Optimizer rules: " + string.Join(", ", plan.Rules) }
+                    .Concat(plan.Warnings.Select(warning => "Warning: " + warning)), "items");
             resultBrowser.Visibility = Visibility.Collapsed;
-            planScroll.Visibility = Visibility.Visible;
+            planView.Visibility = Visibility.Visible;
         }
 
         Task RunQuery(bool explain) => Work(explain ? "Explaining the AQL query…" : "Running the AQL query…", async token =>
@@ -401,7 +375,7 @@ public sealed partial class MainWindow
             token.ThrowIfCancellationRequested();
             aqlRows = result.Rows;
             resultBrowser.Visibility = Visibility.Visible;
-            planScroll.Visibility = Visibility.Collapsed;
+            planView.Visibility = Visibility.Collapsed;
             resultJson.Text = "";
             results.ItemsSource = aqlRows.Select(Describe).ToArray();
             results.SelectedIndex = aqlRows.Count == 0 ? -1 : 0;
@@ -479,7 +453,7 @@ public sealed partial class MainWindow
             results.ItemsSource = null;
             aqlRows = [];
             resultJson.Text = "";
-            planSteps.Children.Clear();
+            planView.Show([], []);
             LoadRecent();
             saved.Disconnected();
             RefreshShell();

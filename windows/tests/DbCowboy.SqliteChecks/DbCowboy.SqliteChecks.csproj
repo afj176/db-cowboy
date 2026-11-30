@@ -9,5 +9,6 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.15" />
     <Compile Include="../../src/DbCowboy/SqliteWorkspace.cs" Link="SqliteWorkspace.cs" />
+    <Compile Include="../../src/DbCowboy/PlanSteps.cs" Link="PlanSteps.cs" />
   </ItemGroup>
 </Project>
