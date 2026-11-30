@@ -15,6 +15,8 @@ struct SqliteView: View {
     @Binding private var page: Int
     @Binding private var paging: Bool
     @Binding private var operation: Task<Void, Never>?
+    /// The drawn plan and the result it was read from; another result hides it.
+    @State private var plan: (result: UUID, steps: [PlanStep])?
     private let startup: EngineStartupProbe?
 
     struct WorkspaceState {
@@ -221,6 +223,7 @@ struct SqliteView: View {
                     .accessibilityLabel("Previous page").help("Previous page").disabled(!canGoPrevious)
                 Button { browse(session, target: page + 1) } label: { Image(systemName: "chevron.right") }
                     .accessibilityLabel("Next page").help("Next page").disabled(!canGoNext)
+                EngineChartButton(result: gridOptions.projected(output))
                 Menu("Export") {
                     Button("CSV") { export(as: .commaSeparatedText) }
                     Button("JSON") { export(as: .json) }
@@ -240,9 +243,13 @@ struct SqliteView: View {
                                    editable: operation == nil, report: { status = $0 })
                 }
                 TrailCaps(heading)
-                SqlResultTable(output: output, options: $gridOptions)
-                    .padding(8)
-                    .trailPanel()
+                if let plan, plan.result == output.presentationID {
+                    PlanStepsView(steps: plan.steps, summary: PlanSteps.summary(plan.steps))
+                } else {
+                    SqlResultTable(output: output, options: $gridOptions)
+                        .padding(8)
+                        .trailPanel()
+                }
             }
             .padding(.horizontal, 24)
             .padding(.vertical, 12)
@@ -326,6 +333,13 @@ struct SqliteView: View {
             paging = false
             heading = explain ? "SQLite query plan" : "SQLite query results"
             status = "\($0.rows.count) rows" + ($0.truncated ? " · Preview limited" : "")
+            if explain {
+                let steps = PlanSteps.sqlite($0)
+                if !steps.isEmpty {
+                    plan = ($0.presentationID, steps)
+                    status = "Plan with \(steps.count) steps" + (steps.contains(where: \.fullScan) ? " · includes a full table scan" : "")
+                }
+            }
         }
     }
 

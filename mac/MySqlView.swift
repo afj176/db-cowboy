@@ -21,6 +21,8 @@ struct MySqlView: View {
     @Binding private var heading: String
     @Binding private var status: String
     @Binding private var operation: Task<Void, Never>?
+    /// The drawn plan and the result it was read from; another result hides it.
+    @State private var plan: (result: UUID, steps: [PlanStep])?
 
     struct WorkspaceState {
         var session: MySqlWorkspace?
@@ -235,6 +237,7 @@ struct MySqlView: View {
                     .accessibilityLabel("Previous page").help("Previous page").disabled(!canGoPrevious)
                 Button { readTable(session, target: page + 1, structure: false) } label: { Image(systemName: "chevron.right") }
                     .accessibilityLabel("Next page").help("Next page").disabled(!canGoNext)
+                EngineChartButton(result: gridOptions.projected(output))
                 Button("Copy CSV", action: copyResults).disabled(output.columns.isEmpty)
                 Menu("Export") {
                     Button("CSV") { export(as: .commaSeparatedText) }
@@ -256,10 +259,14 @@ struct MySqlView: View {
                                        editable: operation == nil, report: { status = $0 })
                     }
                     TrailCaps(heading)
-                    SqlResultTable(output: output, options: $gridOptions)
-                        .frame(minHeight: 260)
-                        .padding(8)
-                        .trailPanel()
+                    if let plan, plan.result == output.presentationID {
+                        PlanStepsView(steps: plan.steps, summary: PlanSteps.summary(plan.steps)).frame(minHeight: 260)
+                    } else {
+                        SqlResultTable(output: output, options: $gridOptions)
+                            .frame(minHeight: 260)
+                            .padding(8)
+                            .trailPanel()
+                    }
                     if let historySnapshot { comparison(historySnapshot) }
                 }
                 .padding(.horizontal, 24)
@@ -458,6 +465,13 @@ struct MySqlView: View {
             paging = false
             heading = plan ? "Query plan" : "Query results"
             status = "\($0.rows.count) rows" + ($0.truncated ? " · Preview limited" : "")
+            if plan, let json = $0.rows.first?.first {
+                let steps = PlanSteps.mySql(json)
+                if !steps.isEmpty {
+                    self.plan = ($0.presentationID, steps)
+                    status = "Plan with \(steps.count) steps" + (steps.contains(where: \.fullScan) ? " · includes a full table scan" : "")
+                }
+            }
         }
     }
 

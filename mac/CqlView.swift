@@ -188,6 +188,7 @@ struct CqlView: View {
                     .accessibilityLabel("Previous page").help("Previous page").disabled(!canGoPrevious)
                 Button { fetch(session, activeMode, move: .next) } label: { Image(systemName: "chevron.right") }
                     .accessibilityLabel("Next page").help("Next page").disabled(!canGoNext)
+                EngineChartButton(result: gridOptions.projected(result.rows))
                 Button("Copy CSV") {
                     NSPasteboard.general.clearContents()
                     if NSPasteboard.general.setString(gridOptions.projected(result.rows).csv, forType: .string) { status = "Results copied as CSV." }
