@@ -188,10 +188,24 @@ var innodbStatus = string.Join('\n', "x", "------------------------", "LATEST DE
     "2026-11-30 10:00:00 0x1", "*** (1) TRANSACTION:", "------------", "TRANSACTIONS", "");
 Require(MySqlHealth.LatestDeadlock(innodbStatus) == "2026-11-30 10:00:00 0x1" + '\n' + "*** (1) TRANSACTION:" &&
     MySqlHealth.LatestDeadlock("no deadlock here") == "", "The latest deadlock was not cut from InnoDB status.");
+// Plugins: every server lists InnoDB and an active authentication plugin; MariaDB also lists plugins it could install,
+// and MySQL components need a grant this account lacks.
+var plugins = await session.Plugins(deadline.Token);
+var pluginReport = MySqlPlugins.Report(plugins);
+var mariaDb = Environment.GetEnvironmentVariable("DBCOWBOY_TEST_MYSQL_DIGEST_DISABLED") == "1";
+Require(plugins.MariaDb == mariaDb && plugins.ListsAvailable == mariaDb &&
+    plugins.Plugins.Any(p => p is { Name: "InnoDB", Type: "STORAGE ENGINE", Status: "ACTIVE" }) &&
+    plugins.Plugins.Any(p => p is { Type: "AUTHENTICATION", Status: "ACTIVE" }) &&
+    (!mariaDb || plugins.Plugins.Any(p => p.Status == "NOT INSTALLED" && p.Library.Length > 0)) &&
+    plugins.Engines!.Rows.Cast<DataRow>().Any(row => (string)row["Engine"] == "InnoDB" && (string)row["Support"] == "DEFAULT") &&
+    (mariaDb || (plugins.Components is null && plugins.ComponentNote.Contains("mysql.component"))) &&
+    pluginReport.Figure is not null && pluginReport.Sections[0].Table.Rows.Count == plugins.Plugins.Count(p => p.Status != "NOT INSTALLED") &&
+    pluginReport.Sections.Any(section => section.Title == "Available") == mariaDb,
+    $"MySQL or MariaDB plugins were read wrongly: {plugins.Plugins.Count} plugins, {plugins.ComponentNote}");
 // Server status: the version and connections, and at least this account's own running statement.
 var serverStatus = await session.ServerStatus(deadline.Token);
 Require(serverStatus.Facts.Any(fact => fact.Name == "Version" && fact.Value.Length > 0) &&
     serverStatus.Facts.Any(fact => fact.Name == "Connections") &&
     serverStatus.Activity.Columns.Contains("Statement") && serverStatus.Activity.Rows.Count >= 1,
     "MySQL or MariaDB server status or activity failed.");
-Console.WriteLine($"{expected} schema browsing, paging, generated columns, read-only SQL, query plans, server status and health passed.");
+Console.WriteLine($"{expected} schema browsing, paging, generated columns, read-only SQL, query plans, server status, health and plugins passed.");

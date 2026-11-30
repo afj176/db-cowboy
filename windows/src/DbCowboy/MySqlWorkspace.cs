@@ -478,6 +478,44 @@ internal sealed class MySqlWorkspace
         return reading;
     });
 
+    /// <summary>
+    /// Plugins, storage engines and components (README, MySQL plugins). MariaDB lists the plugins it could load too;
+    /// components need SELECT on mysql.component, and their absence is noted rather than failing the view.
+    /// </summary>
+    public Task<MySqlPlugins.Reading> Plugins(CancellationToken token) => Read(token, async (connection, transaction) =>
+    {
+        var reading = new MySqlPlugins.Reading();
+        await using (var read = Command(connection, transaction, "SELECT VERSION()"))
+            reading.Version = Convert.ToString(await read.ExecuteScalarAsync(token).ConfigureAwait(false), CultureInfo.InvariantCulture) ?? "";
+        reading.MariaDb = reading.Version.Contains("MariaDB", StringComparison.OrdinalIgnoreCase);
+        reading.ListsAvailable = reading.MariaDb;
+        await using (var read = Command(connection, transaction, MySqlPlugins.PluginQuery(reading.MariaDb)))
+        await using (var reader = await read.ExecuteReaderAsync(token).ConfigureAwait(false))
+            while (await reader.ReadAsync(token).ConfigureAwait(false))
+                reading.Plugins.Add(new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3), reader.GetString(4),
+                    reader.GetString(5), reader.GetString(6), reader.GetString(7), reader.GetString(8), reader.GetString(9)));
+        try
+        {
+            await using var read = Command(connection, transaction, MySqlPlugins.EngineQuery);
+            reading.Engines = (await Materialize(read, 100, token).ConfigureAwait(false)).Table;
+        }
+        catch (MySqlException error) when (!token.IsCancellationRequested) { reading.EngineNote = error.Message; }
+        if (!reading.MariaDb)
+        {
+            try
+            {
+                await using var read = Command(connection, transaction, MySqlPlugins.ComponentQuery);
+                reading.Components = (await Materialize(read, 200, token).ConfigureAwait(false)).Table;
+            }
+            catch (MySqlException error) when (!token.IsCancellationRequested && error.Number is 1142 or 1044 or 1146)
+            {
+                reading.ComponentNote = error.Number == 1146 ? "This server has no component table."
+                    : "Listing components needs SELECT on mysql.component for this account.";
+            }
+        }
+        return reading;
+    });
+
     async Task<T> Read<T>(CancellationToken token, Func<MySqlConnection, MySqlTransaction, Task<T>> action)
     {
         var options = new MySqlConnectionStringBuilder

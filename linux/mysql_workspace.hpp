@@ -3,6 +3,7 @@
 #include "engine_uri.hpp"
 #include "server_overview.hpp"
 #include "mysql_health.hpp"
+#include "mysql_plugins.hpp"
 #include "system_ca.hpp"
 
 #include "database.hpp"
@@ -533,6 +534,29 @@ public:
             if (!status.rows.empty() && status.rows[0].size() > 2) reading.innodbStatus = status.rows[0][2];
         });
         if (!reading.innodbNote.empty()) reading.innodbNote = "The latest deadlock needs the PROCESS privilege. " + reading.innodbNote;
+        return reading;
+    }
+
+    // Plugins, storage engines and components (README, MySQL plugins). MariaDB lists the plugins it could load too;
+    // components need SELECT on mysql.component, and their absence is noted rather than failing the view.
+    MySqlPlugins::Reading plugins(GCancellable* cancel) const {
+        Connection connection(*this, cancel);
+        MySqlPlugins::Reading reading;
+        const auto version = connection.rows("SELECT VERSION()", 1);
+        reading.version = version.rows.empty() ? "" : version.rows[0][0];
+        reading.mariaDb = reading.version.find("MariaDB") != std::string::npos;
+        reading.listsAvailable = reading.mariaDb;
+        for (const auto& row : connection.rows(MySqlPlugins::pluginQuery(reading.mariaDb), 2000).rows)
+            reading.plugins.push_back({row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7], row[8], row[9]});
+        try { reading.engines = connection.rows(MySqlPlugins::engineQuery, 100); }
+        catch (const StatementError& error) { reading.engineNote = error.what(); }
+        if (!reading.mariaDb) {
+            try { reading.components = connection.rows(MySqlPlugins::componentQuery, 200); }
+            catch (const StatementError& error) {
+                if (error.code != 1142 && error.code != 1044 && error.code != 1146) throw;
+                reading.componentNote = error.code == 1146 ? "This server has no component table." : "Listing components needs SELECT on mysql.component for this account.";
+            }
+        }
         return reading;
     }
 

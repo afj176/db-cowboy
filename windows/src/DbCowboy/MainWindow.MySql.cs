@@ -63,13 +63,16 @@ public sealed partial class MainWindow
         bool changingRelations = false, paging = false, more = false;
 
         ServerPane server = null!;
-        Button? healthOpen = null;
+        Button? healthOpen = null, pluginsOpen = null;
+        Action? hidePlugins = null;
+        Func<Grid>? pluginsOver = null;
         Action? hideHealth = null;
 
         void ShowResult(DataTable table)
         {
             server?.Hide();
             hideHealth?.Invoke();
+            hidePlugins?.Invoke();
             historySnapshot = null;
             comparisonPanel.Visibility = Visibility.Collapsed;
             versionPair.ItemsSource = null;
@@ -98,6 +101,7 @@ public sealed partial class MainWindow
             disconnect.IsEnabled = refresh.IsEnabled = schema.IsEnabled = digests.IsEnabled = idle && connected;
             if (server is not null) server.Open.IsEnabled = idle && connected;
             if (healthOpen is not null) healthOpen.IsEnabled = idle && connected;
+            if (pluginsOpen is not null) pluginsOpen.IsEnabled = idle && connected;
             editor.IsEnabled = idle && connected;
             browse.IsEnabled = columns.IsEnabled = idle && selected;
             indexes.IsEnabled = foreignKeys.IsEnabled = idle && connected && schema.SelectedItem is MySqlWorkspace.Relation { HasTableMetadata: true };
@@ -247,6 +251,22 @@ public sealed partial class MainWindow
             notice.Text = reading.PerformanceSchema ? $"{reading.Digests?.Count ?? 0:N0} statement digests read" : "performance_schema is off on this server";
         });
         health.Open.Click += async (_, _) => await ReadHealth();
+        // Plugins: the MySQL and MariaDB equivalent of extensions (README, MySQL plugins).
+        var plugins = new InsightPane(health.Over(), "Plugins", "Show the MySQL or MariaDB server's plugins, storage engines and components",
+            "Every plugin with its type and status; on MariaDB also the plugins available to install");
+        pluginsOpen = plugins.Open;
+        hidePlugins = plugins.Hide;
+        Task ReadPlugins() => Work("Reading plugins…", async token =>
+        {
+            if (mySqlSession is not { } current) return;
+            var reading = await current.Plugins(token);
+            token.ThrowIfCancellationRequested();
+            plugins.Show(MySqlPlugins.Report(reading));
+            notice.Text = $"{reading.Plugins.Count:N0} plugins listed";
+        });
+        plugins.Open.Click += async (_, _) => await ReadPlugins();
+        plugins.RefreshRequested += async () => await ReadPlugins();
+        pluginsOver = plugins.Over;
         health.RefreshRequested += async () => await ReadHealth();
         health.Figure.Picked += key =>
         {
@@ -317,6 +337,7 @@ public sealed partial class MainWindow
             mySqlSession = null;
             server.Hide();
             health.Hide();
+            hidePlugins?.Invoke();
             endpoint.Password = "";
             schema.ItemsSource = null;
             editor.Text = "";
@@ -377,9 +398,9 @@ public sealed partial class MainWindow
         engineConnectionStrips[MySqlRoute] = strip;
         var views = SegmentedButtons(0, browse, columns, indexes, foreignKeys, history);
         var modeRow = CommandRow([views], [chartToggle, previous, next, copyCsv, export]);
-        var queryCard = Surface(Stack(editor.Editor, CommandRow([run, plan, digests, server.Open, health.Open, cancel], [editor.Library])), 14);
+        var queryCard = Surface(Stack(editor.Editor, CommandRow([run, plan, digests, server.Open, health.Open, pluginsOpen!, cancel], [editor.Library])), 14);
         heading.Visibility = Visibility.Collapsed;
-        var layout = EnginePage(strip, header.Root, modeRow, queryCard, notice, health.Over());
+        var layout = EnginePage(strip, header.Root, modeRow, queryCard, notice, pluginsOver!());
         Controls();
         return layout;
     }

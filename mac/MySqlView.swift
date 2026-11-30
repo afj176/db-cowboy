@@ -227,6 +227,10 @@ struct MySqlView: View {
                               title: relation?.name ?? sessionName ?? productName, type: headerBadge,
                               meta: relation == nil ? nil : "\(output.rows.count)\(output.truncated ? "+" : "") rows in this read") {
                 EngineServerButton(title: "MySQL and MariaDB", load: { [session] in try await Task.detached { try session.serverStatus() }.value })
+                InsightButton(label: "Plugins", systemImage: "puzzlepiece.extension",
+                              help: "Every plugin with its type and status; on MariaDB also the plugins available to install",
+                              title: "Show the MySQL or MariaDB server's plugins, storage engines and components", subtitle: "Plugins, storage engines and components",
+                              load: { [session] in MySqlPlugins.report(try await Task.detached { try session.plugins() }.value) })
                 InsightButton(label: "Health", systemImage: "stethoscope",
                               help: "The slowest statements, full scans, unused and redundant indexes, lock waits and the latest deadlock",
                               title: "Show the MySQL or MariaDB server's health", subtitle: "Health of this database",

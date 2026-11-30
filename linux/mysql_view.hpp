@@ -488,6 +488,16 @@ public:
             if (!view->session) return;
             ServerWindow::open(GTK_WINDOW(view->window), "MySQL and MariaDB", [current = view->session](GCancellable* cancel) { return current->serverStatus(cancel); });
         }), this);
+        // Plugins: the MySQL and MariaDB equivalent of extensions (README, MySQL plugins).
+        auto pluginsButton = gtk_button_new_with_label("Plugins");
+        gtk_widget_add_css_class(pluginsButton, "flat");
+        gtk_widget_set_tooltip_text(pluginsButton, "Every plugin with its type and status; on MariaDB also the plugins available to install");
+        gtk_box_append(GTK_BOX(schemaTools), pluginsButton);
+        g_signal_connect_swapped(pluginsButton, "clicked", G_CALLBACK(+[](MySqlView* view) {
+            if (!view->session) return;
+            InsightWindow::open(GTK_WINDOW(view->window), "MySQL and MariaDB plugins", "Plugins, storage engines and components",
+                [current = view->session](GCancellable* cancel) { return MySqlPlugins::report(current->plugins(cancel)); });
+        }), this);
         // Health: statement digests, full scans, unused and redundant indexes, table I/O, lock waits and the latest
         // deadlock, from the server's own instrumentation (README, MySQL and MariaDB health).
         auto healthButton = gtk_button_new_with_label("Health");

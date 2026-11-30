@@ -164,12 +164,25 @@ int runMySqlCheck() {
             require(ruled == std::vector<std::string>{"by_a>PRIMARY (a, b)", "by_b>by_ba (b, a)", "copy_b>by_ba (b, a)"}, "Redundant index rules were wrong.");
             require(MySqlHealth::latestDeadlock("x\n------------------------\nLATEST DETECTED DEADLOCK\n------------------------\n2026-11-30 10:00:00 0x1\n*** (1) TRANSACTION:\n------------\nTRANSACTIONS\n") ==
                 "2026-11-30 10:00:00 0x1\n*** (1) TRANSACTION:" && MySqlHealth::latestDeadlock("no deadlock here").empty(), "The latest deadlock was not cut from InnoDB status.");
+            // Plugins: every server lists InnoDB and an active authentication plugin; MariaDB also lists plugins it could
+            // install, and MySQL components need a grant this account lacks.
+            const auto plugins = mysql.plugins(nullptr);
+            const bool maria = g_strcmp0(g_getenv("DBCOWBOY_TEST_MYSQL_DIGEST_DISABLED"), "1") == 0;
+            const auto pluginReport = MySqlPlugins::report(plugins);
+            require(plugins.mariaDb == maria && plugins.listsAvailable == maria &&
+                std::ranges::any_of(plugins.plugins, [](const auto& p) { return p.name == "InnoDB" && p.type == "STORAGE ENGINE" && p.status == "ACTIVE"; }) &&
+                std::ranges::any_of(plugins.plugins, [](const auto& p) { return p.type == "AUTHENTICATION" && p.status == "ACTIVE"; }) &&
+                (!maria || std::ranges::any_of(plugins.plugins, [](const auto& p) { return p.status == "NOT INSTALLED" && !p.library.empty(); })) &&
+                plugins.engines && std::ranges::any_of(plugins.engines->rows, [](const auto& row) { return row[0] == "InnoDB" && row[1] == "DEFAULT"; }) &&
+                (maria || (!plugins.components && plugins.componentNote.find("mysql.component") != std::string::npos)) && pluginReport.figure &&
+                std::ranges::any_of(pluginReport.sections, [](const auto& s) { return s.title == "Available"; }) == maria,
+                "MySQL or MariaDB plugins were read wrongly.");
             // Server status: the version and connections, and at least this account's own running statement.
             auto hasFact = [](const ServerOverview& overview, const char* name) { return std::ranges::any_of(overview.facts, [&](const auto& fact) { return fact.name == name && !fact.value.empty(); }); };
             const auto status = mysql.serverStatus(nullptr);
             require(hasFact(status, "Version") && hasFact(status, "Connections") && !status.activity.rows.empty() &&
                 std::ranges::find(status.activity.columns, "Statement") != status.activity.columns.end(), "MySQL or MariaDB server status failed.");
-            std::cout << expected << " schema browsing, paging, generated columns, read-only SQL, query plans, server status and health passed.\n";
+            std::cout << expected << " schema browsing, paging, generated columns, read-only SQL, query plans, server status, health and plugins passed.\n";
             return 0;
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';
