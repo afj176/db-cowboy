@@ -23,7 +23,7 @@ class ArangoView : public EnginePage {
     GApplication* app;
     GtkWidget *address{}, *identity{}, *notice{}, *collections{}, *graphs{}, *documents{}, *inspector{}, *heading{};
     GtkWidget *connect{}, *disconnect{}, *refresh{}, *loadGraphs{}, *field{}, *filter{}, *browse{}, *previous{}, *next{}, *copy{}, *cancel{};
-    GtkWidget *documentPanel{}, *graphPanel{}, *graphContent{}, *edgeEndpoints{}, *previousRead{};
+    GtkWidget *documentPanel{}, *graphPanel{}, *graphContent{}, *edgeEndpoints{}, *previousRead{}, *explore{};
     std::shared_ptr<const ArangoWorkspace> session;
     std::vector<ArangoWorkspace::Collection> collectionEntries;
     std::vector<ArangoWorkspace::Graph> graphEntries;
@@ -90,6 +90,10 @@ class ArangoView : public EnginePage {
         const bool hasGraph = selected(graphs) >= 0;
         gtk_widget_set_visible(documentPanel, !aqlMode && !hasGraph);
         gtk_widget_set_visible(graphPanel, !aqlMode && hasGraph);
+        if (explore) {
+            gtk_widget_set_visible(explore, !aqlMode && hasGraph);
+            gtk_widget_set_sensitive(explore, idle && session != nullptr);
+        }
         gtk_widget_set_sensitive(graphPanel, idle);
         gtk_widget_set_visible(heading, !aqlMode);
         gtk_widget_set_visible(aqlPanel, aqlMode);
@@ -534,12 +538,6 @@ class ArangoView : public EnginePage {
         if (!chosen.orphanCollections.empty()) graphCollections(graphContent, "Orphan vertex collections", chosen.orphanCollections);
         if (chosen.edges.empty() && chosen.orphanCollections.empty())
             gtk_box_append(GTK_BOX(graphContent), caption("No collections are declared for this graph."));
-        auto explore = gtk_button_new_with_label("Explore graph…");
-        gtk_widget_set_halign(explore, GTK_ALIGN_START);
-        gtk_widget_add_css_class(explore, "suggested-action");
-        gtk_widget_set_tooltip_text(explore, "Draw a document's neighbours, expand them by clicking, or find the shortest path between two documents");
-        g_signal_connect_swapped(explore, "clicked", G_CALLBACK(+[](ArangoView* view) { view->exploreGraph(); }), this);
-        gtk_box_prepend(GTK_BOX(graphContent), explore);
         set(heading, chosen.name + " · Named graph");
         if (session) announceObject({session->name(), chosen.name, "Graph", ""});
         controls();
@@ -849,6 +847,13 @@ public:
         gtk_box_append(GTK_BOX(details), documentPanel);
         graphContent = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
         graphPanel = scroll(graphContent, 120);
+        // The graph explorer opens from above the graph's collections (README, ArangoDB graph).
+        explore = gtk_button_new_with_label("Explore graph…");
+        gtk_widget_set_halign(explore, GTK_ALIGN_START);
+        gtk_widget_add_css_class(explore, "suggested-action");
+        gtk_widget_set_tooltip_text(explore, "Draw a document's neighbours, expand them by clicking, or find the shortest path between two documents");
+        g_signal_connect_swapped(explore, "clicked", G_CALLBACK(+[](ArangoView* view) { view->exploreGraph(); }), this);
+        gtk_box_append(GTK_BOX(details), explore);
         gtk_box_append(GTK_BOX(details), graphPanel);
 
         aqlPanel = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
