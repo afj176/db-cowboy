@@ -4,7 +4,7 @@ set -eu
 export REDISCLI_AUTH=cowboy-redis-fixture-root
 client() { redis-cli -h 127.0.0.1 -p "${DBCOWBOY_FIXTURE_REDIS_PORT:-6379}" "$@"; }
 client ACL SETUSER cowboy_reader reset on '>cowboy-redis-fixture' '~*' \
-  '+@read' '+ping' '+echo' '+select' '+info' '+client|setname' '+client|setinfo'
+  '+@read' '+ping' '+echo' '+select' '+info' '+client|setname' '+client|setinfo' '+client|list'
 client -n 3 HSET shipment:2048 state received destination 'Salt Lake City' empty ''
 printf '\377\000\011' | client -n 3 -x HSET shipment:2048 binary
 client -n 3 PEXPIRE shipment:2048 3600000

@@ -58,6 +58,7 @@ public sealed partial class MainWindow
         var nextKeyPage = Button("Next keys");
         var refresh = Button("Refresh key");
         var copyKey = Button("Copy key");
+        WrapRow? inspectorActions = null;
         var copyValue = Button("Copy value preview");
         var previousEntries = Button("Previous entries");
         var nextEntries = Button("Next entries");
@@ -107,10 +108,16 @@ public sealed partial class MainWindow
             return index >= 0 && index < entries.Count ? entries[index] : null;
         }
 
+        ServerPane server = null!;
+        Button? memoryOpen = null;
+        Action? hidePanes = null;
+
         void UpdateControls()
         {
             var key = SelectedKey();
             bool idle = redisOperation is null, connected = redisSession is not null, selected = key is not null;
+            if (server is not null) server.Open.IsEnabled = idle && connected;
+            if (memoryOpen is not null) memoryOpen.IsEnabled = idle && connected;
             address.IsEnabled = idle;
             connectRedis.Content = connected ? "Switch connection" : "Connect";
             connectRedis.IsEnabled = idle && !string.IsNullOrWhiteSpace(address.Password);
@@ -186,10 +193,10 @@ public sealed partial class MainWindow
                 (page.Limited ? " · Preview limited. Narrow the key pattern." : "");
         }
 
-        async Task Work(string message, Func<CancellationToken, Task> action)
+        async Task Work(string message, Func<CancellationToken, Task> action, int seconds = 15)
         {
             if (redisOperation is not null) return;
-            using var token = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            using var token = new CancellationTokenSource(TimeSpan.FromSeconds(seconds));
             redisOperation = token;
             notice.Text = message;
             UpdateControls();
@@ -301,6 +308,7 @@ public sealed partial class MainWindow
         });
         disconnectRedis.Click += (_, _) =>
         {
+            hidePanes?.Invoke();
             redisSession?.Dispose();
             redisSession = null;
             address.Password = "";
@@ -348,6 +356,8 @@ public sealed partial class MainWindow
         keyList.SelectionChanged += async (_, _) =>
         {
             if (changedList) return;
+            // A chosen key shows in the inspector, so the Server or Memory view steps aside.
+            if (keyList.SelectedItem is not null) hidePanes?.Invoke();
             ClearInspection();
             fieldPattern.Text = "*";
             UpdateControls();
@@ -389,10 +399,11 @@ public sealed partial class MainWindow
             keyInspector.Children.Add(Fact("Type", char.ToUpperInvariant(inspectedType[0]) + inspectedType[1..] + (lastCount is { } n ? $" · {n:N0} {(isHash ? "fields" : inspectedType == "string" ? "bytes" : "entries")}" : "")));
             keyInspector.Children.Add(Fact("Expires in", RedisWorkspace.DescribeExpiration(lastTtl)));
             keyInspector.Children.Add(Fact("Logical database", redisSession is { } live ? $"db {live.Target.Database}" : "", last: true));
-            var copyRow = new WrapRow([copyKey, refresh]) { Margin = new Thickness(0, 10, 0, 0) };
-            if (copyKey.Parent is Panel old) old.Children.Remove(copyKey);
-            if (refresh.Parent is Panel oldRefresh) oldRefresh.Children.Remove(refresh);
-            keyInspector.Children.Add(copyRow);
+            // A control can have one parent: empty the previous row before the buttons join the new one. (Parent is
+            // not reliable for the children of a custom panel once that panel has left the tree.)
+            inspectorActions?.Children.Clear();
+            inspectorActions = new WrapRow([copyKey, refresh]) { Margin = new Thickness(0, 10, 0, 0) };
+            keyInspector.Children.Add(inspectorActions);
         }
 
         // ---- Page: connection strip, key header, Fields · Key details · TTL ----
@@ -402,10 +413,45 @@ public sealed partial class MainWindow
         viewRow.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
         viewRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         viewRow.Children.Add(keyViewSwitch);
-        var hintRow = Row(commandHint);
+        server = new ServerPane(inspectorTabs, "Redis");
+        Task ReadServer() => Work("Reading server status…", async token =>
+        {
+            if (redisSession is not { } current) return;
+            var overview = await current.ServerStatus(token);
+            token.ThrowIfCancellationRequested();
+            server.Show(overview);
+            notice.Text = $"Redis server · {overview.Activity.Rows.Count:N0} active";
+        });
+        server.Open.Click += async (_, _) => await ReadServer();
+        server.RefreshRequested += async () => await ReadServer();
+        server.Activity.Inspect += InspectCell;
+        // Memory: a sample of keys measured with MEMORY USAGE, grouped by prefix (README, Redis memory).
+        var memory = new InsightPane(server.Over(), "Memory", "Show where this Redis database's memory goes",
+            "A treemap of key prefixes by memory, the biggest keys, and their encodings, from a sample of keys");
+        memoryOpen = memory.Open;
+        hidePanes = () => { memory.Hide(); server.Hide(); };
+        Task ReadMemory() => Work("Measuring keys…", async token =>
+        {
+            if (redisSession is not { } current) return;
+            var sample = await current.Memory(token);
+            token.ThrowIfCancellationRequested();
+            memory.Show(RedisMemory.Report(sample));
+            notice.Text = $"{sample.Keys.Count:N0} keys measured";
+        }, seconds: 60);
+        memory.Open.Click += async (_, _) => await ReadMemory();
+        memory.RefreshRequested += async () => await ReadMemory();
+        memory.Figure.Picked += async prefix =>
+        {
+            // A prefix lists its keys.
+            memory.Hide();
+            server.Hide();
+            keyPattern.Text = RedisMemory.Pattern(prefix);
+            await Search(RedisPageMove.First);
+        };
+        var hintRow = Row(server.Open, memory.Open, commandHint);
         Grid.SetColumn(hintRow, 1); viewRow.Children.Add(hintRow);
         details.Visibility = Visibility.Collapsed;
-        var page = EnginePage(strip, header.Root, viewRow, notice, inspectorTabs);
+        var page = EnginePage(strip, header.Root, viewRow, notice, memory.Over());
         RenderRedisInspector();
         UpdateControls();
         return page;

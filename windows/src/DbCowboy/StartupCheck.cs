@@ -50,7 +50,7 @@ internal sealed class StartupCheck
               (MongoFixtureVerified ? " MongoDB aggregation provenance verified against the local fixture." : "") +
               (RedisFixtureVerified ? " Redis paging and database switching verified against the local fixture." : "") +
               (SqliteFixtureVerified ? " SQLite paging, read-only behavior, and file integrity verified." : "") +
-              (ArangoFixtureVerified ? " ArangoDB edge navigation verified against the local fixture." : "") +
+              (ArangoFixtureVerified ? " ArangoDB edge navigation and the AQL view verified against the local fixture." : "") +
               (MySqlFixtureVerified ? " MySQL paging, read-only behavior, and statement digest controls verified." : "") +
               (MariaDbFixtureVerified ? " MariaDB paging, read-only behavior, and version comparison verified." : "") +
               (CqlFixtureEngine is { } engine ? $" {engine} paging, read cancellation, and secondary indexes verified against the local fixture." : "")
@@ -807,7 +807,8 @@ public sealed partial class MainWindow
         var connect = RequireControl<Button>(RedisRoute, control => Equals(control.Content, "Connect"));
         var nextKeys = RequireControl<Button>(RedisRoute, control => Equals(control.Content, "Next keys"));
         var backKeys = RequireControl<Button>(RedisRoute, control => Equals(control.Content, "Previous keys"));
-        var refresh = RequireControl<Button>(RedisRoute, control => Equals(control.Content, "Refresh key"));
+        // Refresh key sits in the inspector column and joins the window once a key is selected.
+        Button Refresh() => RequireControl<Button>(RedisRoute, control => Equals(control.Content, "Refresh key"));
         var scan = RequireControl<Button>(RedisRoute, control => Equals(control.Content, "Scan"));
         var notice = RequireControl<TextBlock>(RedisRoute, control => control.Name == "RedisWorkspaceNotice");
 
@@ -846,7 +847,7 @@ public sealed partial class MainWindow
         keyPattern.Text = "missing:*";
         await AwaitStartupFixture(() => previousKeys.Visibility == Visibility.Visible && previousFields.Visibility == Visibility.Visible &&
             entries.Items.Count == 4 && !nextKeys.IsEnabled, "Redis edited patterns retain prior results");
-        InvokeStartupButton(refresh, RedisRoute);
+        InvokeStartupButton(Refresh(), RedisRoute);
         await AwaitStartupFixture(() => redisOperation is null && previousFields.Visibility == Visibility.Collapsed && entries.Items.Count == 1 &&
             entries.Items[0]?.ToString()?.Contains("Salt Lake City", StringComparison.Ordinal) == true, "Redis fresh filtered hash");
         InvokeStartupButton(scan, RedisRoute);
@@ -916,7 +917,7 @@ public sealed partial class MainWindow
             throw new InvalidOperationException("SQLite startup requires absolute paths to both disposable fixture files.");
         var open = openSqlitePath ?? throw new InvalidOperationException("The SQLite file action is unavailable.");
         var schema = RequireControl<ListView>(SqliteRoute, control => AutomationProperties.GetName(control) == "SQLite tables and views");
-        var editor = RequireControl<TextBox>(SqliteRoute, control => Equals(control.Header, "SQLite query"));
+        var editor = RequireControl<SqlEditor>(SqliteRoute, control => control.Language.Name == "SQLite");
         var notice = RequireControl<TextBlock>(SqliteRoute, control => control.Name == "SqliteWorkspaceNotice");
         var output = RequireControl<ResultGrid>(SqliteRoute, control => control.InitialTitle == "SQLite workspace");
         var previous = RequireControl<Button>(SqliteRoute, control => Equals(control.Content, "Previous page"));
@@ -975,6 +976,16 @@ public sealed partial class MainWindow
         runShortcut();
         await AwaitStartupFixture(() => sqliteOperation is null && export.IsEnabled && output.Table is { Rows.Count: 0 } empty &&
             empty.Columns.Contains("marker"), "SQLite export of an empty result with columns");
+        // Recent and saved queries: the query that ran is listed first; a refused write is not; a saved one reopens.
+        ComboBox Library(string name) => RequireControl<ComboBox>(SqliteRoute, box => AutomationProperties.GetName(box) == name, name);
+        var recentQueries = Library("Recent SQLite queries").Items.OfType<EngineQuery>().ToArray();
+        if (recentQueries.FirstOrDefault()?.Text != "SELECT 1 AS marker WHERE 0" || recentQueries.Any(entry => entry.Text.StartsWith("DELETE", StringComparison.Ordinal)))
+            throw new InvalidOperationException("SQLite recent queries did not record the query that ran, or recorded a refused write.");
+        EngineHistory.Save(new EngineSavedQuery("sqlite", "Startup marker", "SELECT 2 AS saved_marker", "", DateTime.UtcNow));
+        if (EngineHistory.Saved("sqlite") is not [{ Name: "Startup marker", Text: "SELECT 2 AS saved_marker" }])
+            throw new InvalidOperationException("The SQLite saved query was not kept.");
+        EngineHistory.Delete("sqlite", "Startup marker");
+        if (EngineHistory.Saved("sqlite").Count != 0) throw new InvalidOperationException("The SQLite saved query was not deleted.");
         InvokeStartupButton(integrity, SqliteRoute);
         await AwaitStartupFixture(() => integrity.IsEnabled && !previous.IsEnabled && !next.IsEnabled &&
             output.Table is { Rows.Count: 1 } clean && Equals(clean.Rows[0][0], "ok"), "SQLite clean integrity check");
@@ -999,7 +1010,7 @@ public sealed partial class MainWindow
 
         bool mariaDB = address.Scheme == "mariadb";
         var endpoint = RequireControl<PasswordBox>(MySqlRoute, control => Equals(control.Header, "Connection URI"));
-        var editor = RequireControl<TextBox>(MySqlRoute, control => Equals(control.Header, "SQL query"));
+        var editor = RequireControl<SqlEditor>(MySqlRoute, control => control.Language.Name == "MySQL");
         var notice = RequireControl<TextBlock>(MySqlRoute, control => control.Name == "MySqlWorkspaceNotice");
         var schema = RequireControl<ListView>(MySqlRoute, control => AutomationProperties.GetName(control) == "MySQL and MariaDB tables and views");
         var connect = RequireControl<Button>(MySqlRoute, control => Equals(control.Content, "Connect"));
@@ -1170,7 +1181,7 @@ public sealed partial class MainWindow
             throw new InvalidOperationException("The CQL startup fixture must use its dedicated loopback keyspace.");
 
         var endpoint = RequireControl<PasswordBox>(CqlRoute, control => Equals(control.Header, "Connection URI"));
-        var editor = RequireControl<TextBox>(CqlRoute, control => Equals(control.Header, "CQL query"));
+        var editor = RequireControl<SqlEditor>(CqlRoute, control => control.Language.Name == "CQL");
         var notice = RequireControl<TextBlock>(CqlRoute, control => control.Name == "CqlWorkspaceNotice");
         var connect = RequireControl<Button>(CqlRoute, control => Equals(control.Content, "Connect"));
         var run = RequireControl<Button>(CqlRoute, control => Equals(control.Content, "Run"));
@@ -1181,14 +1192,14 @@ public sealed partial class MainWindow
         var output = RequireControl<ResultGrid>(CqlRoute, _ => true);
         void Invoke(Button button) => InvokeStartupButton(button, CqlRoute);
         async Task RequireSequence(string sequence, int count) =>
-            await AwaitStartupFixture(() => editor.IsEnabled && copy.IsEnabled && output.Table is { } table && table.Rows.Count == count &&
+            await AwaitStartupFixture(() => editor.Input.IsEnabled && copy.IsEnabled && output.Table is { } table && table.Rows.Count == count &&
                 Equals(table.Rows[0]["sequence"], sequence), $"CQL page starting at sequence {sequence}");
 
         const string sql = "SELECT sequence FROM shipments WHERE depot = 'western'";
         endpoint.Password = fixture;
         await AwaitStartupFixture(() => connect.IsEnabled, "CQL connection controls");
         Invoke(connect);
-        await AwaitStartupFixture(() => editor.IsEnabled && cqlSession is not null, "CQL connect");
+        await AwaitStartupFixture(() => editor.Input.IsEnabled && cqlSession is not null, "CQL connect");
         var engine = address.Scheme == "scylla" ? "ScyllaDB" : "Cassandra";
         if (cqlSession!.Engine != engine) throw new InvalidOperationException($"The CQL workspace did not identify {engine}.");
         editor.Text = sql;
@@ -1306,6 +1317,31 @@ public sealed partial class MainWindow
         await Until(() => browse.IsEnabled && documents.Items.Count == 0 && previousRead.Visibility == Visibility.Collapsed, "empty filter result");
         filter.Text = "\"received\"";
         await Until(() => previousRead.Visibility == Visibility.Visible, "editing a successful empty preview marks it as a previous read");
+
+        // AQL view: a query with a bind parameter, a refused write, and the plan.
+        Invoke(Named<Button>("AQL view"));
+        var editor = Find<SqlEditor>(control => control.Language == EditorLanguage.Aql) ?? throw new InvalidOperationException("Missing AQL editor.");
+        var parameters = Named<TextBox>("AQL bind parameters");
+        var results = Named<ListView>("AQL results");
+        var run = Named<Button>("Run AQL query");
+        var explain = Named<Button>("Explain AQL query");
+        editor.Text = "FOR s IN shipments FILTER s.state == @state RETURN s._key";
+        parameters.Text = "{\"state\": \"received\"}";
+        await Until(() => run.IsEnabled, "AQL controls");
+        Invoke(run);
+        await Until(() => run.IsEnabled && results.Items.OfType<string>().SequenceEqual(["001"]) &&
+            Named<ComboBox>("Recent AQL queries").Items.OfType<EngineQuery>().Any(entry => entry.Text == editor.Text), "AQL query with a bind parameter");
+        editor.Text = "FOR s IN shipments REMOVE s IN shipments";
+        await Until(() => run.IsEnabled, "AQL write controls");
+        Invoke(run);
+        await Until(() => run.IsEnabled && Find<TextBlock>(control => control.Text.StartsWith("This query changes data.", StringComparison.Ordinal)) is not null &&
+            results.Items.OfType<string>().SequenceEqual(["001"]), "refused AQL write");
+        editor.Text = "FOR s IN shipments FILTER s.state == 'received' RETURN s";
+        await Until(() => explain.IsEnabled, "AQL explain controls");
+        Invoke(explain);
+        await Until(() => explain.IsEnabled && Find<TextBlock>(control => control.Text == "Full collection scan") is not null, "AQL plan");
+        Invoke(Named<Button>("Documents view"));
+        await Until(() => browse.IsEnabled, "back to documents");
     }
 
     T RequireControl<T>(string route, Predicate<T> matches, string? name = null) where T : FrameworkElement =>
@@ -1314,7 +1350,8 @@ public sealed partial class MainWindow
     /// <summary>Finds a control on a route's page or, for the engines, in its object explorer in the sidebar.</summary>
     T? FindControl<T>(string route, Predicate<T> matches) where T : FrameworkElement =>
         FindVisualControl(pages[route], matches) ??
-        (engineExplorers.TryGetValue(route, out var explorer) ? FindVisualControl(explorer, matches) : null);
+        (engineExplorers.TryGetValue(route, out var explorer) ? FindVisualControl(explorer, matches) : null) ??
+        (inspectors.TryGetValue(route, out var inspector) ? FindVisualControl(inspector, matches) : null);
 
     static T? FindVisualControl<T>(DependencyObject? rootElement, Predicate<T> matches) where T : FrameworkElement
     {

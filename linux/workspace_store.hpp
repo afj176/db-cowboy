@@ -170,6 +170,16 @@ struct WindowPlacement {
     bool operator==(const WindowPlacement&) const = default;
 };
 
+// A query run against one of the non-PostgreSQL engines. The text and parameters never include a password.
+struct EngineQuery {
+    std::string engine, identity, text, parameters;
+    int64_t at = 0;  // microseconds since the epoch
+    int64_t rows = 0, milliseconds = 0;
+};
+
+// A query saved by name for one engine. Saved queries are shared by that engine's connections.
+struct EngineSavedQuery { std::string engine, name, text, parameters; int64_t at = 0; };
+
 class WorkspaceStore {
     using KeyFile = std::unique_ptr<GKeyFile, decltype(&g_key_file_free)>;
     using String = std::unique_ptr<gchar, decltype(&g_free)>;
@@ -758,6 +768,159 @@ public:
     void saveEngineConnections(const std::vector<EngineConnection>& connections) const {
         const auto text = engineConnectionsJson(connections);
         writeSettingsFile(engineConnectionsFile, text.data(), text.size());
+    }
+
+    static constexpr const char* engineSavedQueriesFile = "engine-saved-queries.json";
+
+    std::vector<EngineSavedQuery> engineSavedQueries() const {
+        gchar* contents = nullptr;
+        gsize size = 0;
+        GError* error = nullptr;
+        if (!g_file_get_contents((directory + "/" + engineSavedQueriesFile).c_str(), &contents, &size, &error)) {
+            if (g_error_matches(error, G_FILE_ERROR, G_FILE_ERROR_NOENT)) {
+                g_clear_error(&error);
+                return {};
+            }
+            fail(error);
+        }
+        String owned(contents, g_free);
+        std::unique_ptr<JsonParser, decltype(&g_object_unref)> parser(json_parser_new(), g_object_unref);
+        if (!json_parser_load_from_data(parser.get(), contents, static_cast<gssize>(size), &error)) fail(error);
+        auto root = json_parser_get_root(parser.get());
+        if (!root || !JSON_NODE_HOLDS_ARRAY(root)) throw std::runtime_error("Invalid saved engine queries file.");
+        std::vector<EngineSavedQuery> result;
+        auto list = json_node_get_array(root);
+        for (guint i = 0; i < json_array_get_length(list); ++i) {
+            auto node = json_array_get_element(list, i);
+            if (!JSON_NODE_HOLDS_OBJECT(node)) throw std::runtime_error("Invalid saved engine query.");
+            auto item = json_node_get_object(node);
+            auto text = [item](const char* name) -> std::string {
+                auto member = json_object_get_member(item, name);
+                if (!member || json_node_get_value_type(member) != G_TYPE_STRING) throw std::runtime_error("Invalid saved engine query.");
+                return json_node_get_string(member);
+            };
+            auto at = json_object_get_member(item, "at");
+            result.push_back({text("engine"), text("name"), text("text"), text("parameters"),
+                at && json_node_get_value_type(at) == G_TYPE_INT64 ? json_node_get_int(at) : 0});
+        }
+        return result;
+    }
+
+    void writeEngineSavedQueries(const std::vector<EngineSavedQuery>& list) const {
+        std::unique_ptr<JsonBuilder, decltype(&g_object_unref)> builder(json_builder_new(), g_object_unref);
+        auto b = builder.get();
+        json_builder_begin_array(b);
+        for (const auto& item : list) {
+            json_builder_begin_object(b);
+            for (const auto& [name, value] : {std::pair{"engine", &item.engine}, std::pair{"name", &item.name},
+                                              std::pair{"text", &item.text}, std::pair{"parameters", &item.parameters}}) {
+                json_builder_set_member_name(b, name);
+                json_builder_add_string_value(b, value->c_str());
+            }
+            json_builder_set_member_name(b, "at");
+            json_builder_add_int_value(b, item.at);
+            json_builder_end_object(b);
+        }
+        json_builder_end_array(b);
+        std::unique_ptr<JsonGenerator, decltype(&g_object_unref)> generator(json_generator_new(), g_object_unref);
+        std::unique_ptr<JsonNode, decltype(&json_node_unref)> root(json_builder_get_root(b), json_node_unref);
+        json_generator_set_root(generator.get(), root.get());
+        json_generator_set_pretty(generator.get(), true);
+        String text(json_generator_to_data(generator.get(), nullptr), g_free);
+        const std::string data = std::string(text.get()) + "\n";
+        writeSettingsFile(engineSavedQueriesFile, data.data(), data.size());
+    }
+
+    // Saves a query under a name, replacing one of the same name (ignoring case) for that engine.
+    void saveEngineQuery(const EngineSavedQuery& query) const {
+        auto list = engineSavedQueries();
+        std::erase_if(list, [&](const EngineSavedQuery& item) {
+            return item.engine == query.engine && g_ascii_strcasecmp(item.name.c_str(), query.name.c_str()) == 0;
+        });
+        list.push_back(query);
+        writeEngineSavedQueries(list);
+    }
+
+    void deleteEngineQuery(const std::string& engine, const std::string& name) const {
+        auto list = engineSavedQueries();
+        std::erase_if(list, [&](const EngineSavedQuery& item) { return item.engine == engine && item.name == name; });
+        writeEngineSavedQueries(list);
+    }
+
+    static constexpr const char* engineHistoryFile = "engine-history.json";
+
+    // Recent engine queries, newest first. A file that can't be read throws, so it is never replaced.
+    std::vector<EngineQuery> engineHistory() const {
+        gchar* contents = nullptr;
+        gsize size = 0;
+        GError* error = nullptr;
+        if (!g_file_get_contents((directory + "/" + engineHistoryFile).c_str(), &contents, &size, &error)) {
+            if (g_error_matches(error, G_FILE_ERROR, G_FILE_ERROR_NOENT)) {
+                g_clear_error(&error);
+                return {};
+            }
+            fail(error);
+        }
+        String owned(contents, g_free);
+        std::unique_ptr<JsonParser, decltype(&g_object_unref)> parser(json_parser_new(), g_object_unref);
+        if (!json_parser_load_from_data(parser.get(), contents, static_cast<gssize>(size), &error)) fail(error);
+        auto root = json_parser_get_root(parser.get());
+        if (!root || !JSON_NODE_HOLDS_ARRAY(root)) throw std::runtime_error("Invalid engine query history file.");
+        std::vector<EngineQuery> result;
+        auto list = json_node_get_array(root);
+        for (guint i = 0; i < json_array_get_length(list); ++i) {
+            auto node = json_array_get_element(list, i);
+            if (!JSON_NODE_HOLDS_OBJECT(node)) throw std::runtime_error("Invalid engine query history entry.");
+            auto item = json_node_get_object(node);
+            auto text = [item](const char* name) -> std::string {
+                auto member = json_object_get_member(item, name);
+                if (!member || json_node_get_value_type(member) != G_TYPE_STRING) throw std::runtime_error("Invalid engine query history entry.");
+                return json_node_get_string(member);
+            };
+            auto number = [item](const char* name) -> int64_t {
+                auto member = json_object_get_member(item, name);
+                return member && json_node_get_value_type(member) == G_TYPE_INT64 ? json_node_get_int(member) : 0;
+            };
+            result.push_back({text("engine"), text("identity"), text("text"), text("parameters"), number("at"), number("rows"), number("milliseconds")});
+        }
+        return result;
+    }
+
+    // Adds a query and keeps the 50 newest per engine and connection. Running the same text again moves it to the top.
+    std::vector<EngineQuery> addEngineQuery(const EngineQuery& query) const {
+        auto list = engineHistory();
+        std::erase_if(list, [&](const EngineQuery& item) {
+            return item.engine == query.engine && item.identity == query.identity && item.text == query.text && item.parameters == query.parameters;
+        });
+        list.insert(list.begin(), query);
+        std::map<std::string, int> counts;
+        std::erase_if(list, [&](const EngineQuery& item) { return ++counts[item.engine + '\x01' + item.identity] > 50; });
+        if (list.size() > 500) list.resize(500);
+        std::unique_ptr<JsonBuilder, decltype(&g_object_unref)> builder(json_builder_new(), g_object_unref);
+        auto b = builder.get();
+        json_builder_begin_array(b);
+        for (const auto& item : list) {
+            json_builder_begin_object(b);
+            for (const auto& [name, value] : {std::pair{"engine", &item.engine}, std::pair{"identity", &item.identity},
+                                              std::pair{"text", &item.text}, std::pair{"parameters", &item.parameters}}) {
+                json_builder_set_member_name(b, name);
+                json_builder_add_string_value(b, value->c_str());
+            }
+            for (const auto& [name, value] : {std::pair{"at", item.at}, std::pair{"rows", item.rows}, std::pair{"milliseconds", item.milliseconds}}) {
+                json_builder_set_member_name(b, name);
+                json_builder_add_int_value(b, value);
+            }
+            json_builder_end_object(b);
+        }
+        json_builder_end_array(b);
+        std::unique_ptr<JsonGenerator, decltype(&g_object_unref)> generator(json_generator_new(), g_object_unref);
+        std::unique_ptr<JsonNode, decltype(&json_node_unref)> root(json_builder_get_root(b), json_node_unref);
+        json_generator_set_root(generator.get(), root.get());
+        json_generator_set_pretty(generator.get(), true);
+        String text(json_generator_to_data(generator.get(), nullptr), g_free);
+        const std::string data = std::string(text.get()) + "\n";
+        writeSettingsFile(engineHistoryFile, data.data(), data.size());
+        return list;
     }
 
     void saveQueryLibrary(const QueryLibrary& library) const {

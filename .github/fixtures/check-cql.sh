@@ -37,6 +37,12 @@ for engine in cassandra scylla; do
         fi
         docker cp "$fixture" "$container:/tmp/cowboy-fixture.cql"
         docker exec "$container" cqlsh 127.0.0.1 -u cassandra -p cassandra -f /tmp/cowboy-fixture.cql
+        if [[ "$engine" == cassandra ]]; then
+            # The Server view lists connected clients from this virtual table (ScyllaDB has system.clients instead).
+            docker exec "$container" cqlsh 127.0.0.1 -u cassandra -p cassandra                 -e 'GRANT SELECT ON TABLE system_views.clients TO cowboy_reader'
+        fi
+        # Tracing reads back what the server recorded; ScyllaDB doesn't open system_traces to every role.
+        docker exec "$container" cqlsh 127.0.0.1 -u cassandra -p cassandra             -e 'GRANT SELECT ON KEYSPACE system_traces TO cowboy_reader'
         address=$(docker port "$container" 9042/tcp)
         [[ "$address" =~ ^127\.0\.0\.1:[0-9]+$ ]]
         export DBCOWBOY_TEST_CQL_URI="$engine://cowboy_reader:cowboy-cql-fixture@$address/cowboy_cql_fixture"

@@ -126,6 +126,15 @@ internal sealed class ArangoWorkspace
             query, bindVars = variables, batchSize = pageSize + 1, ttl = 10, memoryLimit = 32 * 1024 * 1024,
             options = new { maxRuntime = 8 }
         }, token).ConfigureAwait(false);
+        var more = await CloseCursor(response).ConfigureAwait(false);
+        var documents = response.GetProperty("result");
+        if (documents.ValueKind != JsonValueKind.Array) throw new InvalidDataException("ArangoDB returned an unexpected document set.");
+        return new Preview(documents.EnumerateArray().Take(pageSize).ToArray(), more || documents.GetArrayLength() > pageSize);
+    }
+
+    /// <summary>Closes a cursor the server is still holding open. Returns whether more results were left.</summary>
+    async Task<bool> CloseCursor(JsonElement response)
+    {
         var more = response.TryGetProperty("hasMore", out var hasMore) && hasMore.GetBoolean();
         if (more && response.TryGetProperty("id", out var identifier) && identifier.GetString() is { } cursor)
         {
@@ -133,9 +142,225 @@ internal sealed class ArangoWorkspace
             try { await Request(HttpMethod.Delete, $"_api/cursor/{Uri.EscapeDataString(cursor)}", null, cleanup.Token).ConfigureAwait(false); }
             catch (Exception ex) when (ex is HttpRequestException or JsonException or OperationCanceledException or InvalidDataException) { }
         }
-        var documents = response.GetProperty("result");
-        if (documents.ValueKind != JsonValueKind.Array) throw new InvalidDataException("ArangoDB returned an unexpected document set.");
-        return new Preview(documents.EnumerateArray().Take(pageSize).ToArray(), more || documents.GetArrayLength() > pageSize);
+        return more;
+    }
+
+    // ---- AQL ----
+
+    internal const int AqlRowLimit = 100;
+    const int aqlTextLimit = 256 * 1024;
+    /// <summary>What ArangoDB's parser reported: the collections a query names and the bind parameters it declares.</summary>
+    internal sealed record AqlCheck(IReadOnlyList<string> Collections, IReadOnlyList<string> Parameters);
+    internal sealed record AqlResult(IReadOnlyList<JsonElement> Rows, bool More, double Seconds, long ScannedFull,
+        long ScannedIndex, long Filtered, IReadOnlyList<string> Warnings);
+    /// <summary>One step of an execution plan, in the order the server runs it. Cost is the running total.</summary>
+    internal sealed record AqlStep(int Depth, string Label, string Detail, double Items, double Cost, bool FullScan);
+    internal sealed record AqlPlan(IReadOnlyList<AqlStep> Steps, IReadOnlyList<string> Rules, double Cost,
+        IReadOnlyList<string> Indexes, IReadOnlyList<string> Warnings);
+
+    static readonly HashSet<string> modifyingNodes = new(["insert", "update", "replace", "remove", "upsert"], StringComparer.Ordinal);
+
+    /// <summary>
+    /// Whether ArangoDB's syntax tree contains an operation that writes. The server parses the query, so comments,
+    /// strings and odd spacing can't hide a write the way they can from a text check.
+    /// </summary>
+    internal static bool Modifies(JsonElement nodes)
+    {
+        if (nodes.ValueKind != JsonValueKind.Array) return false;
+        foreach (var node in nodes.EnumerateArray())
+        {
+            if (node.ValueKind != JsonValueKind.Object) continue;
+            if (node.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String && modifyingNodes.Contains(type.GetString()!))
+                return true;
+            if (node.TryGetProperty("subNodes", out var children) && Modifies(children)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>Reads the bind parameters box: empty, or one JSON object.</summary>
+    internal static Dictionary<string, JsonElement> ParseBindParameters(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return [];
+        if (Encoding.UTF8.GetByteCount(text) > aqlTextLimit) throw new ArgumentException("The bind parameters are too large to send.");
+        try
+        {
+            using var json = JsonDocument.Parse(text);
+            if (json.RootElement.ValueKind != JsonValueKind.Object) throw new JsonException();
+            return json.RootElement.EnumerateObject().ToDictionary(item => item.Name, item => item.Value.Clone(), StringComparer.Ordinal);
+        }
+        catch (JsonException) { throw new ArgumentException("Enter bind parameters as one JSON object, like {\"state\": \"received\"}."); }
+    }
+
+    static string CheckText(string query)
+    {
+        if (string.IsNullOrWhiteSpace(query)) throw new ArgumentException("Enter an AQL query.");
+        if (Encoding.UTF8.GetByteCount(query) > aqlTextLimit) throw new ArgumentException("The AQL query is too large to send.");
+        return query;
+    }
+
+    /// <summary>Asks the server to parse the query and refuses one that would write.</summary>
+    public async Task<AqlCheck> CheckAql(string query, CancellationToken token)
+    {
+        var parsed = await Request(HttpMethod.Post, "_api/query", new { query = CheckText(query) }, token).ConfigureAwait(false);
+        if (!parsed.TryGetProperty("ast", out var tree) || tree.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException("ArangoDB did not return a parsed query.");
+        if (Modifies(tree))
+            throw new ArgumentException("This query changes data. DB Cowboy runs AQL read-only, so INSERT, UPDATE, REPLACE, REMOVE and UPSERT are refused.");
+        static string[] Names(JsonElement response, string member) => response.TryGetProperty(member, out var list) && list.ValueKind == JsonValueKind.Array
+            ? list.EnumerateArray().Where(item => item.ValueKind == JsonValueKind.String).Select(item => item.GetString()!).ToArray() : [];
+        return new AqlCheck(Names(parsed, "collections"), Names(parsed, "bindVars"));
+    }
+
+    /// <summary>The values for the parameters the query declares, in the form the server expects. Extra values are dropped.</summary>
+    static Dictionary<string, JsonElement> Bind(AqlCheck check, Dictionary<string, JsonElement> values)
+    {
+        if (check.Parameters.FirstOrDefault(name => !values.ContainsKey(name)) is { } missing)
+            throw new ArgumentException($"Add a value for @{missing} in the bind parameters.");
+        return check.Parameters.ToDictionary(name => name, name => values[name], StringComparer.Ordinal);
+    }
+
+    public async Task<AqlResult> RunAql(string query, string parameters, CancellationToken token)
+    {
+        var values = ParseBindParameters(parameters);
+        var check = await CheckAql(query, token).ConfigureAwait(false);
+        var response = await Request(HttpMethod.Post, "_api/cursor", new
+        {
+            query, bindVars = Bind(check, values), batchSize = AqlRowLimit + 1, ttl = 10, memoryLimit = 64 * 1024 * 1024,
+            options = new { maxRuntime = 12 }
+        }, token).ConfigureAwait(false);
+        var more = await CloseCursor(response).ConfigureAwait(false);
+        var rows = response.GetProperty("result");
+        if (rows.ValueKind != JsonValueKind.Array) throw new InvalidDataException("ArangoDB returned an unexpected result.");
+        double seconds = 0; long full = 0, index = 0, filtered = 0;
+        var warnings = new List<string>();
+        if (response.TryGetProperty("extra", out var extra) && extra.ValueKind == JsonValueKind.Object)
+        {
+            if (extra.TryGetProperty("stats", out var stats) && stats.ValueKind == JsonValueKind.Object)
+            {
+                static long Count(JsonElement stats, string name) => stats.TryGetProperty(name, out var value) && value.TryGetInt64(out var number) ? number : 0;
+                full = Count(stats, "scannedFull"); index = Count(stats, "scannedIndex"); filtered = Count(stats, "filtered");
+                if (stats.TryGetProperty("executionTime", out var time) && time.TryGetDouble(out var elapsed)) seconds = elapsed;
+            }
+            warnings.AddRange(Warnings(extra));
+        }
+        return new AqlResult(rows.EnumerateArray().Take(AqlRowLimit).ToArray(), more || rows.GetArrayLength() > AqlRowLimit,
+            seconds, full, index, filtered, warnings);
+    }
+
+    static IEnumerable<string> Warnings(JsonElement holder) =>
+        holder.TryGetProperty("warnings", out var list) && list.ValueKind == JsonValueKind.Array
+            ? list.EnumerateArray().Select(item => item.TryGetProperty("message", out var message) ? message.GetString() ?? "" : "").Where(text => text.Length > 0)
+            : [];
+
+    public async Task<AqlPlan> ExplainAql(string query, string parameters, CancellationToken token)
+    {
+        var values = ParseBindParameters(parameters);
+        var check = await CheckAql(query, token).ConfigureAwait(false);
+        var response = await Request(HttpMethod.Post, "_api/explain", new { query, bindVars = Bind(check, values) }, token).ConfigureAwait(false);
+        if (!response.TryGetProperty("plan", out var plan) || !plan.TryGetProperty("nodes", out var nodes) || nodes.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException("ArangoDB did not return an execution plan.");
+        var rules = plan.TryGetProperty("rules", out var applied) && applied.ValueKind == JsonValueKind.Array
+            ? applied.EnumerateArray().Select(rule => rule.GetString() ?? "").Where(rule => rule.Length > 0).ToArray() : [];
+        double cost = plan.TryGetProperty("estimatedCost", out var total) && total.TryGetDouble(out var value) ? value : 0;
+        var (steps, indexes) = PlanSteps(nodes);
+        return new AqlPlan(steps, rules, cost, indexes, Warnings(response).ToArray());
+    }
+
+    /// <summary>Turns ArangoDB's plan nodes into readable steps. Subqueries are indented between their start and end.</summary>
+    internal static (IReadOnlyList<AqlStep> Steps, IReadOnlyList<string> Indexes) PlanSteps(JsonElement nodes)
+    {
+        static string Text(JsonElement node, string name) => node.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString()! : "";
+        static double Number(JsonElement node, string name) => node.TryGetProperty(name, out var value) && value.TryGetDouble(out var number) ? number : 0;
+        var steps = new List<AqlStep>();
+        var indexes = new List<string>();
+        int depth = 0;
+        foreach (var node in nodes.EnumerateArray())
+        {
+            var type = Text(node, "type");
+            if (type == "SubqueryEndNode") depth = Math.Max(0, depth - 1);
+            var collection = Text(node, "collection");
+            var detail = collection;
+            var label = AqlStepLabel(type);
+            if (label.Length == 0) continue;
+            if (node.TryGetProperty("indexes", out var used) && used.ValueKind == JsonValueKind.Array)
+            {
+                var names = used.EnumerateArray().Select(index => $"{Text(index, "name")} ({Text(index, "type")})").ToArray();
+                indexes.AddRange(names.Select(name => collection.Length > 0 ? $"{collection} · {name}" : name));
+                detail = string.Join(" · ", new[] { collection, string.Join(", ", names) }.Where(part => part.Length > 0));
+            }
+            if (type == "EnumerateViewNode") detail = Text(node, "view");
+            if (type == "TraversalNode" && node.TryGetProperty("graph", out var graph))
+                detail = graph.ValueKind == JsonValueKind.String ? graph.GetString()! : graph.ValueKind == JsonValueKind.Array
+                    ? string.Join(", ", graph.EnumerateArray().Select(edge => edge.GetString())) : "";
+            if (type == "LimitNode") detail = $"offset {Number(node, "offset"):N0}, limit {Number(node, "limit"):N0}";
+            steps.Add(new AqlStep(depth, label, detail, Number(node, "estimatedNrItems"), Number(node, "estimatedCost"),
+                type == "EnumerateCollectionNode"));
+            if (type == "SubqueryStartNode") depth++;
+        }
+        return (steps, indexes.Distinct().ToArray());
+    }
+
+    /// <summary>A plain name for a plan node type. The empty name hides the node.</summary>
+    internal static string AqlStepLabel(string type) => type switch
+    {
+        "SingletonNode" => "",
+        "EnumerateCollectionNode" => "Full collection scan",
+        "IndexNode" => "Index lookup",
+        "FilterNode" => "Filter",
+        "CalculationNode" => "Calculate",
+        "SortNode" => "Sort",
+        "LimitNode" => "Limit",
+        "ReturnNode" => "Return",
+        "CollectNode" => "Collect",
+        "EnumerateListNode" => "Loop over a list",
+        "TraversalNode" => "Graph traversal",
+        "ShortestPathNode" => "Shortest path",
+        "EnumeratePathsNode" => "Find paths",
+        "EnumerateViewNode" => "Search a view",
+        "SubqueryStartNode" => "Subquery",
+        "SubqueryEndNode" => "End of subquery",
+        "JoinNode" => "Join",
+        "MaterializeNode" => "Fetch documents",
+        "NoResultsNode" => "No results",
+        "WindowNode" => "Window",
+        _ => type.EndsWith("Node", StringComparison.Ordinal) ? type[..^4] : type
+    };
+
+    /// <summary>The server's version, license and mode, and the AQL queries running now and recently slow.</summary>
+    public async Task<ServerOverview> ServerStatus(CancellationToken token)
+    {
+        var version = await Request(HttpMethod.Get, "_api/version?details=true", null, token).ConfigureAwait(false);
+        static string Text(JsonElement value, string name) => value.ValueKind == JsonValueKind.Object && value.TryGetProperty(name, out var member)
+            ? member.ValueKind == JsonValueKind.String ? member.GetString() ?? "" : member.ValueKind is JsonValueKind.Number ? member.GetRawText() : "" : "";
+        var details = version.TryGetProperty("details", out var found) ? found : default;
+        var facts = ServerFacts.Kept(
+            ("Version", Text(version, "version")),
+            ("License", Text(version, "license") switch { "enterprise" => "Enterprise", "community" => "Community", var other => other }),
+            ("Deployment", Text(details, "mode")),
+            ("Role", Text(details, "role")),
+            ("Storage engine", Text(details, "engine")),
+            ("Database", database));
+        var activity = ServerFacts.Table("Query", "State", "Seconds", "User", "Started", "AQL");
+        var notes = new List<string>();
+        foreach (var (path, label) in new[] { ("_api/query/current", "running"), ("_api/query/slow", "slow") })
+        {
+            try
+            {
+                var list = await Request(HttpMethod.Get, path, null, token).ConfigureAwait(false);
+                if (list.ValueKind != JsonValueKind.Array) continue;
+                foreach (var query in list.EnumerateArray().Take(100))
+                {
+                    var aql = Text(query, "query");
+                    activity.Rows.Add(Text(query, "id"), label == "slow" ? "Finished, slow" : Text(query, "state").OrIfEmpty("Running"),
+                        double.TryParse(Text(query, "runTime"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var time)
+                            ? time.ToString("N2", System.Globalization.CultureInfo.InvariantCulture) : "",
+                        Text(query, "user"), Text(query, "started"), aql.Length > 300 ? aql[..300] + "…" : aql);
+                }
+            }
+            catch (HttpRequestException error) { notes.Add($"The {label} query list is unavailable: {error.Message}"); }
+        }
+        notes.Insert(0, "AQL queries running now and recent slow queries in this database.");
+        return new ServerOverview(facts, activity, string.Join(" ", notes));
     }
 
     static string DisplayError(HttpStatusCode status) => status switch
@@ -144,6 +369,26 @@ internal sealed class ArangoWorkspace
         HttpStatusCode.NotFound => "The ArangoDB database or collection could not be found.",
         _ => $"ArangoDB declined the request (HTTP {(int)status})."
     };
+
+    /// <summary>
+    /// The server's own message for a query error (AQL syntax, a missing collection or bind parameter), which says
+    /// what is wrong and where. Other failures keep the generic message.
+    /// </summary>
+    static async Task<string?> QueryError(HttpResponseMessage response, CancellationToken token)
+    {
+        if (response.StatusCode is not (HttpStatusCode.BadRequest or HttpStatusCode.NotFound)) return null;
+        try
+        {
+            var body = await response.Content.ReadAsByteArrayAsync(token).ConfigureAwait(false);
+            if (body.Length > 64 * 1024) return null;
+            using var json = JsonDocument.Parse(body);
+            var root = json.RootElement;
+            if (!root.TryGetProperty("errorNum", out var code) || !code.TryGetInt32(out var number) ||
+                !root.TryGetProperty("errorMessage", out var message) || message.GetString() is not { Length: > 0 } text) return null;
+            return number is 1203 or (>= 1500 and < 1600) ? $"ArangoDB: {text}" : null;
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or InvalidOperationException) { return null; }
+    }
 
     async Task<JsonElement> Request(HttpMethod method, string path, object? body, CancellationToken token)
     {
@@ -158,7 +403,8 @@ internal sealed class ArangoWorkspace
             request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
         }
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
-        if (!response.IsSuccessStatusCode) throw new HttpRequestException(DisplayError(response.StatusCode), null, response.StatusCode);
+        if (!response.IsSuccessStatusCode)
+            throw new HttpRequestException(await QueryError(response, timeout.Token).ConfigureAwait(false) ?? DisplayError(response.StatusCode), null, response.StatusCode);
         if (response.Content.Headers.ContentLength > responseLimit) throw new InvalidDataException("The ArangoDB response exceeded the preview limit.");
         await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
         using var buffer = new MemoryStream();

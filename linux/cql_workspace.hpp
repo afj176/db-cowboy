@@ -1,6 +1,9 @@
 #pragma once
 
 #include "engine_uri.hpp"
+#include "server_overview.hpp"
+#include "cql_model.hpp"
+#include "cql_trace.hpp"
 #include "system_ca.hpp"
 
 #include "database.hpp"
@@ -164,7 +167,8 @@ class CqlWorkspace {
 public:
     struct Page { Result rows; std::string next; };
     std::string engine;
-    std::string identity() const {
+    const std::string& keyspaceName() const { return keyspace; }
+        std::string identity() const {
         return (host.find(':') != std::string::npos ? "[" + host + "]" : host) + ":" + std::to_string(port) + "/" + keyspace;
     }
 
@@ -312,6 +316,47 @@ public:
         std::ranges::sort(tables.rows);
         return {cluster, std::move(version), std::move(tables)};
     }
+    // Cluster, version, data center and node count from the system tables, and the connected clients from
+    // system_views.clients (Cassandra 4.0+) or system.clients (ScyllaDB).
+    ServerOverview serverStatus(GCancellable* cancel) const {
+        const auto session = connect(cancel);
+        const auto local = execute(session.get(), "SELECT cluster_name, release_version, data_center, rack, partitioner, cql_version FROM system.local", {}, {}, cancel);
+        const auto value = [&](size_t column) {
+            return local.rows.rows.empty() || local.rows.isNull(0, column) || column >= local.rows.rows.front().size() ? std::string{} : local.rows.rows.front()[column];
+        };
+        size_t peers = 0;
+        for (const auto* table : {"system.peers_v2", "system.peers"}) {
+            try { peers = execute(session.get(), std::string("SELECT peer FROM ") + table, {}, {}, cancel).rows.rows.size(); break; }
+            catch (const std::exception&) {}
+        }
+        auto partitioner = value(4);
+        if (const auto dot = partitioner.rfind('.'); dot != std::string::npos) partitioner = partitioner.substr(dot + 1);
+        std::string place = value(2);
+        if (!value(3).empty()) place += (place.empty() ? "" : " · ") + value(3);
+        ServerOverview overview;
+        overview.facts = ServerFacts::kept({{"Engine", engine}, {"Cluster", value(0)}, {"Version", value(1)}, {"Data center", place},
+            {"Nodes", std::to_string(peers + 1)}, {"Partitioner", partitioner}, {"CQL", value(5)}});
+        overview.activity.columns = {"Address", "User", "Driver", "Requests", "Stage", "Keyspace"};
+        overview.note = "This server has no clients table to read (it needs Cassandra 4.0 or later, or ScyllaDB).";
+        for (const auto* table : {"system_views.clients", "system.clients"}) {
+            try {
+                const auto page = execute(session.get(), std::string("SELECT address, port, username, driver_name, driver_version, request_count, connection_stage, keyspace_name FROM ") + table, {}, {}, cancel);
+                for (const auto& client : page.rows.rows) {
+                    if (client.size() < 8 || overview.activity.rows.size() >= 200) break;
+                    auto driver = client[3];
+                    if (!client[4].empty()) driver += (driver.empty() ? "" : " ") + client[4];
+                    overview.activity.rows.push_back({client[0] + ":" + client[1], client[2], driver, client[5], client[6], client[7]});
+                    overview.activity.nullColumns.push_back(std::vector<bool>(6, false));
+                }
+                overview.note = "Clients connected to this node.";
+                break;
+            } catch (const DriverFailure& error) {
+                if (error.code == CASS_ERROR_SERVER_UNAUTHORIZED) { overview.note = "This account may not read the clients table."; break; }
+            } catch (const std::exception&) {}
+        }
+        return overview;
+    }
+
     Page columns(const std::string& table, const std::string& token, GCancellable* cancel) const {
         const auto session = connect(cancel);
         return execute(session.get(), "SELECT column_name, kind, position, type, clustering_order FROM system_schema.columns WHERE keyspace_name = ? AND table_name = ?",
@@ -326,6 +371,81 @@ public:
         const auto session = connect(cancel);
         return execute(session.get(), "SELECT * FROM " + identifier(keyspace) + "." + identifier(table), {}, token, cancel);
     }
+    // The table's keys, columns and indexed columns from system_schema, for the data model card.
+    CqlModel::Model model(const std::string& table, GCancellable* cancel) const {
+        const auto session = connect(cancel);
+        CqlModel::Model result{table, {}, {}};
+        std::string token;
+        do {
+            const auto page = execute(session.get(), "SELECT column_name, kind, position, type, clustering_order FROM system_schema.columns WHERE keyspace_name = ? AND table_name = ?",
+                {keyspace, table}, token, cancel);
+            for (const auto& row : page.rows.rows) {
+                auto order = row[4];
+                for (auto& ch : order) ch = static_cast<char>(g_ascii_tolower(ch));
+                result.columns.push_back({row[0], row[1], std::atoi(row[2].c_str()), row[3], order});
+            }
+            token = page.next;
+        } while (!token.empty());
+        // Options print as {class_name: …, target: note}; the target names the indexed column.
+        const auto indexes = execute(session.get(), "SELECT options FROM system_schema.indexes WHERE keyspace_name = ? AND table_name = ?", {keyspace, table}, {}, cancel);
+        for (const auto& row : indexes.rows.rows) {
+            const auto at = row[0].find("target: ");
+            if (at == std::string::npos) continue;
+            auto end = row[0].find(", ", at);
+            if (end == std::string::npos) end = row[0].rfind('}');
+            const auto name = CqlModel::indexTarget(row[0].substr(at + 8, end - at - 8));
+            if (!result.isIndexed(name)) result.indexed.push_back(name);
+        }
+        std::ranges::sort(result.indexed);
+        return result;
+    }
+
+    // Runs one read-only query with tracing on and reads back what the server recorded in system_traces (README,
+    // Cassandra tracing), waiting briefly for the trace to be written.
+    CqlTrace::Trace trace(const std::string& source, GCancellable* cancel) const {
+        validate(source);
+        const auto session = connect(cancel);
+        execute(session.get(), "USE " + identifier(keyspace), {}, {}, cancel);
+        Handle<CassStatement, cass_statement_free> statement(cass_statement_new_n(source.data(), source.size(), 0), cass_statement_free);
+        verify(cass_statement_set_consistency(statement.get(), CASS_CONSISTENCY_LOCAL_ONE));
+        verify(cass_statement_set_paging_size(statement.get(), 100));
+        verify(cass_statement_set_tracing(statement.get(), cass_true));
+        Handle<CassFuture, cass_future_free> future(cass_session_execute(session.get(), statement.get()), cass_future_free);
+        wait(future.get(), cancel, true);
+        CassUuid id;
+        verify(cass_future_tracing_id(future.get(), &id));
+        char text[CASS_UUID_STRING_LENGTH];
+        cass_uuid_string(id, text);
+        const std::string uuid = text;
+        CqlTrace::Trace result;
+        try {
+            for (int attempt = 0; attempt < 30; ++attempt) {
+                const auto sessions = execute(session.get(), "SELECT coordinator, duration, request, started_at FROM system_traces.sessions WHERE session_id = " + uuid, {}, {}, cancel);
+                if (!sessions.rows.rows.empty() && !sessions.rows.nullColumns[0][1]) {
+                    const auto& row = sessions.rows.rows[0];
+                    result.coordinator = row[0];
+                    result.durationMicros = std::atoll(row[1].c_str());
+                    result.request = row[2];
+                    result.started = row[3];
+                    break;
+                }
+                g_usleep(150'000);
+            }
+            std::string token;
+            do {
+                const auto page = execute(session.get(), "SELECT source, thread, source_elapsed, activity FROM system_traces.events WHERE session_id = " + uuid, {}, token, cancel);
+                for (const auto& row : page.rows.rows) result.events.push_back({row[0], row[1], std::atoll(row[2].c_str()), row[3]});
+                token = page.next;
+            } while (!token.empty());
+        } catch (const DriverFailure& failure) {
+            if (failure.code == CASS_ERROR_SERVER_UNAUTHORIZED)
+                throw std::runtime_error("The query ran, but reading its trace needs SELECT on system_traces.sessions and system_traces.events for this account.");
+            throw;
+        }
+        if (result.coordinator.empty() && result.events.empty()) throw std::runtime_error("The server did not record a trace for this query.");
+        return result;
+    }
+
     Page query(const std::string& source, const std::string& token, GCancellable* cancel) const {
         validate(source);
         const auto session = connect(cancel);

@@ -1,10 +1,18 @@
 #pragma once
 
 #include "engine_page.hpp"
+#include "engine_query.hpp"
+#include "plan_steps.hpp"
+#include "server_window.hpp"
+#include "result_chart.hpp"
 #include "workspace_shortcut.hpp"
 
 #include "arango_workspace.hpp"
+#include "arango_graph.hpp"
+#include "insight_window.hpp"
+#include "sql_highlighter.hpp"
 
+#include <adwaita.h>
 #include <gtk/gtk.h>
 #include <functional>
 #include <optional>
@@ -15,7 +23,7 @@ class ArangoView : public EnginePage {
     GApplication* app;
     GtkWidget *address{}, *identity{}, *notice{}, *collections{}, *graphs{}, *documents{}, *inspector{}, *heading{};
     GtkWidget *connect{}, *disconnect{}, *refresh{}, *loadGraphs{}, *field{}, *filter{}, *browse{}, *previous{}, *next{}, *copy{}, *cancel{};
-    GtkWidget *documentPanel{}, *graphPanel{}, *graphContent{}, *edgeEndpoints{}, *previousRead{};
+    GtkWidget *documentPanel{}, *graphPanel{}, *graphContent{}, *edgeEndpoints{}, *previousRead{}, *explore{};
     std::shared_ptr<const ArangoWorkspace> session;
     std::vector<ArangoWorkspace::Collection> collectionEntries;
     std::vector<ArangoWorkspace::Graph> graphEntries;
@@ -25,6 +33,12 @@ class ArangoView : public EnginePage {
     std::string filterUsed;
     bool changing = false;
     unsigned page = 0;
+    // AQL view (README, ArangoDB): editor, bind parameters, and the last result or plan.
+    GtkWidget *views{}, *aqlPanel{}, *aqlEditor{}, *aqlParameters{}, *runAqlButton{}, *explainAqlButton{};
+    std::unique_ptr<EngineQueryLibrary> queries;
+    GtkWidget *aqlSummary{}, *aqlRows{}, *aqlJson{}, *aqlCopy{}, *resultSplit{}, *planScroll{}, *planList{};
+    bool aqlMode = false;
+    ArangoWorkspace::AqlResult aqlResult;
 
     static GtkWidget* caption(const std::string& text) {
         auto widget = gtk_label_new(text.c_str());
@@ -74,10 +88,121 @@ class ArangoView : public EnginePage {
         gtk_widget_set_sensitive(edgeEndpoints, idle);
         gtk_widget_set_visible(cancel, !idle);
         const bool hasGraph = selected(graphs) >= 0;
-        gtk_widget_set_visible(documentPanel, !hasGraph);
-        gtk_widget_set_visible(graphPanel, hasGraph);
+        gtk_widget_set_visible(documentPanel, !aqlMode && !hasGraph);
+        gtk_widget_set_visible(graphPanel, !aqlMode && hasGraph);
+        if (explore) {
+            gtk_widget_set_visible(explore, !aqlMode && hasGraph);
+            gtk_widget_set_sensitive(explore, idle && session != nullptr);
+        }
         gtk_widget_set_sensitive(graphPanel, idle);
+        gtk_widget_set_visible(heading, !aqlMode);
+        gtk_widget_set_visible(aqlPanel, aqlMode);
+        const bool written = aqlText().find_first_not_of(" \t\r\n") != std::string::npos;
+        for (auto item : {runAqlButton, explainAqlButton}) gtk_widget_set_sensitive(item, idle && live && written);
+        for (auto item : {aqlEditor, aqlParameters}) gtk_widget_set_sensitive(item, idle && live);
+        if (queries) queries->setSensitive(idle && live);
+        gtk_widget_set_sensitive(aqlCopy, idle && selected(aqlRows) >= 0);
+        gtk_widget_set_sensitive(views, live);
     }
+
+    std::string aqlText() const {
+        if (!aqlEditor) return {};
+        GtkTextIter start, end;
+        auto buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(aqlEditor));
+        gtk_text_buffer_get_bounds(buffer, &start, &end);
+        std::unique_ptr<char, decltype(&g_free)> value(gtk_text_buffer_get_text(buffer, &start, &end, false), g_free);
+        return value.get();
+    }
+
+    void setAqlText(const std::string& value) {
+        gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(aqlEditor)), value.c_str(), static_cast<int>(value.size()));
+    }
+
+    void announceAql() {
+        if (session) announceObject({session->name(), "AQL query", "Read-only", std::to_string(collectionEntries.size()) + " collections"});
+    }
+
+    void setMode(bool query) {
+        aqlMode = query;
+        selectSegment(views, query ? 1 : 0);
+        if (query) announceAql();
+        else if (const auto index = selected(collections); index >= 0 && session) {
+            const auto& entry = collectionEntries.at(index);
+            announceObject({session->name(), entry.name, entry.edge ? "Edge collection" : "Collection",
+                std::to_string(preview.documents.size()) + " documents · page " + std::to_string(page + 1)});
+        } else announceObject({});
+        controls();
+        if (query) gtk_widget_grab_focus(aqlEditor);
+    }
+
+    void showAqlRow() {
+        const auto index = selected(aqlRows);
+        gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(aqlJson)),
+            index >= 0 && static_cast<size_t>(index) < aqlResult.rows.size() ? aqlResult.rows[index].json.c_str() : "", -1);
+        controls();
+    }
+
+    void showPlan(const ArangoWorkspace::AqlPlan& plan) {
+        while (auto child = gtk_widget_get_first_child(planList)) gtk_box_remove(GTK_BOX(planList), child);
+        std::vector<PlanStep> steps;
+        for (const auto& step : plan.steps) steps.push_back({step.depth, step.label, step.detail, step.items, step.cost, step.fullScan, ""});
+        auto join = [](const std::vector<std::string>& items) {
+            std::string text;
+            for (const auto& item : items) text += (text.empty() ? "" : ", ") + item;
+            return text;
+        };
+        std::unique_ptr<char, decltype(&g_free)> total(g_strdup_printf("Estimated cost %.1f", plan.cost), g_free);
+        std::vector<std::string> facts{total.get(), plan.indexes.empty() ? "No index is used." : "Indexes used: " + join(plan.indexes),
+                                       plan.rules.empty() ? "No optimizer rules applied." : "Optimizer rules: " + join(plan.rules)};
+        for (const auto& warning : plan.warnings) facts.push_back("Warning: " + warning);
+        gtk_box_append(GTK_BOX(planList), PlanSteps::widget(steps, facts, "items"));
+        gtk_widget_set_visible(resultSplit, false);
+        gtk_widget_set_visible(planScroll, true);
+    }
+
+    void runAql(bool explain) {
+        if (!session) return;
+        const auto query = aqlText(), parameters = text(aqlParameters);
+        if (explain) {
+            auto plan = std::make_shared<ArangoWorkspace::AqlPlan>();
+            work("Explaining the AQL query…", [plan, current = session, query, parameters](GCancellable* cancel) {
+                *plan = current->explainAql(query, parameters, cancel);
+            }, [this, plan] {
+                showPlan(*plan);
+                std::unique_ptr<char, decltype(&g_free)> summary(g_strdup_printf("Plan with %zu steps · estimated cost %.1f%s",
+                    plan->steps.size(), plan->cost,
+                    std::ranges::any_of(plan->steps, &ArangoWorkspace::AqlStep::fullScan) ? " · includes a full collection scan" : ""), g_free);
+                set(aqlSummary, summary.get());
+                set(notice, "Plan ready.");
+            });
+            return;
+        }
+        auto result = std::make_shared<ArangoWorkspace::AqlResult>();
+        const auto started = g_get_monotonic_time();
+        work("Running the AQL query…", [result, current = session, query, parameters](GCancellable* cancel) {
+            *result = current->runAql(query, parameters, cancel);
+        }, [this, result, query, parameters, started] {
+            aqlResult = std::move(*result);
+            clear(aqlRows);
+            for (const auto& row : aqlResult.rows) gtk_list_box_append(GTK_LIST_BOX(aqlRows), caption(row.title));
+            gtk_widget_set_visible(resultSplit, true);
+            gtk_widget_set_visible(planScroll, false);
+            if (!aqlResult.rows.empty())
+                gtk_list_box_select_row(GTK_LIST_BOX(aqlRows), gtk_list_box_get_row_at_index(GTK_LIST_BOX(aqlRows), 0));
+            else showAqlRow();
+            const auto scanned = aqlResult.scannedFull + aqlResult.scannedIndex;
+            std::unique_ptr<char, decltype(&g_free)> timing(g_strdup_printf("%.1f", aqlResult.seconds * 1000), g_free);
+            std::string summary = (aqlResult.rows.empty() ? "No results" : std::to_string(aqlResult.rows.size()) + " results") +
+                (aqlResult.more ? " · showing the first " + std::to_string(ArangoWorkspace::aqlRowLimit) : "") +
+                " · " + timing.get() + " ms on the server · " + std::to_string(scanned) + " documents scanned" +
+                (aqlResult.scannedFull > 0 ? " (" + std::to_string(aqlResult.scannedFull) + " by full scan)" : "");
+            for (const auto& warning : aqlResult.warnings) summary += " · Warning: " + warning;
+            set(aqlSummary, summary);
+            set(notice, "Query finished.");
+            if (queries) queries->record(query, parameters, aqlResult.rows.size(), (g_get_monotonic_time() - started) / 1000);
+        });
+    }
+
 
     void work(const char* message, std::function<void(GCancellable*)> perform, std::function<void()> show) {
         if (operation) return;
@@ -132,6 +257,10 @@ class ArangoView : public EnginePage {
         changing = true;
         clear(collections);
         collectionEntries = std::move(data);
+        if (queries) {
+            queries->catalog.clear();
+            for (const auto& item : collectionEntries) queries->catalog.push_back({item.name, item.name, item.edge ? "Edge collection" : "Collection"});
+        }
         for (const auto& item : collectionEntries)
             gtk_list_box_append(GTK_LIST_BOX(collections), caption(item.name + (item.edge ? " · Edges" : " · Documents")));
         changing = false;
@@ -154,7 +283,14 @@ class ArangoView : public EnginePage {
             clear(graphs);
             graphEntries.clear();
             showCollections(std::move(result->entries));
+            if (aqlText().empty()) {
+                const auto starter = std::ranges::find(collectionEntries, false, &ArangoWorkspace::Collection::edge);
+                if (starter != collectionEntries.end())
+                    setAqlText("FOR doc IN " + starter->name + "\n  SORT doc._key\n  LIMIT 20\n  RETURN doc");
+            }
+            if (queries) queries->connect(session->name());
             announceConnected(endpoint, session->name());
+            if (aqlMode) announceAql();
         });
     }
 
@@ -200,6 +336,7 @@ class ArangoView : public EnginePage {
 
     void openCollection(GtkListBoxRow* row) {
         if (changing || operation) return;
+        if (row && aqlMode) setMode(false);
         if (!row) {
             clearPreview();
             controls();
@@ -287,6 +424,96 @@ class ArangoView : public EnginePage {
         }
     }
 
+    // The graph explorer (README, ArangoDB graph): a window with a start document, depth, direction and an optional
+    // path target; a click on a document draws its neighbours.
+    struct Exploration {
+        ArangoGraph graph;
+        bool fresh = true;
+        std::string from;
+        std::vector<std::string> firstCollections;
+        GtkWidget *start{}, *depth{}, *direction{}, *target{};
+    };
+
+    void exploreGraph() {
+        const auto index = selected(graphs);
+        if (!session || index < 0) return;
+        const auto& chosen = graphEntries.at(static_cast<size_t>(index));
+        auto exploration = std::make_shared<Exploration>();
+        exploration->graph.graph = chosen.name;
+        for (const auto& edge : chosen.edges) for (const auto& name : edge.from) exploration->firstCollections.push_back(name);
+        for (const auto& name : chosen.orphanCollections) exploration->firstCollections.push_back(name);
+        auto tools = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        auto entry = [&](const char* placeholder, const char* name) {
+            auto widget = gtk_entry_new();
+            gtk_entry_set_placeholder_text(GTK_ENTRY(widget), placeholder);
+            gtk_accessible_update_property(GTK_ACCESSIBLE(widget), GTK_ACCESSIBLE_PROPERTY_LABEL, name, -1);
+            gtk_widget_set_hexpand(widget, true);
+            gtk_box_append(GTK_BOX(tools), widget);
+            return widget;
+        };
+        exploration->start = entry("Start document, e.g. collection/key", "Start document");
+        static const char* depths[] = {"1 step", "2 steps", "3 steps", nullptr};
+        static const char* ways[] = {"Any direction", "Outbound", "Inbound", nullptr};
+        exploration->depth = gtk_drop_down_new_from_strings(depths);
+        exploration->direction = gtk_drop_down_new_from_strings(ways);
+        gtk_box_append(GTK_BOX(tools), exploration->depth);
+        gtk_box_append(GTK_BOX(tools), exploration->direction);
+        exploration->target = entry("Shortest path to (optional)", "Shortest path to");
+        auto draw = gtk_button_new_with_label("Draw");
+        gtk_widget_add_css_class(draw, "suggested-action");
+        gtk_box_append(GTK_BOX(tools), draw);
+        auto read = [](const std::shared_ptr<Exploration>& state) {
+            // Runs on the worker thread; the main thread set the request before the read started.
+            const auto& graph = state->graph;
+            std::pair<std::string, std::string> request;
+            if (state->fresh && !graph.target.empty()) request = ArangoGraph::shortestPath(graph.graph, state->from, graph.target);
+            else request = ArangoGraph::traversal(graph.graph, state->from, state->fresh ? graph.depth : 1, state->fresh ? graph.direction : "ANY");
+            return request;
+        };
+        auto state = InsightWindow::open(window, "ArangoDB graph", chosen.name + " · explore from a document",
+            [current = session, exploration, read](GCancellable* cancel) {
+                std::lock_guard guard(exploration->graph.lock);
+                auto& graph = exploration->graph;
+                if (exploration->fresh && exploration->from.empty()) {
+                    // Start from the first document of the graph's first vertex collection.
+                    for (const auto& name : exploration->firstCollections) {
+                        const auto first = current->runAql("FOR d IN @@source LIMIT 1 RETURN d._id", "{\"@source\": \"" + name + "\"}", cancel);
+                        if (!first.rows.empty()) { exploration->from = first.rows[0].json; break; }
+                    }
+                    if (exploration->from.size() > 1 && exploration->from.front() == '"') exploration->from = exploration->from.substr(1, exploration->from.size() - 2);
+                    graph.start = exploration->from;
+                }
+                const auto [query, parameters] = read(exploration);
+                const auto result = current->runAql(query, parameters, cancel);
+                if (exploration->fresh) graph.clear();
+                for (const auto& row : result.rows) graph.merge(row.json, exploration->fresh);
+                if (!exploration->fresh) graph.select(exploration->from);
+                return graph.report();
+            },
+            [exploration](const std::shared_ptr<InsightWindow::State>& window, const std::string& id) {
+                if (window->pending) return;
+                exploration->fresh = false;
+                exploration->from = id;
+                InsightWindow::read(window);
+            }, tools, 470);
+        auto held = new std::weak_ptr<InsightWindow::State>(state);
+        g_object_set_data_full(G_OBJECT(draw), "insight", held, +[](gpointer data) { delete static_cast<std::weak_ptr<InsightWindow::State>*>(data); });
+        g_object_set_data(G_OBJECT(draw), "exploration", exploration.get());
+        g_signal_connect(draw, "clicked", G_CALLBACK(+[](GtkButton* button, gpointer) {
+            auto window = static_cast<std::weak_ptr<InsightWindow::State>*>(g_object_get_data(G_OBJECT(button), "insight"))->lock();
+            auto exploration = static_cast<Exploration*>(g_object_get_data(G_OBJECT(button), "exploration"));
+            if (!window || window->pending) return;
+            auto& graph = exploration->graph;
+            graph.start = gtk_editable_get_text(GTK_EDITABLE(exploration->start));
+            graph.depth = static_cast<int>(gtk_drop_down_get_selected(GTK_DROP_DOWN(exploration->depth))) + 1;
+            graph.direction = ArangoGraph::directions[std::min<guint>(gtk_drop_down_get_selected(GTK_DROP_DOWN(exploration->direction)), 2)];
+            graph.target = gtk_editable_get_text(GTK_EDITABLE(exploration->target));
+            exploration->fresh = true;
+            exploration->from = graph.start;
+            InsightWindow::read(window);
+        }), nullptr);
+    }
+
     void graph() {
         if (changing) return;
         while (auto child = gtk_widget_get_first_child(graphContent)) gtk_box_remove(GTK_BOX(graphContent), child);
@@ -298,6 +525,7 @@ class ArangoView : public EnginePage {
         changing = true;
         gtk_list_box_unselect_all(GTK_LIST_BOX(collections));
         changing = false;
+        if (aqlMode) setMode(false);
         clearPreview();
         const auto& chosen = graphEntries.at(selected(graphs));
         for (const auto& edge : chosen.edges) {
@@ -420,6 +648,23 @@ public:
         if (!click(browse) || !preview.documents.empty() || gtk_widget_get_visible(previousRead)) return false;
         gtk_editable_set_text(GTK_EDITABLE(filter), R"("received")");
         const bool emptyMarked = gtk_widget_get_visible(previousRead);
+
+        // AQL view: a query with a bind parameter, a refused write, and the plan.
+        g_signal_emit_by_name(gtk_widget_get_last_child(views), "clicked");
+        if (!aqlMode || !gtk_widget_get_visible(aqlPanel) || gtk_widget_get_visible(documentPanel)) return false;
+        setAqlText("FOR s IN shipments FILTER s.state == @state RETURN s._key");
+        gtk_editable_set_text(GTK_EDITABLE(aqlParameters), R"({"state": "received"})");
+        if (!click(runAqlButton) || aqlResult.rows.size() != 1 || aqlResult.rows.front().title != "001" ||
+            !queries || queries->recent().empty() || queries->recent().front().text != aqlText()) return false;
+        setAqlText("FOR s IN shipments REMOVE s IN shipments");
+        if (!click(runAqlButton) || !g_str_has_prefix(gtk_label_get_text(GTK_LABEL(notice)), "This query changes data.") ||
+            aqlResult.rows.size() != 1) return false;
+        setAqlText("FOR s IN shipments FILTER s.state == 'received' RETURN s");
+        gtk_editable_set_text(GTK_EDITABLE(aqlParameters), "");
+        if (!click(explainAqlButton) || !gtk_widget_get_visible(planScroll) ||
+            !g_str_has_suffix(gtk_label_get_text(GTK_LABEL(aqlSummary)), "includes a full collection scan")) return false;
+        g_signal_emit_by_name(gtk_widget_get_first_child(views), "clicked");
+        if (aqlMode || !gtk_widget_get_visible(documentPanel)) return false;
         g_signal_emit_by_name(disconnect, "clicked");
         return emptyMarked && !gtk_widget_get_visible(previousRead);
     }
@@ -461,6 +706,12 @@ public:
             view->showCollections({});
             set(view->identity, "Disconnected");
             set(view->notice, "Enter an ArangoDB connection URI.");
+            view->aqlResult = {};
+            clear(view->aqlRows);
+            view->showAqlRow();
+            if (view->queries) view->queries->connect("");
+            view->aqlMode = false;
+            selectSegment(view->views, 0);
             view->announceDisconnected();
             view->controls();
         }));
@@ -491,6 +742,14 @@ public:
             }, [view, result] { view->showCollections(std::move(*result)); });
         }));
         gtk_widget_add_css_class(refresh, "flat");
+        auto serverButton = gtk_button_new_with_label("Server status");
+        gtk_widget_add_css_class(serverButton, "flat");
+        gtk_widget_set_tooltip_text(serverButton, "Version, uptime, connections and what is running on the server now");
+        gtk_box_append(GTK_BOX(explorer), serverButton);
+        g_signal_connect_swapped(serverButton, "clicked", G_CALLBACK(+[](ArangoView* view) {
+            if (!view->session) return;
+            ServerWindow::open(GTK_WINDOW(view->window), "ArangoDB", [current = view->session](GCancellable* cancel) { return current->serverStatus(cancel); });
+        }), this);
         gtk_box_append(GTK_BOX(explorer), capsLabel("Graphs"));
         graphs = gtk_list_box_new();
         gtk_widget_add_css_class(graphs, "object-list");
@@ -524,6 +783,10 @@ public:
         // Content: the filter row, documents, the selected document; or a named graph.
         auto details = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
         gtk_widget_add_css_class(details, "engine-content");
+        views = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+        button(views, "Documents", G_CALLBACK(+[](ArangoView* view) { view->setMode(false); }));
+        button(views, "AQL", G_CALLBACK(+[](ArangoView* view) { view->setMode(true); }));
+        gtk_box_append(GTK_BOX(details), toolbarRow(segmented(views), {}));
         heading = caption("Documents");
         gtk_widget_add_css_class(heading, "fact-caption");
         gtk_box_append(GTK_BOX(details), heading);
@@ -584,7 +847,86 @@ public:
         gtk_box_append(GTK_BOX(details), documentPanel);
         graphContent = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
         graphPanel = scroll(graphContent, 120);
+        // The graph explorer opens from above the graph's collections (README, ArangoDB graph).
+        explore = gtk_button_new_with_label("Explore graph…");
+        gtk_widget_set_halign(explore, GTK_ALIGN_START);
+        gtk_widget_add_css_class(explore, "suggested-action");
+        gtk_widget_set_tooltip_text(explore, "Draw a document's neighbours, expand them by clicking, or find the shortest path between two documents");
+        g_signal_connect_swapped(explore, "clicked", G_CALLBACK(+[](ArangoView* view) { view->exploreGraph(); }), this);
+        gtk_box_append(GTK_BOX(details), explore);
         gtk_box_append(GTK_BOX(details), graphPanel);
+
+        aqlPanel = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+        gtk_widget_set_vexpand(aqlPanel, true);
+        auto aqlCaption = caption("AQL query · read-only, checked by ArangoDB before it runs");
+        gtk_widget_add_css_class(aqlCaption, "fact-caption");
+        gtk_box_append(GTK_BOX(aqlPanel), aqlCaption);
+        aqlEditor = gtk_text_view_new();
+        gtk_text_view_set_monospace(GTK_TEXT_VIEW(aqlEditor), true);
+        gtk_widget_add_css_class(aqlEditor, "sql-editor");
+        gtk_accessible_update_property(GTK_ACCESSIBLE(aqlEditor), GTK_ACCESSIBLE_PROPERTY_LABEL, "AQL query", -1);
+        auto editorScroll = gtk_scrolled_window_new();
+        gtk_widget_add_css_class(editorScroll, "editor-frame");
+        gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(editorScroll), 130);
+        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(editorScroll), aqlEditor);
+        gtk_box_append(GTK_BOX(aqlPanel), editorScroll);
+        aqlParameters = gtk_entry_new();
+        gtk_entry_set_placeholder_text(GTK_ENTRY(aqlParameters), R"(Bind parameters (JSON), like {"state": "received"})");
+        gtk_widget_add_css_class(aqlParameters, "mono");
+        gtk_accessible_update_property(GTK_ACCESSIBLE(aqlParameters), GTK_ACCESSIBLE_PROPERTY_LABEL, "AQL bind parameters", -1);
+        gtk_box_append(GTK_BOX(aqlPanel), aqlParameters);
+        auto aqlTools = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        runAqlButton = button(aqlTools, "Run", G_CALLBACK(+[](ArangoView* view) { view->runAql(false); }));
+        gtk_widget_add_css_class(runAqlButton, "suggested-action");
+        explainAqlButton = button(aqlTools, "Explain", G_CALLBACK(+[](ArangoView* view) { view->runAql(true); }));
+        queries = std::make_unique<EngineQueryLibrary>(connectionLibrary(), "arango", aqlEditor, QueryLanguage::aql,
+            [this] { if (gtk_widget_is_sensitive(runAqlButton)) runAql(false); }, aqlParameters);
+        queries->report = [this](const std::string& message) { set(notice, message); };
+        gtk_box_append(GTK_BOX(aqlTools), queries->widget());
+        gtk_box_append(GTK_BOX(aqlPanel), aqlTools);
+        aqlSummary = caption("Run a query to see its results here. ArangoDB checks each query, and one that would change data is refused.");
+        gtk_label_set_wrap(GTK_LABEL(aqlSummary), true);
+        gtk_label_set_ellipsize(GTK_LABEL(aqlSummary), PANGO_ELLIPSIZE_NONE);
+        gtk_widget_add_css_class(aqlSummary, "note");
+        gtk_box_append(GTK_BOX(aqlPanel), aqlSummary);
+        resultSplit = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+        gtk_widget_add_css_class(resultSplit, "card-table");
+        gtk_widget_set_vexpand(resultSplit, true);
+        aqlRows = gtk_list_box_new();
+        gtk_widget_add_css_class(aqlRows, "document-list");
+        gtk_accessible_update_property(GTK_ACCESSIBLE(aqlRows), GTK_ACCESSIBLE_PROPERTY_LABEL, "AQL results", -1);
+        auto rowScroll = scroll(aqlRows, 120);
+        gtk_widget_set_size_request(rowScroll, 300, -1);
+        gtk_widget_add_css_class(rowScroll, "document-column");
+        gtk_box_append(GTK_BOX(resultSplit), rowScroll);
+        auto rowDetail = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+        gtk_widget_set_hexpand(rowDetail, true);
+        aqlJson = gtk_text_view_new();
+        gtk_text_view_set_editable(GTK_TEXT_VIEW(aqlJson), false);
+        gtk_text_view_set_monospace(GTK_TEXT_VIEW(aqlJson), true);
+        gtk_widget_add_css_class(aqlJson, "field-tree");
+        gtk_box_append(GTK_BOX(rowDetail), scroll(aqlJson, 180));
+        aqlCopy = button(rowDetail, "Copy JSON", G_CALLBACK(+[](ArangoView* view) {
+            const auto index = selected(view->aqlRows);
+            if (index < 0) return;
+            gdk_clipboard_set_text(gtk_widget_get_clipboard(GTK_WIDGET(view->window)), view->aqlResult.rows.at(index).json.c_str());
+            set(view->notice, "Result copied.");
+        }));
+        gtk_widget_add_css_class(aqlCopy, "tool");
+        gtk_widget_set_halign(aqlCopy, GTK_ALIGN_START);
+        gtk_box_append(GTK_BOX(resultSplit), rowDetail);
+        gtk_box_append(GTK_BOX(aqlPanel), resultSplit);
+        planList = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+        gtk_widget_add_css_class(planList, "engine-content");
+        planScroll = scroll(planList, 160);
+        gtk_widget_add_css_class(planScroll, "card-table");
+        gtk_widget_set_visible(planScroll, false);
+        gtk_box_append(GTK_BOX(aqlPanel), planScroll);
+        gtk_box_append(GTK_BOX(details), aqlPanel);
+        g_signal_connect_swapped(gtk_text_view_get_buffer(GTK_TEXT_VIEW(aqlEditor)), "changed",
+            G_CALLBACK(+[](ArangoView* view) { view->controls(); }), this);
+        g_signal_connect_swapped(aqlRows, "row-selected", G_CALLBACK(+[](ArangoView* view) { view->showAqlRow(); }), this);
+
         auto layout = details;
         for (auto entry : {address, field, filter})
             g_signal_connect_swapped(entry, "changed", G_CALLBACK(+[](ArangoView* view) { view->controls(); }), this);

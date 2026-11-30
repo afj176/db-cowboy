@@ -281,6 +281,114 @@ struct CqlWorkspace: Sendable {
         }
     }
 
+    /// Cluster, version, data center and node count from the system tables, and the connected clients from
+    /// system_views.clients (Cassandra 4.0+) or system.clients (ScyllaDB).
+    func serverStatus() throws -> ServerOverview {
+        try connect { session in
+            let local = try Self.execute(session, "SELECT cluster_name, release_version, data_center, rack, partitioner, cql_version FROM system.local")
+            let row = local.rows.rows.first ?? []
+            func value(_ index: Int) -> String { row.count > index && !local.rows.isNull(row: 0, column: index) ? row[index] : "" }
+            var peers = 0
+            for table in ["system.peers_v2", "system.peers"] {
+                if let page = try? Self.execute(session, "SELECT peer FROM \(table)") { peers = page.rows.rows.count; break }
+            }
+            let facts = ServerFacts.kept([
+                ("Engine", engine), ("Cluster", value(0)), ("Version", value(1)),
+                ("Data center", [value(2), value(3)].filter { !$0.isEmpty }.joined(separator: " · ")),
+                ("Nodes", "\(peers + 1)"),
+                ("Partitioner", value(4).split(separator: ".").last.map(String.init) ?? ""), ("CQL", value(5))
+            ])
+            var activity = QueryResult(columns: ["Address", "User", "Driver", "Requests", "Stage", "Keyspace"])
+            var note = "This server has no clients table to read (it needs Cassandra 4.0 or later, or ScyllaDB)."
+            for table in ["system_views.clients", "system.clients"] {
+                do {
+                    let page = try Self.execute(session, "SELECT address, port, username, driver_name, driver_version, request_count, connection_stage, keyspace_name FROM \(table)")
+                    activity.rows = page.rows.rows.prefix(200).map { client in
+                        ["\(client[0]):\(client[1])", client[2], [client[3], client[4]].filter { !$0.isEmpty }.joined(separator: " "),
+                         client[5], client[6], client[7]]
+                    }
+                    note = "Clients connected to this node."
+                    break
+                } catch let failure as DriverFailure where failure.code == CASS_ERROR_SERVER_UNAUTHORIZED {
+                    note = "This account may not read the clients table."
+                    break
+                } catch {
+                    continue
+                }
+            }
+            return ServerOverview(facts: facts, activity: activity, note: note)
+        }
+    }
+
+    var keyspaceName: String { keyspace }
+
+    /// The table's keys, columns and indexed columns from system_schema, for the data model card.
+    func model(_ table: String) throws -> CqlModel.Model {
+        try connect { session in
+            var model = CqlModel.Model(table: table, columns: [], indexed: [])
+            var token: Data?
+            repeat {
+                let page = try Self.execute(session, "SELECT column_name, kind, position, type, clustering_order FROM system_schema.columns WHERE keyspace_name = ? AND table_name = ?",
+                                            bindings: [keyspace, table], token: token)
+                model.columns += page.rows.rows.map { CqlModel.Column(name: $0[0], kind: $0[1], position: Int($0[2]) ?? 0, type: $0[3], order: $0[4].lowercased()) }
+                token = page.next
+            } while token != nil
+            // Options print as {class_name: …, target: note}; the target names the indexed column.
+            for row in try Self.execute(session, "SELECT options FROM system_schema.indexes WHERE keyspace_name = ? AND table_name = ?", bindings: [keyspace, table]).rows.rows {
+                guard let at = row[0].range(of: "target: ") else { continue }
+                let rest = row[0][at.upperBound...]
+                let end = rest.range(of: ", ")?.lowerBound ?? rest.lastIndex(of: "}") ?? rest.endIndex
+                let name = CqlModel.indexTarget(String(rest[..<end]))
+                if !model.indexed.contains(name) { model.indexed.append(name) }
+            }
+            model.indexed.sort()
+            return model
+        }
+    }
+
+    /// Runs one read-only query with tracing on and reads back what the server recorded in system_traces (README,
+    /// Cassandra tracing), waiting briefly for the trace to be written.
+    func trace(_ source: String) throws -> CqlTrace.Trace {
+        try Self.validate(source)
+        return try connect { session in
+            _ = try Self.execute(session, "USE \(identifier(keyspace))")
+            guard let statement = cass_statement_new_n(source, source.utf8.count, 0) else { throw Failure("Unable to initialize the CQL statement.") }
+            defer { cass_statement_free(statement) }
+            try Self.require(cass_statement_set_paging_size(statement, 100))
+            try Self.require(cass_statement_set_consistency(statement, CASS_CONSISTENCY_LOCAL_ONE))
+            try Self.require(cass_statement_set_tracing(statement, cass_true))
+            guard let pending = cass_session_execute(session, statement) else { throw Failure("Unable to execute CQL.") }
+            defer { cass_future_free(pending) }
+            try Self.wait(pending, statement: true)
+            var id = CassUuid()
+            try Self.require(cass_future_tracing_id(pending, &id))
+            var text = [CChar](repeating: 0, count: Int(CASS_UUID_STRING_LENGTH))
+            cass_uuid_string(id, &text)
+            let uuid = String(cString: text)
+            var trace = CqlTrace.Trace(coordinator: "", durationMicros: 0, request: "", started: "", events: [])
+            do {
+                for _ in 0..<30 {
+                    let sessions = try Self.execute(session, "SELECT coordinator, duration, request, started_at FROM system_traces.sessions WHERE session_id = \(uuid)")
+                    if let row = sessions.rows.rows.first, !sessions.rows.isNull(row: 0, column: 1) {
+                        trace.coordinator = row[0]; trace.durationMicros = Int64(row[1]) ?? 0; trace.request = row[2]; trace.started = row[3]
+                        break
+                    }
+                    Thread.sleep(forTimeInterval: 0.15)
+                }
+                var token: Data?
+                repeat {
+                    let page = try Self.execute(session, "SELECT source, thread, source_elapsed, activity FROM system_traces.events WHERE session_id = \(uuid)", token: token)
+                    trace.events += page.rows.rows.map { CqlTrace.Event(source: $0[0], thread: $0[1], elapsed: Int64($0[2]) ?? 0, activity: $0[3]) }
+                    token = page.next
+                } while token != nil
+            } catch let failure as DriverFailure where failure.code == CASS_ERROR_SERVER_UNAUTHORIZED {
+                throw Failure("The query ran, but reading its trace needs SELECT on system_traces.sessions and system_traces.events for this account.")
+            }
+            guard !trace.coordinator.isEmpty || !trace.events.isEmpty else { throw Failure("The server did not record a trace for this query.") }
+            return trace
+        }
+    }
+
     func read(_ mode: Mode, source: String, token: Data? = nil) throws -> Page {
         if mode == .query { try Self.validate(source) }
         return try connect { session in
@@ -355,6 +463,42 @@ struct CqlWorkspace: Sendable {
         try validate("/* fixture */ SELECT * FROM shipments WHERE note = 'a;''b'; -- trailing")
         for query in ["DELETE FROM shipments", "SELECT * FROM shipments; TRUNCATE shipments", "SELECT 'unclosed"]
             where (try? validate(query)) != nil { throw Failure("The CQL guard accepted a prohibited statement.") }
+        // The WHERE check: what Cassandra would refuse, explained before the query is sent.
+        func key(_ name: String, _ kind: String, _ position: Int, _ order: String = "none") -> CqlModel.Column {
+            CqlModel.Column(name: name, kind: kind, position: position, type: "int", order: order)
+        }
+        let composite = CqlModel.Model(table: "legs", columns: [key("a", "partition_key", 0), key("b", "partition_key", 1), key("c1", "clustering", 0, "asc"),
+                                                                key("c2", "clustering", 1, "desc"), key("s", "static", -1), key("note", "regular", -1),
+                                                                key("tagged", "regular", -1)], indexed: ["tagged"])
+        for (query, expected) in [
+            ("SELECT * FROM legs WHERE a = 1 AND b = 2", ""), ("SELECT * FROM fleet.legs WHERE a = 1 AND b IN (2, 3) AND c1 = 1 AND c2 > 3", ""),
+            ("SELECT * FROM legs", ""), ("SELECT * FROM legs WHERE token(a, b) > 0", ""), ("SELECT * FROM legs WHERE note = 'x' ALLOW FILTERING", ""),
+            ("SELECT * FROM legs WHERE tagged = 1", ""), ("SELECT * FROM other WHERE note = 1", ""), ("SELECT * FROM legs WHERE (c1, c2) > (1, 2)", ""),
+            ("SELECT * FROM legs WHERE a = 1", "partition key needs every column: b"),
+            (#"SELECT * FROM "legs" WHERE a = 1 AND b = 2 AND c2 = 3"#, "has to be restricted before c2"),
+            ("SELECT * FROM legs WHERE a = 1 AND b = 2 AND c1 > 1 AND c2 = 3", "After a range on c1"),
+            ("SELECT * FROM legs WHERE c1 = 1", "Without the partition key"),
+            ("select * from LEGS where A = 1 and B = 2 and NOTE = 'where c1 = 1' -- and c2 = 2", "note isn't part of the primary key")
+        ] {
+            let problem = CqlModel.check(composite, query)
+            guard expected.isEmpty ? problem.isEmpty : problem.contains(expected) else { throw Failure("The CQL WHERE check was wrong for \(query): \(problem)") }
+        }
+        guard CqlModel.indexTarget("values(tags)") == "tags", CqlModel.indexTarget(#""Note""#) == "Note",
+              CqlModel.target(#"SELECT x FROM "Fleet".legs"#) == ("Fleet", "legs"),
+              CqlModel.partitionQuery(composite) == "SELECT * FROM legs WHERE a = ? AND b = ?",
+              CqlModel.report(composite, defaultTtl: 60, graceSeconds: 0).sections[0].table.rows.count >= 8 else {
+            throw Failure("CQL index targets, query targets or the data model card were wrong.")
+        }
+        let traced = CqlTrace.report(CqlTrace.Trace(coordinator: "10.0.0.1", durationMicros: 1200, request: "Execute CQL3 query", started: "now", events: [
+            .init(source: "10.0.0.1", thread: "Native-1", elapsed: 10, activity: "Parsing"),
+            .init(source: "10.0.0.2", thread: "Read-1", elapsed: 300, activity: "Read 3 live rows and 412 tombstone cells"),
+            .init(source: "10.0.0.2", thread: "Read-1", elapsed: 500, activity: "Merged data from memtables and 2 sstables"),
+            .init(source: "10.0.0.1", thread: "Native-1", elapsed: 900, activity: "Sending response")]))
+        guard traced.facts.contains(where: { $0.name == "Tombstones read" && $0.value == "412" }),
+              traced.facts.contains(where: { $0.name == "SSTables merged" && $0.value == "2" }),
+              traced.figure?.marks.contains(where: { $0.role == "accent" }) == true, traced.sections[0].table.rows.count == 4 else {
+            throw Failure("The CQL trace report was wrong.")
+        }
         guard let address = ProcessInfo.processInfo.environment["DBCOWBOY_TEST_CQL_URI"] else {
             print("CQL read-only statement guard passed.")
             return
@@ -396,6 +540,16 @@ struct CqlWorkspace: Sendable {
                 throw Failure("ScyllaDB version visibility was reported incorrectly.")
             }
         }
-        print("\(session.engine) table discovery, key metadata, paging, and typed values passed.")
+        // The data model of the fixture table, and a traced read of one partition.
+        let shape = try session.model("shipments")
+        guard shape.partition.map(\.name) == ["depot"], shape.clustering.count == 1, shape.clustering[0].order == "asc",
+              shape.regular.map(\.name) == ["note", "packet", "tags"], shape.indexed == ["note"],
+              CqlModel.check(shape, "SELECT * FROM shipments WHERE sequence = 3").contains("Without the partition key"),
+              CqlModel.check(shape, "SELECT * FROM shipments WHERE note = 'Shipment 3'").isEmpty else {
+            throw Failure("The CQL data model was read wrongly.")
+        }
+        let liveTrace = try session.trace("SELECT * FROM shipments WHERE depot = 'western' LIMIT 5")
+        guard !liveTrace.events.isEmpty, liveTrace.durationMicros > 0, CqlTrace.report(liveTrace).figure != nil else { throw Failure("The CQL trace was empty.") }
+        print("\(session.engine) table discovery, key metadata, paging, typed values, data model and tracing passed.")
     }
 }

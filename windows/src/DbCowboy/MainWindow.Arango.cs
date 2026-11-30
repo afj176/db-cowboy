@@ -62,12 +62,60 @@ public sealed partial class MainWindow
         var documentsPanel = EnginePage(filterRow, previousRead, Surface(browser, 0, 12));
         var graphPanel = Stack();
         var graphSection = new ContentControl { Content = graphPanel, HorizontalContentAlignment = HorizontalAlignment.Stretch };
+        // ---- AQL view: editor, bind parameters, results or plan ----
+        var documentsView = new Button { Content = "Documents" };
+        var aqlView = new Button { Content = "AQL" };
+        ServerPane server = null!;
+        AutomationProperties.SetName(documentsView, "Documents view");
+        AutomationProperties.SetName(aqlView, "AQL view");
+        var views = SegmentedButtons(0, documentsView, aqlView);
+        var aql = new EngineQueryEditor(ArangoRoute, EditorLanguage.Aql, "AQL query", height: 180);
+        var editor = aql.Editor;
+        var bindParameters = new TextBox
+        {
+            Header = "Bind parameters (JSON)", PlaceholderText = "{\"state\": \"received\"}", FontFamily = Trail.Mono, FontSize = 12.5,
+            AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 34, MaxHeight = 120
+        };
+        AutomationProperties.SetName(bindParameters, "AQL bind parameters");
+        var runAql = Button("Run", accent: true);
+        var explainAql = Button("Explain");
+        runAql.Name = "ArangoRunAql"; explainAql.Name = "ArangoExplainAql";
+        AutomationProperties.SetName(runAql, "Run AQL query");
+        AutomationProperties.SetName(explainAql, "Explain AQL query");
+        var results = new ListView { SelectionMode = ListViewSelectionMode.Single, ItemContainerStyle = documents.ItemContainerStyle };
+        AutomationProperties.SetName(results, "AQL results");
+        var resultJson = new TextBox
+        {
+            Header = "JSON inspector", IsReadOnly = true, FontFamily = Trail.Mono, FontSize = 12.5,
+            TextWrapping = TextWrapping.Wrap, AcceptsReturn = true, MinHeight = 220
+        };
+        var copyResult = Button("Copy JSON");
+        var resultSummary = Muted("Run a query to see its results here. Queries are checked by ArangoDB and refused if they would change data.", 12.5);
+        resultSummary.TextWrapping = TextWrapping.Wrap;
+        var planView = new PlanStepsView { Visibility = Visibility.Collapsed };
+        var resultList = Themed(new Border { Child = results, Width = 300, BorderThickness = new Thickness(0, 0, 1, 0) }, (b, dark) => b.BorderBrush = HighContrast ? SystemText() : BrandUi.LineBrush(dark));
+        var resultDetail = new ScrollViewer { Content = Stack(resultJson, copyResult), Padding = new Thickness(16, 12, 16, 12), VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        var resultBrowser = new Grid();
+        resultBrowser.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        resultBrowser.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        resultBrowser.Children.Add(resultList);
+        Grid.SetColumn(resultDetail, 1); resultBrowser.Children.Add(resultDetail);
+        var resultArea = new Grid();
+        resultArea.Children.Add(resultBrowser);
+        resultArea.Children.Add(planView);
+        var aqlPanel = EnginePage(Surface(Stack(editor, bindParameters, CommandRow([runAql, explainAql], [aql.Library])), 14), resultSummary, Surface(resultArea, 0, 12));
+        aqlPanel.Visibility = Visibility.Collapsed;
+        IReadOnlyList<JsonElement> aqlRows = [];
+        bool aqlMode = false;
+
         IReadOnlyList<JsonElement> visible = [];
         string? activeField = null;
         string activeFilter = "";
         int page = 0;
         bool more = false, changing = false;
 
+        Button? explorerOpen = null;
+        Action? hideExplorer = null;
         void UpdateControls()
         {
             bool idle = arangoOperation is null, connected = arangoSession is not null;
@@ -86,11 +134,24 @@ public sealed partial class MainWindow
             edgeSection.IsEnabled = idle;
             edgeSection.Visibility = edgeEndpoints.Children.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
             cancel.Visibility = idle ? Visibility.Collapsed : Visibility.Visible;
-            graphSection.Visibility = graph ? Visibility.Visible : Visibility.Collapsed;
+            graphSection.Visibility = !aqlMode && graph ? Visibility.Visible : Visibility.Collapsed;
+            if (explorerOpen is not null) explorerOpen.IsEnabled = idle && graph;
             graphSection.IsEnabled = idle;
-            documentsPanel.Visibility = graph ? Visibility.Collapsed : Visibility.Visible;
+            documentsPanel.Visibility = aqlMode || graph ? Visibility.Collapsed : Visibility.Visible;
+            aqlPanel.Visibility = aqlMode ? Visibility.Visible : Visibility.Collapsed;
+            bool written = !string.IsNullOrWhiteSpace(editor.Text);
+            runAql.IsEnabled = explainAql.IsEnabled = idle && connected && written;
+            aql.IsEnabled = bindParameters.IsEnabled = idle && connected;
+            if (server is not null) server.Open.IsEnabled = idle && connected;
+            copyResult.IsEnabled = idle && results.SelectedIndex >= 0;
             var chosen = collections.SelectedItem as ArangoWorkspace.Collection;
             var chosenGraph = graphs.SelectedItem as ArangoWorkspace.Graph;
+            if (aqlMode)
+            {
+                header.Set(arangoSession?.Identity ?? "", "AQL query", "Read-only", connected ? $"{collections.Items.Count:N0} collections" : "Not connected", tone: Tone.Good);
+                RefreshShell();
+                return;
+            }
             header.Set(arangoSession?.Identity ?? "", chosenGraph?.Name ?? chosen?.Name ?? "ArangoDB",
                 chosenGraph is not null ? "Graph" : chosen is null ? null : chosen.Edge ? "Edge collection" : "Collection",
                 chosenGraph is not null ? $"{chosenGraph.Edges.Count:N0} edge definitions" : chosen is null ? (connected ? statusLine.Text : "Not connected") : heading.Text.Replace("Documents · ", ""), tone: Tone.Good);
@@ -228,6 +289,7 @@ public sealed partial class MainWindow
 
         void ShowGraph()
         {
+            hideExplorer?.Invoke();
             graphPanel.Children.Clear();
             if (graphs.SelectedItem is not ArangoWorkspace.Graph graph)
             {
@@ -265,7 +327,100 @@ public sealed partial class MainWindow
             UpdateControls();
         }
 
+        void ShowMode(bool query)
+        {
+            server?.Hide();
+            hideExplorer?.Invoke();
+            aqlMode = query;
+            if (views.Tag is Action<int> select) select(query ? 1 : 0);
+            UpdateControls();
+            if (query) editor.Input.Focus(FocusState.Programmatic);
+        }
+
+        void LoadRecent() => aql.Connect(arangoSession?.Identity);
+
+        void SetCatalog(IReadOnlyList<ArangoWorkspace.Collection> items, IReadOnlyList<ArangoWorkspace.Graph>? named = null) =>
+            editor.Catalog = items.Select(item => new Completion(item.Name, item.Name, item.Edge ? "Edge collection" : "Collection"))
+                .Concat((named ?? []).Select(graph => new Completion(graph.Name, $"'{graph.Name}'", "Graph"))).ToList();
+
+        static string Describe(JsonElement item, int index) => item.ValueKind switch
+        {
+            JsonValueKind.Object when item.TryGetProperty("_id", out var id) && id.ValueKind == JsonValueKind.String => id.GetString()!,
+            JsonValueKind.Object => $"Object {index + 1} · {item.EnumerateObject().Count():N0} fields",
+            JsonValueKind.Array => $"Array {index + 1} · {item.GetArrayLength():N0} items",
+            JsonValueKind.String => item.GetString() is { } text && text.Length > 60 ? text[..60] + "…" : item.GetString() ?? "",
+            _ => item.GetRawText()
+        };
+
+        void ShowPlan(ArangoWorkspace.AqlPlan plan)
+        {
+            planView.Show(plan.Steps.Select(step => new PlanStep(step.Depth, step.Label, step.Detail, step.Items, step.Cost, step.FullScan)).ToArray(),
+                new[] { $"Estimated cost {plan.Cost:N1}",
+                        plan.Indexes.Count == 0 ? "No index is used." : "Indexes used: " + string.Join(", ", plan.Indexes),
+                        plan.Rules.Count == 0 ? "No optimizer rules applied." : "Optimizer rules: " + string.Join(", ", plan.Rules) }
+                    .Concat(plan.Warnings.Select(warning => "Warning: " + warning)), "items");
+            resultBrowser.Visibility = Visibility.Collapsed;
+            planView.Visibility = Visibility.Visible;
+        }
+
+        Task RunQuery(bool explain) => Work(explain ? "Explaining the AQL query…" : "Running the AQL query…", async token =>
+        {
+            if (arangoSession is not { } session) return;
+            var text = editor.Text;
+            var parameters = bindParameters.Text;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            if (explain)
+            {
+                var plan = await session.ExplainAql(text, parameters, token);
+                token.ThrowIfCancellationRequested();
+                ShowPlan(plan);
+                resultSummary.Text = $"Plan with {plan.Steps.Count:N0} steps · estimated cost {plan.Cost:N1}" +
+                    (plan.Steps.Any(step => step.FullScan) ? " · includes a full collection scan" : "");
+                statusLine.Text = "Plan ready.";
+                return;
+            }
+            var result = await session.RunAql(text, parameters, token);
+            token.ThrowIfCancellationRequested();
+            aqlRows = result.Rows;
+            resultBrowser.Visibility = Visibility.Visible;
+            planView.Visibility = Visibility.Collapsed;
+            resultJson.Text = "";
+            results.ItemsSource = aqlRows.Select(Describe).ToArray();
+            results.SelectedIndex = aqlRows.Count == 0 ? -1 : 0;
+            var scanned = result.ScannedFull + result.ScannedIndex;
+            resultSummary.Text = (aqlRows.Count == 0 ? "No results" : $"{aqlRows.Count:N0} results") +
+                (result.More ? $" · showing the first {ArangoWorkspace.AqlRowLimit:N0}" : "") +
+                $" · {result.Seconds * 1000:N1} ms on the server · {scanned:N0} documents scanned" +
+                (result.ScannedFull > 0 ? $" ({result.ScannedFull:N0} by full scan)" : "") +
+                string.Concat(result.Warnings.Select(warning => " · Warning: " + warning));
+            statusLine.Text = "Query finished.";
+            aql.Record(text, parameters, aqlRows.Count, clock.ElapsedMilliseconds);
+        });
+
         address.PasswordChanged += (_, _) => UpdateControls();
+        documentsView.Click += (_, _) => ShowMode(false);
+        aqlView.Click += (_, _) => ShowMode(true);
+        aql.Changed += UpdateControls;
+        aql.Report = message => statusLine.Text = message;
+        aql.CurrentParameters = () => bindParameters.Text.Trim();
+        aql.Opened += parameters => bindParameters.Text = parameters;
+        aql.RunRequested += async () => { if (runAql.IsEnabled) await RunQuery(false); };
+        runAql.Click += async (_, _) => await RunQuery(false);
+        explainAql.Click += async (_, _) => await RunQuery(true);
+        results.SelectionChanged += (_, _) =>
+        {
+            var index = results.SelectedIndex;
+            resultJson.Text = index >= 0 && index < aqlRows.Count
+                ? JsonSerializer.Serialize(aqlRows[index], new JsonSerializerOptions { WriteIndented = true }) : "";
+            UpdateControls();
+        };
+        copyResult.Click += (_, _) =>
+        {
+            var data = new Windows.ApplicationModel.DataTransfer.DataPackage();
+            data.SetText(resultJson.Text);
+            SafeClipboard.Set(data);
+            statusLine.Text = "Result copied.";
+        };
         field.TextChanged += (_, _) => UpdateControls();
         filter.TextChanged += (_, _) => UpdateControls();
         SavedConnectionBar saved = null!;
@@ -287,17 +442,28 @@ public sealed partial class MainWindow
             identity.Text = session.Identity;
             graphs.ItemsSource = null;
             SetCollections(items);
+            SetCatalog(items);
+            if (string.IsNullOrWhiteSpace(editor.Text) && items.FirstOrDefault(item => !item.Edge) is { } starter)
+                editor.Text = $"FOR doc IN {starter.Name}\r  SORT doc._key\r  LIMIT 20\r  RETURN doc";
+            LoadRecent();
             saved.Connected(full);
             RefreshShell();
         });
         disconnect.Click += (_, _) =>
         {
             arangoSession = null;
+            server.Hide();
             address.Password = "";
             SetCollections([]);
             graphs.ItemsSource = null;
             identity.Text = "Disconnected";
             statusLine.Text = "Enter an ArangoDB connection URI.";
+            editor.Catalog = [];
+            results.ItemsSource = null;
+            aqlRows = [];
+            resultJson.Text = "";
+            planView.Show([], []);
+            LoadRecent();
             saved.Disconnected();
             RefreshShell();
             UpdateControls();
@@ -313,11 +479,13 @@ public sealed partial class MainWindow
             var selected = (graphs.SelectedItem as ArangoWorkspace.Graph)?.Name;
             graphs.ItemsSource = items;
             graphs.SelectedItem = items.FirstOrDefault(item => item.Name == selected);
+            SetCatalog(collections.Items.OfType<ArangoWorkspace.Collection>().ToArray(), items);
             statusLine.Text = $"{items.Count:N0} named graphs";
         });
         collections.SelectionChanged += async (_, _) =>
         {
             if (changing) return;
+            if (collections.SelectedItem is not null && aqlMode) ShowMode(false);
             if (collections.SelectedItem is ArangoWorkspace.Collection target) await OpenCollection(target);
             else
             {
@@ -329,6 +497,7 @@ public sealed partial class MainWindow
         {
             if (graphs.SelectedItem is ArangoWorkspace.Graph)
             {
+                if (aqlMode) ShowMode(false);
                 changing = true;
                 collections.SelectedIndex = -1;
                 changing = false;
@@ -375,7 +544,72 @@ public sealed partial class MainWindow
         var body = new Grid();
         body.Children.Add(documentsPanel);
         body.Children.Add(new ScrollViewer { Content = graphSection, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
-        var layout = EnginePage(strip, header.Root, statusLine, body);
+        body.Children.Add(aqlPanel);
+        server = new ServerPane(body, "ArangoDB");
+        Task ReadServer() => Work("Reading server status…", async token =>
+        {
+            if (arangoSession is not { } current) return;
+            var overview = await current.ServerStatus(token);
+            token.ThrowIfCancellationRequested();
+            server.Show(overview);
+            statusLine.Text = $"ArangoDB server · {overview.Activity.Rows.Count:N0} active";
+        });
+        server.Open.Click += async (_, _) => await ReadServer();
+        server.RefreshRequested += async () => await ReadServer();
+        server.Activity.Inspect += InspectCell;
+
+        // The graph explorer (README, ArangoDB graph): a start document, depth, direction or a path target.
+        var startDocument = new TextBox { Header = "Start document", PlaceholderText = "collection/key", MinWidth = 220 };
+        var depth = new ComboBox { Header = "Depth", ItemsSource = new[] { "1", "2", "3" }, SelectedIndex = 0 };
+        var direction = new ComboBox { Header = "Direction", ItemsSource = new[] { "Any", "Outbound", "Inbound" }, SelectedIndex = 0 };
+        var pathTarget = new TextBox { Header = "Shortest path to (optional)", PlaceholderText = "collection/key", MinWidth = 220 };
+        var draw = Button("Draw", accent: true);
+        draw.VerticalAlignment = VerticalAlignment.Bottom;
+        AutomationProperties.SetName(draw, "Draw the graph from the start document");
+        var explorer = new InsightPane(server.Over(), "Explore", "Explore this named graph from a document",
+            "Draw a document's neighbours, expand them by clicking, or find the shortest path between two documents",
+            Row(startDocument, depth, direction, pathTarget, draw), figureHeight: 470);
+        var explored = new ArangoGraph();
+        async Task Traverse(string from, bool fresh, CancellationToken token)
+        {
+            if (arangoSession is not { } current) return;
+            var (query, parameters) = fresh && explored.Target.Length > 0
+                ? ArangoGraph.ShortestPath(explored.Graph, from, explored.Target)
+                : ArangoGraph.Traversal(explored.Graph, from, fresh ? explored.Depth : 1, fresh ? explored.Direction : "ANY");
+            var result = await current.RunAql(query, parameters, token);
+            token.ThrowIfCancellationRequested();
+            if (fresh) explored.Clear();
+            foreach (var row in result.Rows) explored.Merge(row, fresh);
+            if (!fresh) explored.Select(from);
+            explorer.Show(explored.Report());
+            statusLine.Text = $"{explored.Nodes.Count:N0} documents and {explored.Edges.Count:N0} edges drawn";
+        }
+        Task Explore() => Work("Drawing the graph…", async token =>
+        {
+            if (arangoSession is not { } current || graphs.SelectedItem is not ArangoWorkspace.Graph graph) return;
+            if (string.IsNullOrWhiteSpace(startDocument.Text))
+            {
+                // Start from the first document of the graph's first vertex collection.
+                var first = graph.Edges.SelectMany(e => e.From).Concat(graph.OrphanCollections)
+                    .Select(name => collections.Items.OfType<ArangoWorkspace.Collection>().FirstOrDefault(c => c.Name == name)).FirstOrDefault(c => c is not null);
+                if (first is null) return;
+                var preview = await current.Browse(first, 0, null, token);
+                if (preview.Documents.FirstOrDefault() is { } document && document.TryGetProperty("_id", out var id)) startDocument.Text = id.GetString() ?? "";
+            }
+            explored.Graph = graph.Name;
+            explored.Start = startDocument.Text.Trim();
+            explored.Depth = depth.SelectedIndex + 1;
+            explored.Direction = ArangoGraph.Directions[Math.Max(0, direction.SelectedIndex)];
+            explored.Target = pathTarget.Text.Trim();
+            await Traverse(explored.Start, true, token);
+        });
+        explorerOpen = explorer.Open;
+        hideExplorer = explorer.Hide;
+        explorer.Open.Click += async (_, _) => await Explore();
+        draw.Click += async (_, _) => await Explore();
+        explorer.RefreshRequested += async () => await Explore();
+        explorer.Figure.Picked += async id => await Work("Drawing neighbours…", token => Traverse(id, false, token));
+        var layout = EnginePage(strip, header.Root, CommandRow([views], [explorer.Open, server.Open]), statusLine, explorer.Over());
         UpdateControls();
         return layout;
     }

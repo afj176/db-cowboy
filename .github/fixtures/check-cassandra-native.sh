@@ -79,5 +79,6 @@ if [[ ! -s "$directory/log/system.log" || ! -d "$directory/system-data" ]]; then
     exit 1
 fi
 admin -f "$fixture"
+admin -e "GRANT SELECT ON KEYSPACE system_traces TO cowboy_reader"
 export DBCOWBOY_TEST_CQL_URI='cassandra://cowboy_reader:cowboy-cql-fixture@127.0.0.1:55497/cowboy_cql_fixture'
 "$@"

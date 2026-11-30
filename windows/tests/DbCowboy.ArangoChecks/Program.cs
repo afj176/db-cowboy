@@ -40,9 +40,77 @@ foreach (var (full, saved, secret) in new[]
         $"A saved ArangoDB address must drop only the password: {address}");
 }
 
+// AQL: writes are found in ArangoDB's syntax tree, at any depth.
+static JsonElement Json(string text) { using var document = JsonDocument.Parse(text); return document.RootElement.Clone(); }
+Require(!ArangoWorkspace.Modifies(Json("""[{"type":"root","subNodes":[{"type":"for","subNodes":[{"type":"collection","name":"shipments"}]},{"type":"return","subNodes":[]}]}]""")) &&
+    ArangoWorkspace.Modifies(Json("""[{"type":"root","subNodes":[{"type":"let","subNodes":[{"type":"subquery","subNodes":[{"type":"remove","subNodes":[]}]}]}]}]""")) &&
+    ArangoWorkspace.Modifies(Json("""[{"type":"root","subNodes":[{"type":"upsert"}]}]""")),
+    "AQL writes were not found in the parsed query.");
+Require(ArangoWorkspace.ParseBindParameters(" ").Count == 0 &&
+    ArangoWorkspace.ParseBindParameters("""{"state":"received","@coll":"shipments"}""")["@coll"].GetString() == "shipments",
+    "AQL bind parameters were not read.");
+foreach (var text in new[] { "[1]", "\"text\"", "{" })
+{
+    try { ArangoWorkspace.ParseBindParameters(text); throw new InvalidOperationException("Invalid AQL bind parameters were accepted."); }
+    catch (ArgumentException) { }
+}
+var (planSteps, planIndexes) = ArangoWorkspace.PlanSteps(Json("""
+    [{"type":"SingletonNode","estimatedCost":1,"estimatedNrItems":1},
+     {"type":"EnumerateCollectionNode","collection":"shipments","estimatedCost":55,"estimatedNrItems":53},
+     {"type":"SubqueryStartNode","estimatedCost":56,"estimatedNrItems":53},
+     {"type":"IndexNode","collection":"routes","indexes":[{"name":"edge","type":"edge"}],"estimatedCost":90,"estimatedNrItems":60},
+     {"type":"SubqueryEndNode","estimatedCost":91,"estimatedNrItems":53},
+     {"type":"LimitNode","offset":0,"limit":20,"estimatedCost":92,"estimatedNrItems":20},
+     {"type":"ReturnNode","estimatedCost":112,"estimatedNrItems":20}]
+    """));
+Require(planSteps.Count == 6 && planSteps[0] is { Label: "Full collection scan", FullScan: true, Detail: "shipments", Depth: 0 } &&
+    planSteps[2] is { Label: "Index lookup", Depth: 1, Detail: "routes · edge (edge)" } && planSteps[3] is { Label: "End of subquery", Depth: 0 } &&
+    planSteps[4].Detail == "offset 0, limit 20" && planIndexes is ["routes · edge (edge)"],
+    "AQL plan steps were not read in order with subqueries indented.");
+var aqlTokens = AqlLanguage.Tokens("FOR d IN @@coll /* x */ FILTER d.`a b` == 'it''s' // note\nRETURN d");
+Require(aqlTokens.Count(token => token.Kind == SqlTokenKind.Keyword) == 4 && aqlTokens.Count(token => token.Kind == SqlTokenKind.Comment) == 2 &&
+    aqlTokens.Any(token => token is { Kind: SqlTokenKind.Identifier, Value: "@@coll" }) &&
+    aqlTokens.Any(token => token is { Kind: SqlTokenKind.Identifier, Value: "`a b`" }),
+    "AQL tokens were not recognised.");
+var catalog = new[] { new Completion("shipments", "shipments", "Collection") };
+Require(AqlLanguage.CompleteAt("FOR d IN sh", 11, catalog) is { Items: [{ Label: "shipments" }, ..] } &&
+    AqlLanguage.CompleteAt("FOR d IN x RETURN d.sh", 22, catalog) is { Items.Count: 0 } &&
+    AqlLanguage.CompleteAt("RETURN 'sh", 10, catalog) is null &&
+    AqlLanguage.CompleteAt("RETURN LENG", 11, catalog) is { Items: [{ Insert: "LENGTH(" }] },
+    "AQL completion offered the wrong words.");
+
+// The other engines' dialects: MySQL backticks and # comments, SQLite brackets, CQL $$ strings and // comments.
+static string Kinds(SqlDialect dialect, string text) =>
+    string.Join(" ", dialect.Tokens(text).Where(t => t.Kind != SqlTokenKind.Symbol).Select(t => t.Kind.ToString()[0]));
+Require(Kinds(SqlDialect.MySql, "SELECT `a b`, 'it\\'s' # note\nFROM t") == "K I S C K W" &&
+    Kinds(SqlDialect.Sqlite, "SELECT [a b], \"c\" -- x\nFROM t") == "K I I C K W" &&
+    Kinds(SqlDialect.Cql, "SELECT $$x$$ FROM t // y\nWHERE k = 1") == "K S K W C K W N",
+    "Engine SQL dialects were not tokenized by their own rules.");
+var tables = new List<Completion> { new("shipments", "shipments", "Table"), SqlDialect.Column("shipments", "state", "state") };
+Require(SqlDialect.MySql.CompleteAt("SELECT * FROM sh", 16, tables) is { Items: [{ Label: "shipments" }, ..] } &&
+    SqlDialect.MySql.CompleteAt("SELECT shipments.st", 19, tables) is { Items: [{ Label: "state" }] } &&
+    SqlDialect.Cql.CompleteAt("SELECT * FROM t WHERE x = 'sh", 29, tables) is null,
+    "Engine SQL completion offered the wrong words.");
+
 if (uri is null)
 {
     Require(args.Contains("--parser-only"), "Set DBCOWBOY_TEST_ARANGO_URI or pass --parser-only.");
+    // The graph explorer: merging traversal results, dangling edges, and a layout that is the same every time and stays in bounds.
+    var sample = new ArangoGraph { Graph = "g", Start = "a/1" };
+    using (var hops = System.Text.Json.JsonDocument.Parse("""
+        {"start":{"id":"a/1","label":"one","doc":{"_id":"a/1","name":"one","n":1}},
+         "hops":[{"v":{"id":"b/2","label":"two","doc":{"_id":"b/2"}},"e":{"id":"e/1","from":"a/1","to":"b/2"}},
+                 {"v":null,"e":{"id":"e/2","from":"a/1","to":"b/gone"}},
+                 {"v":{"id":"b/3","label":"three","doc":{"_id":"b/3"}},"e":{"id":"e/3","from":"b/3","to":"a/1"}}]}
+        """)) sample.Merge(hops.RootElement);
+    var sampleReport = sample.Report();
+    var placed = Figures.GraphLayout([new("a/1", "one", 0, true), new("b/2", "two", 1), new("b/3", "three", 1)], [new("a/1", "b/2", ""), new("b/3", "a/1", "")]);
+    var placedAgain = Figures.GraphLayout([new("a/1", "one", 0, true), new("b/2", "two", 1), new("b/3", "three", 1)], [new("a/1", "b/2", ""), new("b/3", "a/1", "")]);
+    if (sample.Nodes.Count != 3 || sample.Edges.Count != 2 || sample.Selected != "a/1" || !sample.Missing.SequenceEqual(["b/gone"]) ||
+        sampleReport.Sections[0].Table.Rows.Count != 3 || !sampleReport.Figure!.Marks.Any(mark => mark.Role == "ring" && mark.Key == "a/1") ||
+        placed["a/1"] != (.5, .5) || !placed.All(pair => placedAgain[pair.Key] == pair.Value && pair.Value.X is >= 0 and <= 1 && pair.Value.Y is >= 0 and <= 1) ||
+        placed["b/2"] == placed["b/3"])
+        throw new InvalidOperationException("The ArangoDB graph explorer merged or placed documents wrongly.");
     Console.WriteLine("ArangoDB URI, transport and filter checks passed.");
     return;
 }
@@ -80,3 +148,58 @@ var unavailable = await session.Browse(collections.Single(item => item.Name == m
     ArangoWorkspace.ParseFilter("_id", missing.FilterValue), cancellation.Token);
 Require(unavailable.Documents.Count == 0 && !unavailable.More, "A missing vertex matched another document.");
 Console.WriteLine("ArangoDB discovery, bounded documents, typed filters, named graphs and edge previews passed.");
+
+// AQL against the server: its parser decides what writes, and nothing that writes is sent to run.
+var parsedQuery = await session.CheckAql("FOR s IN shipments FILTER s.state == @state RETURN s", cancellation.Token);
+Require(parsedQuery.Collections is ["shipments"] && parsedQuery.Parameters is ["state"], "ArangoDB did not report the query's collections and parameters.");
+foreach (var write in new[] { "FOR s IN shipments UPDATE s WITH { seen: true } IN shipments",
+    "LET gone = (FOR s IN shipments REMOVE s IN shipments RETURN 1) RETURN gone",
+    "/* RETURN 1 */ INSERT { _key: 'x' } INTO shipments",
+    "UPSERT { _key: '001' } INSERT { _key: '001' } UPDATE {} IN shipments" })
+{
+    try { await session.RunAql(write, "", cancellation.Token); throw new InvalidOperationException($"A writing AQL query was sent: {write}"); }
+    catch (ArgumentException error) when (error.Message.Contains("changes data")) { }
+}
+try { await session.RunAql("FOR s IN shipments RETRN s", "", cancellation.Token); throw new InvalidOperationException("An AQL syntax error was accepted."); }
+catch (HttpRequestException error) when (error.Message.Contains("RETRN") && error.Message.Contains("1:")) { }
+try { await session.RunAql("FOR s IN shipments FILTER s.state == @state RETURN s", "", cancellation.Token); throw new InvalidOperationException("A missing bind parameter was sent."); }
+catch (ArgumentException error) when (error.Message.Contains("@state")) { }
+var received = await session.RunAql("FOR s IN shipments FILTER s.state == @state RETURN s._key",
+    """{"state":"received","unused":1}""", cancellation.Token);
+Require(received.Rows is [{ ValueKind: JsonValueKind.String } only] && only.GetString() == "001" && !received.More && received.ScannedFull == 53,
+    "An AQL query with a bind parameter returned the wrong rows or statistics.");
+var bounded = await session.RunAql("FOR i IN 1..250 RETURN { i }", "", cancellation.Token);
+Require(bounded.Rows.Count == ArangoWorkspace.AqlRowLimit && bounded.More && bounded.Rows[0].GetProperty("i").GetInt32() == 1,
+    "AQL results were not limited to the first page.");
+var collectionParameter = await session.RunAql("FOR d IN @@c RETURN d.city", """{"@c":"warehouses"}""", cancellation.Token);
+Require(collectionParameter.Rows is [{ } city] && city.GetString() == "Durango", "An AQL collection bind parameter was not sent.");
+var scan = await session.ExplainAql("FOR s IN shipments FILTER s.state == 'received' RETURN s", "", cancellation.Token);
+Require(scan.Steps.Any(step => step.FullScan && step.Detail == "shipments") && scan.Steps[^1].Label == "Return" && scan.Cost > 0,
+    "The AQL plan did not show the full collection scan.");
+var lookup = await session.ExplainAql("FOR s IN shipments FILTER s._key == @key RETURN s", """{"key":"001"}""", cancellation.Token);
+Require(!lookup.Steps.Any(step => step.FullScan) && lookup.Steps.Any(step => step.Label == "Index lookup") &&
+    lookup.Indexes.Any(index => index.Contains("primary")) && lookup.Rules.Count > 0,
+    "The AQL plan did not show the primary index.");
+var traversal = await session.ExplainAql("FOR v, e IN 1..1 OUTBOUND 'shipments/001' GRAPH 'registry' RETURN v._id", "", cancellation.Token);
+Require(traversal.Steps.Any(step => step.Label == "Graph traversal" && step.Detail == "registry"), "The AQL plan did not show the graph traversal.");
+Console.WriteLine("AQL parsing, read-only refusal, bind parameters, bounded results and execution plans passed.");
+var serverStatus = await session.ServerStatus(cancellation.Token);
+Require(serverStatus.Facts.Any(fact => fact.Name == "Version" && fact.Value.Length > 0) &&
+    serverStatus.Facts.Any(fact => fact.Name == "Database" && fact.Value == "cowboy_arango_fixture") &&
+    serverStatus.Activity.Columns.Contains("AQL") && serverStatus.ActivityNote.Length > 0, "ArangoDB server status failed.");
+Console.WriteLine("ArangoDB server status passed.");
+// The graph explorer against the fixture's registry graph: one hop from a shipment, the dangling edge, then the shortest path.
+var explored = new ArangoGraph { Graph = "registry", Start = "shipments/001" };
+var (walk, walkParameters) = ArangoGraph.Traversal("registry", "shipments/001", 1, "ANY");
+foreach (var row in (await session.RunAql(walk, walkParameters, cancellation.Token)).Rows) explored.Merge(row);
+var (back, backParameters) = ArangoGraph.Traversal("registry", "warehouses/western", 1, "ANY");
+foreach (var row in (await session.RunAql(back, backParameters, cancellation.Token)).Rows) explored.Merge(row, false);
+var path = new ArangoGraph { Graph = "registry", Start = "shipments/001", Target = "warehouses/western" };
+var (shortest, shortestParameters) = ArangoGraph.ShortestPath("registry", "shipments/001", "warehouses/western");
+foreach (var row in (await session.RunAql(shortest, shortestParameters, cancellation.Token)).Rows) path.Merge(row);
+if (explored.Nodes.Select(n => n.Id).Order(StringComparer.Ordinal).SequenceEqual(["shipments/001", "warehouses/western"]) is false ||
+    explored.Edges.Single().Id != "routes/audit" || !explored.Missing.SequenceEqual(["warehouses/missing"]) || explored.Selected != "shipments/001" ||
+    explored.Nodes.Single(n => n.Id == "warehouses/western").Label != "western" || path.Nodes.Count != 2 || path.Edges.Count != 1 ||
+    explored.Report().Figure is null)
+    throw new InvalidOperationException("The ArangoDB graph explorer did not draw the fixture graph.");
+Console.WriteLine("ArangoDB graph explorer passed.");

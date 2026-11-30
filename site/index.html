@@ -80,12 +80,12 @@
       <p class="lede small">Every connection gets the same layout: the database's objects on the left, each table, collection, key or query in its own tab, and an inspector for whatever you pick.</p>
       <ul class="engines">
         <li><span class="glyph" style="--c:#3B5B7A">PG</span><div><h3>PostgreSQL</h3><p>Rows, structure, relationships, SQL with charts and plans, reviewed edits, extensions and pgvector.</p></div></li>
-        <li><span class="glyph" style="--c:#3E7B4F">MG</span><div><h3>MongoDB</h3><p>Collections and views, Extended JSON filters, aggregation previews, typed BSON, indexes and validation.</p></div></li>
-        <li><span class="glyph" style="--c:#B23A2E">RD</span><div><h3>Redis</h3><p>Keys grouped by prefix; hashes, lists, sets, sorted sets, streams and strings with TTL.</p></div></li>
-        <li><span class="glyph" style="--c:#2D6E8E">SQ</span><div><h3>SQLite</h3><p>Local files, tables and views, read-only SQL, query plans and integrity checks.</p></div></li>
-        <li><span class="glyph" style="--c:#A06A1F">MY</span><div><h3>MySQL and MariaDB</h3><p>Read-only SQL, JSON plans, indexes and foreign keys, statement digests and row history.</p></div></li>
-        <li><span class="glyph" style="--c:#5E7D1F">AR</span><div><h3>ArangoDB</h3><p>Document and edge collections, field filters, named graphs and edge-to-document links.</p></div></li>
-        <li><span class="glyph" style="--c:#5A4E8C">CQ</span><div><h3>Cassandra and ScyllaDB</h3><p>Keyspaces and tables with partition and clustering keys, TTL, indexes and paged CQL.</p></div></li>
+        <li><span class="glyph" style="--c:#3E7B4F">MG</span><div><h3>MongoDB</h3><p>Collections and views, Extended JSON filters, aggregation previews, typed BSON, indexes, validation and a schema map of every field and its types.</p></div></li>
+        <li><span class="glyph" style="--c:#B23A2E">RD</span><div><h3>Redis</h3><p>Keys grouped by prefix; hashes, lists, sets, sorted sets, streams and strings with TTL, and a memory treemap of where the space goes.</p></div></li>
+        <li><span class="glyph" style="--c:#2D6E8E">SQ</span><div><h3>SQLite</h3><p>Local files, tables and views, read-only SQL, query plans, integrity checks and a map of the space each table and index takes.</p></div></li>
+        <li><span class="glyph" style="--c:#A06A1F">MY</span><div><h3>MySQL and MariaDB</h3><p>Read-only SQL, JSON plans, indexes and foreign keys, statement digests, row history, and health: slow statements, unused and redundant indexes, lock waits.</p></div></li>
+        <li><span class="glyph" style="--c:#5E7D1F">AR</span><div><h3>ArangoDB</h3><p>Document and edge collections, named graphs drawn and explored from any document, shortest paths, and read-only AQL with bind parameters and readable plans.</p></div></li>
+        <li><span class="glyph" style="--c:#5A4E8C">CQ</span><div><h3>Cassandra and ScyllaDB</h3><p>Keyspaces and tables with partition and clustering keys, TTL, indexes and paged CQL, a data model card, query tracing on a timeline, and a WHERE check before a query runs.</p></div></li>
       </ul>
     </div>
   </section>
@@ -159,13 +159,6 @@
   <div class="wrap foot-inner">
     <p>DB Cowboy runs on your computer and talks only to the databases you connect to. No account, no telemetry.</p>
     <p><a href="https://github.com/afj176/db-cowboy">github.com/afj176/db-cowboy</a> · <a href="https://github.com/afj176/db-cowboy/blob/main/LICENSE">MIT License</a></p>
-    <nav aria-label="Sibling apps" class="siblings">
-      <a href="https://dbcowboy.site" aria-current="page">DB Cowboy</a>
-      <span aria-hidden="true">·</span>
-      <a href="https://ai-gym.site">AI Gym</a>
-      <span aria-hidden="true">·</span>
-      <a href="https://masonagent.site">Mason Agent</a>
-    </nav>
   </div>
 </footer>
 <script src="app.js" defer></script>

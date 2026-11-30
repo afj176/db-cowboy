@@ -19,6 +19,7 @@ internal sealed class CqlWorkspace
     private readonly Endpoint endpoint;
     public string Identity => $"{(endpoint.Host.Contains(':') ? $"[{endpoint.Host}]" : endpoint.Host)}:{endpoint.Port}/{endpoint.Keyspace}";
     public string Engine => endpoint.Engine;
+    public string Keyspace => endpoint.Keyspace;
 
     public CqlWorkspace(string address) { endpoint = Parse(address); }
 
@@ -65,6 +66,64 @@ internal sealed class CqlWorkspace
 
     static string Identifier(string name) => $"\"{name.Replace("\"", "\"\"")}\"";
 
+    /// <summary>
+    /// Cluster, version, data center and node count from the system tables, and the connected clients from
+    /// system_views.clients (Cassandra 4.0+) or system.clients (ScyllaDB).
+    /// </summary>
+    public Task<ServerOverview> ServerStatus(CancellationToken token) => Read(async session =>
+    {
+        var local = (await session.ExecuteAsync(new SimpleStatement(
+            "SELECT cluster_name, release_version, data_center, rack, partitioner, cql_version FROM system.local WHERE key = 'local'")
+            .SetConsistencyLevel(ConsistencyLevel.LocalOne)).WaitAsync(token).ConfigureAwait(false)).FirstOrDefault();
+        int peers = 0;
+        foreach (var table in new[] { "system.peers_v2", "system.peers" })
+        {
+            try
+            {
+                peers = (await session.ExecuteAsync(new SimpleStatement($"SELECT peer FROM {table}").SetConsistencyLevel(ConsistencyLevel.LocalOne))
+                    .WaitAsync(token).ConfigureAwait(false)).Count();
+                break;
+            }
+            catch (InvalidQueryException) { }
+        }
+        string Value(string column) => local is null ? "" : Convert.ToString(local.GetValue<object>(column), System.Globalization.CultureInfo.InvariantCulture) ?? "";
+        var facts = ServerFacts.Kept(
+            ("Engine", endpoint.Engine),
+            ("Cluster", Value("cluster_name")),
+            ("Version", Value("release_version")),
+            ("Data center", string.Join(" · ", new[] { Value("data_center"), Value("rack") }.Where(part => part.Length > 0))),
+            ("Nodes", $"{peers + 1:N0}"),
+            ("Partitioner", Value("partitioner").Split('.').Last()),
+            ("CQL", Value("cql_version")));
+        var activity = ServerFacts.Table("Address", "User", "Driver", "Requests", "Stage", "Keyspace");
+        string note = "Clients connected to this node.";
+        var read = false;
+        foreach (var (table, columns) in new[]
+        {
+            ("system_views.clients", "address, port, username, driver_name, driver_version, request_count, connection_stage, keyspace_name"),
+            ("system.clients", "address, port, username, driver_name, driver_version, request_count, connection_stage, keyspace_name")
+        })
+        {
+            try
+            {
+                foreach (var row in (await session.ExecuteAsync(new SimpleStatement($"SELECT {columns} FROM {table}").SetConsistencyLevel(ConsistencyLevel.LocalOne))
+                    .WaitAsync(token).ConfigureAwait(false)).Take(200))
+                {
+                    string Field(string name) => Convert.ToString(row.GetValue<object>(name), System.Globalization.CultureInfo.InvariantCulture) ?? "";
+                    activity.Rows.Add($"{Field("address")}:{Field("port")}", Field("username"),
+                        string.Join(" ", new[] { Field("driver_name"), Field("driver_version") }.Where(part => part.Length > 0)),
+                        Field("request_count"), Field("connection_stage"), Field("keyspace_name"));
+                }
+                read = true;
+                break;
+            }
+            catch (InvalidQueryException) { }
+            catch (UnauthorizedException) { note = "This account may not read the clients table."; read = true; break; }
+        }
+        if (!read) note = "This server has no clients table to read (it needs Cassandra 4.0 or later, or ScyllaDB).";
+        return new ServerOverview(facts, activity, note);
+    }, token);
+
     public Task<Catalogue> Discover(CancellationToken token) => Read(async session =>
     {
         var check = await Execute(session, new SimpleStatement("SELECT keyspace_name FROM system_schema.keyspaces WHERE keyspace_name = ?",
@@ -107,6 +166,50 @@ internal sealed class CqlWorkspace
         var result = await Execute(session, Paged(query, paging, endpoint.Keyspace, table.Name), token).ConfigureAwait(false);
         return Materialize(result);
     }, token);
+
+    /// <summary>The table's keys, columns and indexed columns from system_schema, for the data model card.</summary>
+    public Task<CqlModel.Model> Model(Table table, CancellationToken token) => Read(async session =>
+    {
+        var columns = new List<CqlModel.Column>();
+        foreach (var row in await Execute(session, new SimpleStatement(
+            "SELECT column_name, kind, position, type, clustering_order FROM system_schema.columns WHERE keyspace_name = ? AND table_name = ?",
+            endpoint.Keyspace, table.Name), token).ConfigureAwait(false))
+            columns.Add(new(row.GetValue<string>("column_name"), row.GetValue<string>("kind"), row.GetValue<int>("position"),
+                row.GetValue<string>("type"), (row.GetValue<string>("clustering_order") ?? "none").ToLowerInvariant()));
+        var indexed = new List<string>();
+        foreach (var row in await Execute(session, new SimpleStatement(
+            "SELECT options FROM system_schema.indexes WHERE keyspace_name = ? AND table_name = ?", endpoint.Keyspace, table.Name), token).ConfigureAwait(false))
+            if (row.GetValue<IDictionary<string, string>>("options") is { } options && options.TryGetValue("target", out var target))
+                indexed.Add(CqlModel.IndexTarget(target));
+        return new CqlModel.Model(table.Name, columns, indexed.Distinct().OrderBy(name => name, StringComparer.Ordinal).ToArray());
+    }, token);
+
+    /// <summary>
+    /// Runs one read-only query with tracing on and reads back what the server recorded in system_traces (README,
+    /// Cassandra tracing). The driver waits for the trace to be written.
+    /// </summary>
+    public Task<CqlTrace.Trace> Trace(string sql, CancellationToken token)
+    {
+        Validate(sql);
+        return Read(async session =>
+        {
+            await Execute(session, new SimpleStatement($"USE {Identifier(endpoint.Keyspace)}"), token).ConfigureAwait(false);
+            var statement = Paged(sql, null);
+            statement.EnableTracing();
+            var rows = await Execute(session, statement, token).ConfigureAwait(false);
+            QueryTrace? trace;
+            try { trace = await rows.Info.GetQueryTraceAsync().WaitAsync(TimeSpan.FromSeconds(10), token).ConfigureAwait(false); }
+            catch (UnauthorizedException)
+            {
+                throw new InvalidOperationException("The query ran, but reading its trace needs SELECT on system_traces.sessions and system_traces.events for this account.");
+            }
+            if (trace is null) throw new InvalidOperationException("The server did not record a trace for this query.");
+            var events = trace.Events.Select(e => new CqlTrace.Event(e.Source?.ToString() ?? "", e.ThreadName ?? "", e.SourceElapsedMicros, e.Description ?? "")).ToArray();
+            // The driver reports the start as a Windows file time.
+            var started = DateTimeOffset.FromFileTime(trace.StartedAt).ToLocalTime().ToString("T", CultureInfo.CurrentCulture);
+            return new CqlTrace.Trace(trace.Coordinator?.ToString() ?? "", trace.DurationMicros, trace.RequestType ?? "", started, events);
+        }, token);
+    }
 
     public Task<Page> Browse(Table table, byte[]? paging, CancellationToken token) => Read(async session =>
         Materialize(await Execute(session, Paged($"SELECT * FROM {Identifier(endpoint.Keyspace)}.{Identifier(table.Name)}", paging), token)

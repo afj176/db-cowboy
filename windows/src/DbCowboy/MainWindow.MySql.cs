@@ -26,11 +26,7 @@ public sealed partial class MainWindow
         var refresh = Button("Refresh schema");
         var schema = new ListView { SelectionMode = ListViewSelectionMode.Single };
         AutomationProperties.SetName(schema, "MySQL and MariaDB tables and views");
-        var editor = new TextBox
-        {
-            Header = "SQL query", PlaceholderText = "SELECT * FROM shipments LIMIT 100;", AcceptsReturn = true,
-            TextWrapping = TextWrapping.Wrap, FontFamily = Trail.Mono, FontSize = 13, MinHeight = 64, MaxHeight = 160
-        };
+        var editor = new EngineQueryEditor("mysql", SqlDialect.MySql.Language, "MySQL query", height: 120);
         var output = new ResultGrid
         {
             InitialTitle = "SQL workspace", InitialMessage = "Choose a table in the sidebar or run a SELECT query."
@@ -41,6 +37,8 @@ public sealed partial class MainWindow
         var comparison = new ResultGrid { Height = 160, InitialTitle = "Changed columns" };
         output.Inspect += InspectCell;
         comparison.Inspect += InspectCell;
+        var (chartHost, chartToggle) = ChartableResults(output, "MySQL");
+        var planView = new PlanStepsView { Visibility = Visibility.Collapsed };
         var comparisonNote = Text("", 12);
         var comparisonPanel = Stack(versionPair, comparisonNote, comparison);
         comparisonPanel.Visibility = Visibility.Collapsed;
@@ -64,12 +62,20 @@ public sealed partial class MainWindow
         int page = 0;
         bool changingRelations = false, paging = false, more = false;
 
+        ServerPane server = null!;
+        Button? healthOpen = null;
+        Action? hideHealth = null;
+
         void ShowResult(DataTable table)
         {
+            server?.Hide();
+            hideHealth?.Invoke();
             historySnapshot = null;
             comparisonPanel.Visibility = Visibility.Collapsed;
             versionPair.ItemsSource = null;
             comparison.Show(new DataTable());
+            planView.Visibility = Visibility.Collapsed;
+            chartHost.Visibility = Visibility.Visible;
             output.Show(table);
         }
 
@@ -89,7 +95,10 @@ public sealed partial class MainWindow
             endpoint.IsEnabled = idle;
             connect.Content = connected ? "Switch connection" : "Connect";
             connect.IsEnabled = idle && !string.IsNullOrWhiteSpace(endpoint.Password);
-            disconnect.IsEnabled = refresh.IsEnabled = schema.IsEnabled = editor.IsEnabled = digests.IsEnabled = idle && connected;
+            disconnect.IsEnabled = refresh.IsEnabled = schema.IsEnabled = digests.IsEnabled = idle && connected;
+            if (server is not null) server.Open.IsEnabled = idle && connected;
+            if (healthOpen is not null) healthOpen.IsEnabled = idle && connected;
+            editor.IsEnabled = idle && connected;
             browse.IsEnabled = columns.IsEnabled = idle && selected;
             indexes.IsEnabled = foreignKeys.IsEnabled = idle && connected && schema.SelectedItem is MySqlWorkspace.Relation { HasTableMetadata: true };
             var versioned = connected && schema.SelectedItem is MySqlWorkspace.Relation { HasVersionHistory: true };
@@ -117,6 +126,8 @@ public sealed partial class MainWindow
             schema.SelectedItem = catalog.Relations.FirstOrDefault(relation => relation.Name == previousName);
             changingRelations = false;
             mySqlEngine = catalog.Engine;
+            editor.Catalog = catalog.Relations.Select(item => new Completion(item.Name, item.Name,
+                item.Kind.Contains("VIEW", StringComparison.OrdinalIgnoreCase) ? "View" : "Table")).ToList();
             identity.Text = $"{catalog.Engine} · {mySqlSession!.Identity}";
             notice.Text = $"{catalog.Relations.Count:N0} tables and views · {catalog.Version}";
             paging = more = false;
@@ -177,14 +188,74 @@ public sealed partial class MainWindow
         Task Query(bool explain) => Work(explain ? "Planning query…" : "Running query…", async token =>
         {
             if (mySqlSession is not { } session || string.IsNullOrWhiteSpace(editor.Text)) return;
-            var result = await session.Query(editor.Text, explain, token);
+            var text = editor.Text;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            var result = await session.Query(text, explain, token);
             token.ThrowIfCancellationRequested();
+            if (!explain) editor.Record(text, "", result.Table.Rows.Count, clock.ElapsedMilliseconds);
             paging = false;
             ShowResult(result.Table);
             heading.Text = explain ? "Query plan" : "Query results";
             notice.Text = $"{result.Table.Rows.Count:N0} rows" + (result.More ? " · Preview limited" : "");
+            if (explain && result.Table.Rows.Count > 0 && result.Table.Rows[0][0] is string json)
+            {
+                try
+                {
+                    var steps = PlanSteps.MySql(json);
+                    planView.Show(steps, PlanSteps.Summary(steps));
+                    planView.Visibility = Visibility.Visible;
+                    chartHost.Visibility = Visibility.Collapsed;
+                    notice.Text = $"Plan with {steps.Count:N0} steps" + (steps.Any(step => step.FullScan) ? " · includes a full table scan" : "");
+                }
+                catch (System.Text.Json.JsonException) { }
+            }
         });
 
+        var results = new Grid { RowSpacing = 12 };
+        results.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
+        results.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        results.Children.Add(chartHost);
+        results.Children.Add(planView);
+        Grid.SetRow(comparisonPanel, 1); results.Children.Add(comparisonPanel);
+        server = new ServerPane(results, "MySQL and MariaDB");
+        Task ReadServer() => Work("Reading server status…", async token =>
+        {
+            if (mySqlSession is not { } current) return;
+            var overview = await current.ServerStatus(token);
+            token.ThrowIfCancellationRequested();
+            server.Show(overview);
+            notice.Text = $"MySQL server · {overview.Activity.Rows.Count:N0} active";
+        });
+        server.Open.Click += async (_, _) => await ReadServer();
+        server.RefreshRequested += async () => await ReadServer();
+        server.Activity.Inspect += InspectCell;
+
+        // Health: statement digests, full scans, unused and redundant indexes, table I/O, lock waits and the latest
+        // deadlock, from the server's own instrumentation (README, MySQL and MariaDB health).
+        var health = new InsightPane(server.Over(), "Health", "Show the MySQL or MariaDB server's health",
+            "The slowest statements, full scans, unused and redundant indexes, lock waits and the latest deadlock");
+        healthOpen = health.Open;
+        hideHealth = health.Hide;
+        MySqlHealth.Reading? healthReading = null;
+        Task ReadHealth() => Work("Reading server health…", async token =>
+        {
+            if (mySqlSession is not { } current) return;
+            var reading = await current.Health(token);
+            token.ThrowIfCancellationRequested();
+            healthReading = reading;
+            health.Show(MySqlHealth.Report(reading));
+            notice.Text = reading.PerformanceSchema ? $"{reading.Digests?.Count ?? 0:N0} statement digests read" : "performance_schema is off on this server";
+        });
+        health.Open.Click += async (_, _) => await ReadHealth();
+        health.RefreshRequested += async () => await ReadHealth();
+        health.Figure.Picked += key =>
+        {
+            // A statement's bar copies its digest into the editor, with ? where its values were.
+            if (healthReading?.Digests is not { } digests || !int.TryParse(key, out var index) || index >= digests.Count) return;
+            health.Hide();
+            editor.Text = digests[index].Text;
+            notice.Text = "Statement copied into the editor. Replace each ? with a value before running or explaining it.";
+        };
         endpoint.PasswordChanged += (_, _) => Controls();
         history.Click += async (_, _) => await Work("Reading row versions…", async token =>
         {
@@ -216,7 +287,9 @@ public sealed partial class MainWindow
             notice.Text = result.Table.Rows.Count == 0 ? "No statement digests have been collected for this database."
                 : $"Showing {result.Table.Rows.Count:N0} statement digests" + (result.More ? " · Preview limited" : "");
         });
-        editor.TextChanged += (_, _) => Controls();
+        editor.Changed += Controls;
+        editor.Report = message => notice.Text = message;
+        editor.RunRequested += async () => { if (run.IsEnabled) await Query(false); };
         SavedConnectionBar saved = null!;
         saved = SavedConnections("mysql", () => endpoint.Password, async full =>
         {
@@ -234,6 +307,7 @@ public sealed partial class MainWindow
             mySqlSession = session;
             endpoint.Password = "";
             editor.Text = "";
+            editor.Connect(session.Identity);
             schema.SelectedIndex = -1;
             saved.Connected(full);
             ShowSchema(catalog);
@@ -241,9 +315,13 @@ public sealed partial class MainWindow
         disconnect.Click += (_, _) =>
         {
             mySqlSession = null;
+            server.Hide();
+            health.Hide();
             endpoint.Password = "";
             schema.ItemsSource = null;
             editor.Text = "";
+            editor.Catalog = [];
+            editor.Connect(null);
             ShowResult(new DataTable());
             identity.Text = "Disconnected";
             notice.Text = "Enter a MySQL or MariaDB connection URI.";
@@ -298,15 +376,10 @@ public sealed partial class MainWindow
         var strip = Surface(ScrollTools(Row(saved.Picker, endpoint, connect, disconnect, saved.Save, saved.Remove, saved.Badge)), 12);
         engineConnectionStrips[MySqlRoute] = strip;
         var views = SegmentedButtons(0, browse, columns, indexes, foreignKeys, history);
-        var modeRow = CommandRow([views], [previous, next, copyCsv, export]);
-        var queryCard = Surface(Stack(editor, Row(run, plan, digests, cancel)), 14);
+        var modeRow = CommandRow([views], [chartToggle, previous, next, copyCsv, export]);
+        var queryCard = Surface(Stack(editor.Editor, CommandRow([run, plan, digests, server.Open, health.Open, cancel], [editor.Library])), 14);
         heading.Visibility = Visibility.Collapsed;
-        var results = new Grid { RowSpacing = 12 };
-        results.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
-        results.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        results.Children.Add(output);
-        Grid.SetRow(comparisonPanel, 1); results.Children.Add(comparisonPanel);
-        var layout = EnginePage(strip, header.Root, modeRow, queryCard, notice, results);
+        var layout = EnginePage(strip, header.Root, modeRow, queryCard, notice, health.Over());
         Controls();
         return layout;
     }

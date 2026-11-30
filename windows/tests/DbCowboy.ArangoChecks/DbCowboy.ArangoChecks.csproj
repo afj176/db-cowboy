@@ -7,6 +7,12 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../src/DbCowboy/ArangoWorkspace.cs" Link="ArangoWorkspace.cs" />
+    <Compile Include="../../src/DbCowboy/ServerOverview.cs" Link="ServerOverview.cs" />
+    <Compile Include="../../src/DbCowboy/ArangoGraph.cs" Link="ArangoGraph.cs" />
+    <Compile Include="../../src/DbCowboy/Figures.cs" Link="Figures.cs" />
     <Compile Include="../../src/DbCowboy/EngineAddress.cs" Link="EngineAddress.cs" />
+    <Compile Include="../../src/DbCowboy/SqlLanguage.cs" Link="SqlLanguage.cs" />
+    <Compile Include="../../src/DbCowboy/AqlLanguage.cs" Link="AqlLanguage.cs" />
+    <Compile Include="../../src/DbCowboy/SqlDialects.cs" Link="SqlDialects.cs" />
   </ItemGroup>
 </Project>

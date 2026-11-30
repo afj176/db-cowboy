@@ -24,24 +24,30 @@ or query in its own tab, and an inspector for the row or document you picked. Ne
 | Database | In DB Cowboy |
 | --- | --- |
 | **PostgreSQL** | Browse and filter rows, columns, indexes, foreign keys and a relationship diagram. Write SQL in tabs with completion, formatting, history, saved queries, estimated plans and charts. Stage row edits and apply them in one reviewed transaction. Install and manage extensions, and explore pgvector embeddings in Vector Lab. |
-| **MongoDB** | Browse collections and views, filter with Extended JSON, page through documents, preview aggregation pipelines stage by stage, and inspect typed BSON, indexes and validation rules. |
-| **Redis** | Scan keys grouped by prefix and inspect hashes, lists, sets, sorted sets, streams and strings, with TTL and type. Standalone servers. |
-| **SQLite** | Open a local file, browse tables and views, run read-only SQL and query plans, and check file integrity. |
-| **MySQL and MariaDB** | Browse tables and views, run read-only SQL, view JSON query plans, indexes and foreign keys, MySQL statement digests and MariaDB row history. |
-| **ArangoDB** | Browse document and edge collections, filter by field, inspect named graphs and follow edges to their documents. |
-| **Cassandra and ScyllaDB** | Browse keyspaces and tables with partition and clustering keys, TTL and indexes, and page through CQL `SELECT` results. |
+| **MongoDB** | Browse collections and views, filter with Extended JSON, page through documents, preview aggregation pipelines stage by stage, and inspect typed BSON, indexes and validation rules. **Schema** samples up to 1,000 documents and draws every field path with how often it appears and its mix of BSON types; fields with mixed types are called out, and a click opens the documents that have a field (or its rarest type). |
+| **Redis** | Scan keys grouped by prefix and inspect hashes, lists, sets, sorted sets, streams and strings, with TTL and type. **Memory** measures a sample of keys with `MEMORY USAGE` and draws key prefixes as a treemap, with the biggest keys and their encodings; a click lists a prefix's keys. Standalone servers. |
+| **SQLite** | Open a local file, browse tables and views, run read-only SQL, see query plans drawn as steps with full scans marked, and check file integrity. **Space** draws every table and index by the pages it uses, with the free pages a `VACUUM` would give back. It reads `dbstat`, or counts the file's b-tree pages where the SQLite build leaves `dbstat` out. |
+| **MySQL and MariaDB** | Browse tables and views, run read-only SQL, see query plans drawn as steps with full table scans marked, view indexes and foreign keys, MySQL statement digests and MariaDB row history. **Health** reads the server's own instrumentation for the connected database: the statements that took the most time, full scans, unused and redundant indexes, table I/O, lock waits and the latest deadlock. |
+| **ArangoDB** | Browse document and edge collections, filter by field, inspect named graphs and follow edges to their documents. Write AQL with bind parameters and recent queries, and see each plan as readable steps that point out full collection scans. ArangoDB parses every query first, and one that would change data is refused. **Explore** draws a named graph from a document to a chosen depth and direction, expands a document's neighbours on click, finds the shortest path between two documents and points out edges to missing documents. |
+| **Cassandra and ScyllaDB** | Browse keyspaces and tables with partition and clustering keys, TTL and indexes, and page through CQL `SELECT` results. **Data model** draws how a table's rows are partitioned and sorted and lists the queries it can answer; before a query runs, its `WHERE` clause is checked against the keys and the editor explains what the server would refuse. **Trace** runs a query with tracing on and draws each step by node, with the tombstones and SSTables read. |
 
 Across every database:
 
 - **Saved connections** with a name, a password kept in your system credential store, for the session, or asked for
   each time, and a **Production** flag that keeps a warning in view. Paste a connection string and the fields fill in.
+- **A query editor for every engine** that colors its own language (SQL dialects, CQL and AQL), runs with Ctrl Enter
+  (⌘Return on macOS), keeps recent queries for each connection and saves queries by name.
+- **Server status** for MySQL, MariaDB, MongoDB, Redis, ArangoDB, Cassandra and ScyllaDB: version, uptime, connections
+  and health figures such as cache and buffer pool hit rates, and what is running now (processlist, `$currentOp`,
+  `CLIENT LIST`, running AQL queries or connected clients). When the account lacks a privilege, the view says which.
 - **Read-only by default.** Turn on editing for a session when you mean it. PostgreSQL changes are shown in full and
   confirmed before they run; the other engines are read-only.
 - **SSH tunnels** for PostgreSQL. The first time you reach a bastion, DB Cowboy shows its key fingerprint and waits
   for you to trust it before sending a password or key. Keys already in your own `known_hosts` are trusted.
 - **Verified TLS** for remote servers, with your own CA, client certificate and key where you need them.
 - **Command search** (Ctrl K, ⌘K on macOS) for actions, tables, connections and saved queries.
-- **Export** SQL and CQL results as CSV or JSON, and PostgreSQL charts as PNG or SVG.
+- **Charts** of any SQL or CQL result: bar, line, area, scatter, donut or a single number, exported as PNG or SVG.
+- **Export** SQL and CQL results as CSV or JSON.
 - **Light and dark** appearance that follows your system.
 
 <table>

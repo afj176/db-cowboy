@@ -319,6 +319,18 @@ struct RedisView: View {
             TrailObjectHeader(path: selectedKey == nil ? "Redis" : session.databaseName,
                               title: selectedKey.map { RedisWorkspace.display($0) } ?? session.databaseName,
                               mono: selectedKey != nil, type: headerBadge, meta: headerMeta) {
+                EngineServerButton(title: "Redis", load: { [session] in try await session.serverStatus() })
+                InsightButton(label: "Memory", systemImage: "memorychip",
+                              help: "A treemap of key prefixes by memory, the biggest keys, and their encodings, from a sample of keys",
+                              title: "Show where this Redis database's memory goes", subtitle: "Where this database's memory goes",
+                              load: { [session] in RedisMemory.report(try await session.memory()) },
+                              picked: { prefix in
+                                  // A prefix lists its keys.
+                                  guard operation == nil else { return false }
+                                  keyPattern = RedisMemory.pattern(prefix)
+                                  scan(session, move: .first)
+                                  return true
+                              })
                 EngineReadOnlyPill(engine: .redis)
             }
             if let selection, keys.values.indices.contains(selection) {

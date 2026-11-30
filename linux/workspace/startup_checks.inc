@@ -1325,13 +1325,14 @@
                         auto atlasScroll = atlasControls ? gtk_widget_get_next_sibling(atlasControls) : nullptr;
                         auto summaryScroll = atlasScroll ? gtk_widget_get_next_sibling(atlasScroll) : nullptr;
                         if (!GTK_IS_TOGGLE_BUTTON(regionToggle) || !GTK_IS_BUTTON(clearRegion) || !GTK_IS_RANGE(atlasZoom) ||
-                            !GTK_IS_BUTTON(resetZoom) || !GTK_IS_SCROLLED_WINDOW(atlasScroll) || !GTK_IS_SCROLLED_WINDOW(summaryScroll)) break;
+                            !GTK_IS_BUTTON(resetZoom) || !GTK_IS_SCROLLED_WINDOW(atlasScroll) || !GTK_IS_SCROLLED_WINDOW(summaryScroll))
+                            return G_SOURCE_CONTINUE;  // the colored atlas is rebuilt after the pickers change; wait for it (until the deadline)
                         auto atlasViewport = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(atlasScroll));
                         auto summaryViewport = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(summaryScroll));
-                        if (!GTK_IS_VIEWPORT(atlasViewport) || !GTK_IS_VIEWPORT(summaryViewport)) break;
+                        if (!GTK_IS_VIEWPORT(atlasViewport) || !GTK_IS_VIEWPORT(summaryViewport)) return G_SOURCE_CONTINUE;
                         auto atlas = gtk_viewport_get_child(GTK_VIEWPORT(atlasViewport));
                         auto regionSummary = gtk_viewport_get_child(GTK_VIEWPORT(summaryViewport));
-                        if (!GTK_IS_DRAWING_AREA(atlas) || !GTK_IS_LABEL(regionSummary)) break;
+                        if (!GTK_IS_DRAWING_AREA(atlas) || !GTK_IS_LABEL(regionSummary)) return G_SOURCE_CONTINUE;
                         gtk_range_set_value(GTK_RANGE(atlasZoom), 2);
                         const bool zoomed = gtk_drawing_area_get_content_width(GTK_DRAWING_AREA(atlas)) >= 480;
                         g_signal_emit_by_name(resetZoom, "clicked");
@@ -1363,6 +1364,13 @@
                             GTK_IS_FLOW_BOX(legend) && GTK_IS_LABEL(heading) &&
                             g_strcmp0(gtk_label_get_text(GTK_LABEL(heading)), "1") == 0;
                         gtk_menu_button_popdown(button);
+                        // The colored atlas, its legend and the metadata popover settle over a few frames; try again until the
+                        // deadline, then say which part didn't.
+                        if (!self->startupPassed && g_get_monotonic_time() < check.deadline) return G_SOURCE_CONTINUE;
+                        if (!self->startupPassed)
+                            g_printerr("Vector Lab atlas: zoomed %d, region %d, colour %s, picker %d, legend %d, metadata %s\n", zoomed, regionSelected,
+                                panel->colorBy.c_str(), gtk_widget_get_visible(panel->colorPicker), GTK_IS_FLOW_BOX(legend),
+                                GTK_IS_LABEL(heading) ? gtk_label_get_text(GTK_LABEL(heading)) : "(none)");
                         g_signal_emit_by_name(panel->pin, "clicked");
                         gtk_drop_down_set_selected(GTK_DROP_DOWN(panel->display), 0);
                         gtk_list_box_select_row(GTK_LIST_BOX(panel->sample), gtk_list_box_get_row_at_index(GTK_LIST_BOX(panel->sample), 1));

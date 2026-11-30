@@ -340,6 +340,144 @@ internal sealed class MySqlWorkspace
         }
     });
 
+    /// <summary>
+    /// The server's version, uptime, connections, query rate and InnoDB buffer pool hit rate, and the connections that
+    /// are running something now. Without the PROCESS privilege the list holds only this account's connections.
+    /// </summary>
+    public Task<ServerOverview> ServerStatus(CancellationToken token) => Read(token, async (connection, transaction) =>
+    {
+        var status = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        await using (var read = Command(connection, transaction, """
+            SHOW GLOBAL STATUS WHERE Variable_name IN ('Uptime','Threads_connected','Threads_running','Questions',
+              'Slow_queries','Innodb_buffer_pool_read_requests','Innodb_buffer_pool_reads','Aborted_connects')
+            """))
+        await using (var reader = await read.ExecuteReaderAsync(token).ConfigureAwait(false))
+            while (await reader.ReadAsync(token).ConfigureAwait(false)) status[reader.GetString(0)] = reader.GetString(1);
+        string version = "", comment = "", limit = "";
+        await using (var read = Command(connection, transaction, "SELECT VERSION(), @@version_comment, @@max_connections"))
+        await using (var reader = await read.ExecuteReaderAsync(token).ConfigureAwait(false))
+            if (await reader.ReadAsync(token).ConfigureAwait(false))
+            {
+                version = reader.GetString(0);
+                comment = reader.IsDBNull(1) ? "" : reader.GetString(1);
+                limit = Convert.ToString(reader.GetValue(2), CultureInfo.InvariantCulture) ?? "";
+            }
+        string Get(string name) => status.TryGetValue(name, out var value) ? value : "";
+        var uptime = ServerFacts.Number(Get("Uptime"));
+        var questions = ServerFacts.Number(Get("Questions"));
+        var requests = ServerFacts.Number(Get("Innodb_buffer_pool_read_requests"));
+        var reads = ServerFacts.Number(Get("Innodb_buffer_pool_reads"));
+        var facts = ServerFacts.Kept(
+            ("Version", string.Join(" · ", new[] { version, comment }.Where(part => part.Length > 0))),
+            ("Up for", ServerFacts.Uptime(uptime)),
+            ("Connections", Get("Threads_connected").Length == 0 ? "" : $"{Get("Threads_connected")} of {limit} allowed"),
+            ("Running now", Get("Threads_running")),
+            ("Queries per second", uptime > 0 && double.IsFinite(questions) ? (questions / uptime).ToString("N1", CultureInfo.InvariantCulture) : ""),
+            ("Slow queries", Get("Slow_queries")),
+            ("Buffer pool hit rate", double.IsFinite(requests) && double.IsFinite(reads) ? ServerFacts.HitRate(requests - reads, reads) : ""),
+            ("Failed connection attempts", Get("Aborted_connects")));
+        await using var activity = Command(connection, transaction, """
+            SELECT ID AS `Connection`, USER AS `User`, HOST AS `Host`, DB AS `Database`, COMMAND AS `Command`,
+                   TIME AS `Seconds`, STATE AS `State`, LEFT(INFO, 300) AS `Statement`
+            FROM information_schema.PROCESSLIST WHERE COMMAND NOT IN ('Sleep', 'Daemon', 'Binlog Dump')
+            ORDER BY TIME DESC LIMIT 100
+            """);
+        var running = await Materialize(activity, 100, token).ConfigureAwait(false);
+        return new ServerOverview(facts, running.Table,
+            "Connections running something now, longest first. Idle connections are hidden. Without the PROCESS privilege only this account's connections are listed.");
+    });
+
+    /// <summary>
+    /// Reads the server's health instrumentation (README, MySQL and MariaDB health). Each part is read on its own, so a
+    /// missing privilege or a server with performance_schema off costs only that part, with the reason in its note.
+    /// </summary>
+    public Task<MySqlHealth.Reading> Health(CancellationToken token) => Read(token, async (connection, transaction) =>
+    {
+        var reading = new MySqlHealth.Reading();
+        async Task<string> Part(Func<Task> read)
+        {
+            try { await read().ConfigureAwait(false); return ""; }
+            catch (MySqlException error) when (!token.IsCancellationRequested)
+            {
+                // 1044, 1142, 1143: no access to the database, table or column; 1227: a privilege such as PROCESS is missing.
+                return error.Number is 1044 or 1142 or 1143 or 1227 ? $"This account can't read it: {error.Message}" : error.Message;
+            }
+        }
+        await using (var read = Command(connection, transaction, """
+            SHOW GLOBAL STATUS WHERE Variable_name IN ('Innodb_buffer_pool_read_requests','Innodb_buffer_pool_reads','Select_scan',
+              'Select_full_join','Created_tmp_tables','Created_tmp_disk_tables','Slow_queries')
+            """))
+        await using (var reader = await read.ExecuteReaderAsync(token).ConfigureAwait(false))
+            while (await reader.ReadAsync(token).ConfigureAwait(false)) reading.Status[reader.GetString(0)] = reader.GetString(1);
+        await using (var read = Command(connection, transaction, "SELECT @@performance_schema"))
+            reading.PerformanceSchema = Convert.ToInt64(await read.ExecuteScalarAsync(token).ConfigureAwait(false), CultureInfo.InvariantCulture) == 1;
+        const string off = "performance_schema is off on this server, so there are no statement or index statistics. Start the server with performance_schema=ON to collect them.";
+        if (reading.PerformanceSchema)
+        {
+            reading.DigestNote = await Part(async () =>
+            {
+                await using var read = Command(connection, transaction, MySqlHealth.DigestQuery);
+                await using var reader = await read.ExecuteReaderAsync(token).ConfigureAwait(false);
+                var digests = new List<MySqlHealth.Digest>();
+                static long Long(System.Data.Common.DbDataReader r, int i) => r.IsDBNull(i) ? 0 : Convert.ToInt64(r.GetValue(i), CultureInfo.InvariantCulture);
+                static double Double(System.Data.Common.DbDataReader r, int i) => r.IsDBNull(i) ? 0 : Convert.ToDouble(r.GetValue(i), CultureInfo.InvariantCulture);
+                while (await reader.ReadAsync(token).ConfigureAwait(false))
+                    digests.Add(new(reader.IsDBNull(0) ? "" : reader.GetString(0), reader.GetString(1), Long(reader, 2), Double(reader, 3), Double(reader, 4),
+                        Long(reader, 5), Long(reader, 6), Long(reader, 7), Long(reader, 8), Long(reader, 9)));
+                reading.Digests = digests;
+            }).ConfigureAwait(false);
+            reading.UnusedNote = await Part(async () =>
+            {
+                await using var read = Command(connection, transaction, MySqlHealth.UnusedIndexQuery);
+                var result = (await Materialize(read, 200, token).ConfigureAwait(false)).Table;
+                foreach (var (column, name) in new[] { "Schema", "Table", "Index" }.Select((name, i) => (i, name))) result.Columns[column].ColumnName = name;
+                reading.Unused = result;
+            }).ConfigureAwait(false);
+            reading.TableIoNote = await Part(async () =>
+            {
+                await using var read = Command(connection, transaction, MySqlHealth.TableIoQuery);
+                await using var reader = await read.ExecuteReaderAsync(token).ConfigureAwait(false);
+                var table = ServerFacts.Table("Schema", "Table", "Reads", "Writes", "Time");
+                while (await reader.ReadAsync(token).ConfigureAwait(false))
+                    table.Rows.Add(reader.GetString(0), reader.GetString(1), Convert.ToInt64(reader.GetValue(2), CultureInfo.InvariantCulture).ToString("N0", CultureInfo.InvariantCulture),
+                        Convert.ToInt64(reader.GetValue(3), CultureInfo.InvariantCulture).ToString("N0", CultureInfo.InvariantCulture),
+                        MySqlHealth.Picos(Convert.ToDouble(reader.GetValue(4), CultureInfo.InvariantCulture)));
+                reading.TableIo = table;
+            }).ConfigureAwait(false);
+        }
+        else reading.DigestNote = reading.UnusedNote = reading.TableIoNote = off;
+        reading.IndexNote = await Part(async () =>
+        {
+            await using var read = Command(connection, transaction, MySqlHealth.IndexColumnsQuery);
+            await using var reader = await read.ExecuteReaderAsync(token).ConfigureAwait(false);
+            var columns = new List<MySqlHealth.IndexColumn>();
+            while (await reader.ReadAsync(token).ConfigureAwait(false))
+                columns.Add(new(reader.GetString(0), reader.GetString(1), reader.GetString(2), Convert.ToInt64(reader.GetValue(3), CultureInfo.InvariantCulture) == 0,
+                    Convert.ToInt32(reader.GetValue(4), CultureInfo.InvariantCulture), reader.GetString(5), Convert.ToInt64(reader.GetValue(6), CultureInfo.InvariantCulture), reader.GetString(7)));
+            reading.Indexes = columns;
+        }).ConfigureAwait(false);
+        string version;
+        await using (var read = Command(connection, transaction, "SELECT VERSION()"))
+            version = Convert.ToString(await read.ExecuteScalarAsync(token).ConfigureAwait(false), CultureInfo.InvariantCulture) ?? "";
+        reading.LockNote = await Part(async () =>
+        {
+            // MySQL 8 keeps lock waits in performance_schema; MariaDB in information_schema.
+            var mariaDb = version.Contains("MariaDB", StringComparison.OrdinalIgnoreCase);
+            await using var read = Command(connection, transaction, mariaDb ? MySqlHealth.MariaDbLockWaitQuery : MySqlHealth.MySqlLockWaitQuery);
+            var result = (await Materialize(read, 50, token).ConfigureAwait(false)).Table;
+            foreach (var (column, name) in new[] { "Waiting", "Blocking", "Schema", "Table", "Index", "Mode" }.Select((name, i) => (i, name))) result.Columns[column].ColumnName = name;
+            reading.LockWaits = result;
+        }).ConfigureAwait(false);
+        reading.InnoDbNote = await Part(async () =>
+        {
+            await using var read = Command(connection, transaction, "SHOW ENGINE INNODB STATUS");
+            await using var reader = await read.ExecuteReaderAsync(token).ConfigureAwait(false);
+            if (await reader.ReadAsync(token).ConfigureAwait(false)) reading.InnoDbStatus = reader.GetString(2);
+        }).ConfigureAwait(false);
+        if (reading.InnoDbNote.Length > 0) reading.InnoDbNote = "The latest deadlock needs the PROCESS privilege. " + reading.InnoDbNote;
+        return reading;
+    });
+
     async Task<T> Read<T>(CancellationToken token, Func<MySqlConnection, MySqlTransaction, Task<T>> action)
     {
         var options = new MySqlConnectionStringBuilder

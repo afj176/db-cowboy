@@ -4,6 +4,8 @@
 #include "workspace_shortcut.hpp"
 
 #include "redis_workspace.hpp"
+#include "server_window.hpp"
+#include "insight_window.hpp"
 
 #include <gtk/gtk.h>
 
@@ -603,6 +605,31 @@ public:
         keys = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
         gtk_widget_add_css_class(keys, "key-groups");
         gtk_box_append(GTK_BOX(sidebar), scroll(keys));
+        auto serverButton = gtk_button_new_with_label("Server status");
+        gtk_widget_add_css_class(serverButton, "flat");
+        gtk_widget_set_tooltip_text(serverButton, "Version, uptime, connections and what is running on the server now");
+        gtk_box_append(GTK_BOX(sidebar), serverButton);
+        g_signal_connect_swapped(serverButton, "clicked", G_CALLBACK(+[](RedisView* view) {
+            if (!view->session) return;
+            ServerWindow::open(GTK_WINDOW(view->window), "Redis", [current = view->session](GCancellable* cancel) { return current->serverStatus(cancel); });
+        }), this);
+        // Memory: a sample of keys measured with MEMORY USAGE, grouped by prefix (README, Redis memory).
+        auto memoryButton = gtk_button_new_with_label("Memory");
+        gtk_widget_add_css_class(memoryButton, "flat");
+        gtk_widget_set_tooltip_text(memoryButton, "A treemap of key prefixes by memory, the biggest keys, and their encodings, from a sample of keys");
+        gtk_box_append(GTK_BOX(sidebar), memoryButton);
+        g_signal_connect_swapped(memoryButton, "clicked", G_CALLBACK(+[](RedisView* view) {
+            if (!view->session) return;
+            InsightWindow::open(GTK_WINDOW(view->window), "Redis memory", "Where this database's memory goes",
+                [current = view->session](GCancellable* cancel) { return RedisMemory::report(current->memory(cancel)); },
+                [view](const std::shared_ptr<InsightWindow::State>& state, const std::string& prefix) {
+                    // A prefix lists its keys.
+                    if (view->operation) return;
+                    gtk_window_destroy(GTK_WINDOW(state->window));
+                    gtk_editable_set_text(GTK_EDITABLE(view->keyPattern), RedisMemory::pattern(prefix).c_str());
+                    view->scanKeys(PageMove::first);
+                });
+        }), this);
         sidebarRoot = sidebar;
 
         // Content: Fields / Key details / TTL as a segmented control, then the selected view.

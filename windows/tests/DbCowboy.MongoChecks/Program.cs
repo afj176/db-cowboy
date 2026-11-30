@@ -111,4 +111,34 @@ Require(initial.Limited && initial.Documents.Count == 50 && input.Documents.Sing
     !output.Documents.Single().Contains("details"), "Stage previews returned the wrong input, output, or window size.");
 var preview = await session.Read("shipments", "{}", false, token.Token);
 Require(preview.Documents.Count == 50 && preview.Limited, "The documents preview did not apply its limit.");
-Console.WriteLine("MongoDB collection access, typed BSON, filtering, aggregation, indexes, validation, and preview bounds passed.");
+// Server status: hello and buildInfo work for any account; serverStatus needs clusterMonitor, which the reader lacks.
+var serverStatus = await session.ServerStatus(token.Token);
+Require(serverStatus.Facts.Any(fact => fact.Name == "Version" && fact.Value.Length > 0) &&
+    serverStatus.Facts.Any(fact => fact.Name == "Role") &&
+    serverStatus.Facts.Any(fact => fact.Name == "Server status" && fact.Value.Contains("clusterMonitor", StringComparison.Ordinal)) &&
+    serverStatus.ActivityNote.Length > 0, "MongoDB server status failed.");
+// Schema map: a $sample of the whole shipments collection keeps every BSON type and nested path.
+var (sampled, estimated) = await session.Sample("shipments", 1000, token.Token);
+var shape = MongoSchema.Analyze(sampled);
+MongoSchema.Field Path(string path) => shape.Fields.Single(field => field.Path == path);
+Require(sampled.Count == 52 && estimated == 52 && shape.Sampled == 52 && shape.Fields[0].Path == "_id" &&
+    Path("_id").Present == 52 && Path("_id").Types.Keys.SequenceEqual(["objectId"]) &&
+    Path("state").Present == 52 && Path("state").Distinct.SetEquals(["received", "pending"]) &&
+    Path("cost").Types.Keys.SequenceEqual(["decimal"]) && Path("received").Types.Keys.SequenceEqual(["date"]) &&
+    Path("received").Examples.SequenceEqual(["2025-01-15 00:00:00Z"]) && Path("details").Types.Keys.SequenceEqual(["object"]) &&
+    Path("details.notes").Types.Keys.SequenceEqual(["array"]) && Path("reference").Present == 51 &&
+    MongoSchema.FilterFor(Path("reference")) == """{ "reference": { "$exists": true } }""",
+    $"The MongoDB schema sample was wrong: {string.Join(" / ", shape.Fields.Select(f => $"{f.Path}:{f.Present}:{MongoSchema.TypeMix(f, shape.Sampled)}"))}");
+var schemaReport = MongoSchema.Report("shipments", shape, estimated);
+Require(schemaReport.Figure!.Marks.Any(mark => mark.Key == "details.notes") && schemaReport.Sections[0].Table.Rows.Count == shape.Fields.Count &&
+    schemaReport.Sections[1].Table.Rows.Count == 0, "The MongoDB schema report was incomplete.");
+// Mixed types: the rarest type is what a click filters on; arrays of documents contribute their fields.
+var mixed = MongoSchema.Analyze([
+    """{"price":"12.50","tags":[{"name":"a"},{"name":{"$numberInt":"1"}}]}""",
+    """{"price":{"$numberDouble":"3.5"}}""", """{"price":{"$numberDouble":"4.0"}}""", """{"price":null}"""]);
+var price = mixed.Fields.Single(field => field.Path == "price");
+Require(price.Present == 4 && price.Types["double"] == 2 && price.Types["string"] == 1 && price.Types["null"] == 1 &&
+    MongoSchema.FilterFor(price) == """{ "price": { "$type": "string" } }""" &&
+    mixed.Fields.Single(field => field.Path == "tags.name").Types.Count == 2 &&
+    MongoSchema.Report("mixed", mixed, 4).Sections[1].Table.Rows.Count == 2, "MongoDB mixed-type analysis failed.");
+Console.WriteLine("MongoDB collection access, typed BSON, filtering, aggregation, indexes, validation, preview bounds, server status and schema sampling passed.");

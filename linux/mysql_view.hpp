@@ -1,6 +1,11 @@
 #pragma once
 
 #include "engine_page.hpp"
+#include "engine_query.hpp"
+#include "plan_steps.hpp"
+#include "server_window.hpp"
+#include "insight_window.hpp"
+#include "result_chart.hpp"
 #include "workspace_shortcut.hpp"
 #include "sql_language.hpp"
 
@@ -14,9 +19,10 @@ class MySqlView : public EnginePage {
     GtkWindow* window;
     GApplication* app;
     GtkWidget *address{}, *identity{}, *notice{}, *list{}, *editor{}, *table{}, *heading{};
+    std::unique_ptr<EngineQueryLibrary> queries;
     GtkWidget *comparisonPanel{}, *pairPicker{}, *comparisonNote{}, *comparisonTable{};
     GtkWidget *connect{}, *disconnect{}, *refresh{}, *rows{}, *columns{}, *history{}, *run{}, *plan{}, *digests{}, *previous{}, *next{}, *copy{}, *cancel{};
-    GtkWidget *exportCsv{}, *exportJson{};
+    GtkWidget *exportCsv{}, *exportJson{}, *chart{};
     GtkWidget *indexes{}, *foreignKeys{};
     std::unique_ptr<GCancellable, decltype(&g_object_unref)> operation{nullptr, g_object_unref};
     std::shared_ptr<const MySqlWorkspace> session;
@@ -71,6 +77,7 @@ class MySqlView : public EnginePage {
         gtk_button_set_label(GTK_BUTTON(connect), connected ? "Switch connection" : "Connect");
         gtk_widget_set_sensitive(connect, idle && *text(address));
         for (auto widget : {disconnect, refresh, list, editor, digests}) gtk_widget_set_sensitive(widget, idle && connected);
+        if (queries) queries->setSensitive(idle && connected);
         gtk_widget_set_sensitive(pairPicker, idle && !historyPairs.empty());
         for (auto widget : {rows, columns}) gtk_widget_set_sensitive(widget, idle && connected && selected);
         const bool hasTableMetadata = connected && selected && relations.at(selection()).hasTableMetadata();
@@ -84,6 +91,7 @@ class MySqlView : public EnginePage {
         gtk_widget_set_sensitive(previous, idle && selected && paging && page > 0);
         gtk_widget_set_sensitive(next, idle && selected && paging && result.truncated);
         for (auto button : {copy, exportCsv, exportJson}) gtk_widget_set_sensitive(button, idle && !result.columns.empty());
+        gtk_widget_set_sensitive(chart, idle && !result.rows.empty());
         gtk_widget_set_visible(cancel, !idle);
     }
 
@@ -163,6 +171,10 @@ class MySqlView : public EnginePage {
         updating = true;
         while (auto child = gtk_widget_get_first_child(list)) gtk_list_box_remove(GTK_LIST_BOX(list), child);
         relations = std::move(overview.relations);
+        if (queries) {
+            queries->catalog.clear();
+            for (const auto& relation : relations) queries->catalog.push_back({relation.name, relation.name, relation.kind == "VIEW" ? "View" : "Table"});
+        }
         for (size_t index = 0; index < relations.size(); ++index) {
             const auto& relation = relations[index];
             auto item = label((relation.name + " · " + relation.kind).c_str());
@@ -192,6 +204,7 @@ class MySqlView : public EnginePage {
             gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), "", 0);
             gtk_list_box_unselect_all(GTK_LIST_BOX(list));
             const auto engine = data->overview.engine;
+            if (queries) queries->connect(session->identity());
             showSchema(std::move(data->overview));
             announceConnected(endpoint, engine + " · " + session->identity());
         });
@@ -236,12 +249,24 @@ class MySqlView : public EnginePage {
     void query(bool explain) {
         if (!session) return;
         auto data = std::make_shared<Result>();
-        work(explain ? "Planning query…" : "Running query…", [current = session, source = sql(), explain, data](GCancellable* cancel) {
+        const auto source = sql();
+        const auto started = g_get_monotonic_time();
+        work(explain ? "Planning query…" : "Running query…", [current = session, source, explain, data](GCancellable* cancel) {
             *data = current->query(source, explain, cancel);
-        }, [this, data, explain] {
+        }, [this, data, explain, source, started] {
             paging = false;
+            if (!explain && queries) queries->record(source, "", data->rows.size(), (g_get_monotonic_time() - started) / 1000);
             showResult(std::move(*data), explain ? "Query plan" : "Query results");
             set(notice, std::to_string(result.rows.size()) + " rows" + (result.truncated ? " · Preview limited" : ""));
+            if (explain && !result.rows.empty() && !result.rows.front().empty()) {
+                const auto steps = PlanSteps::mySql(result.rows.front().front());
+                if (!steps.empty()) {
+                    if (auto previous = gtk_widget_get_first_child(table)) gtk_box_remove(GTK_BOX(table), previous);
+                    gtk_box_append(GTK_BOX(table), PlanSteps::widget(steps, PlanSteps::summary(steps)));
+                    const bool scans = std::ranges::any_of(steps, &PlanStep::fullScan);
+                    set(notice, "Plan with " + std::to_string(steps.size()) + " steps" + (scans ? " · includes a full table scan" : ""));
+                }
+            }
         });
     }
 
@@ -422,6 +447,7 @@ public:
             view->session.reset();
             gtk_editable_set_text(GTK_EDITABLE(view->address), "");
             gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(view->editor)), "", 0);
+            if (view->queries) view->queries->connect("");
             view->showSchema({});
             view->announceDisconnected();
             view->controls();
@@ -454,6 +480,40 @@ public:
             }, [view, result] { view->showSchema(std::move(*result)); });
         }));
         gtk_widget_add_css_class(refresh, "flat");
+        auto serverButton = gtk_button_new_with_label("Server status");
+        gtk_widget_add_css_class(serverButton, "flat");
+        gtk_widget_set_tooltip_text(serverButton, "Version, uptime, connections and what is running on the server now");
+        gtk_box_append(GTK_BOX(schemaTools), serverButton);
+        g_signal_connect_swapped(serverButton, "clicked", G_CALLBACK(+[](MySqlView* view) {
+            if (!view->session) return;
+            ServerWindow::open(GTK_WINDOW(view->window), "MySQL and MariaDB", [current = view->session](GCancellable* cancel) { return current->serverStatus(cancel); });
+        }), this);
+        // Health: statement digests, full scans, unused and redundant indexes, table I/O, lock waits and the latest
+        // deadlock, from the server's own instrumentation (README, MySQL and MariaDB health).
+        auto healthButton = gtk_button_new_with_label("Health");
+        gtk_widget_add_css_class(healthButton, "flat");
+        gtk_widget_set_tooltip_text(healthButton, "The slowest statements, full scans, unused and redundant indexes, lock waits and the latest deadlock");
+        gtk_box_append(GTK_BOX(schemaTools), healthButton);
+        g_signal_connect_swapped(healthButton, "clicked", G_CALLBACK(+[](MySqlView* view) {
+            if (!view->session) return;
+            auto reading = std::make_shared<MySqlHealth::Reading>();
+            InsightWindow::open(GTK_WINDOW(view->window), "MySQL and MariaDB health", "Health of this database",
+                [current = view->session, reading](GCancellable* cancel) {
+                    auto read = current->health(cancel);
+                    auto report = MySqlHealth::report(read);
+                    *reading = std::move(read);
+                    return report;
+                },
+                [view, reading](const std::shared_ptr<InsightWindow::State>& state, const std::string& key) {
+                    // A statement's bar copies its digest into the editor, with ? where its values were.
+                    const auto index = static_cast<size_t>(std::atoi(key.c_str()));
+                    if (!reading->digests || index >= reading->digests->size()) return;
+                    gtk_window_destroy(GTK_WINDOW(state->window));
+                    const auto& text = reading->digests->at(index).text;
+                    gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(view->editor)), text.c_str(), -1);
+                    set(view->notice, "Statement copied into the editor. Replace each ? with a value before running or explaining it.");
+                });
+        }), this);
         gtk_box_append(GTK_BOX(explorer), schemaTools);
         sidebarRoot = explorer;
 
@@ -482,6 +542,13 @@ public:
         plan = button(execution, "Explain plan", G_CALLBACK(+[](MySqlView* view) { view->query(true); }));
         digests = button(execution, "Statement digests", G_CALLBACK(+[](MySqlView* view) { view->statementDigests(); }));
         for (auto tool : {plan, digests}) gtk_widget_add_css_class(tool, "tool");
+        queries = std::make_unique<EngineQueryLibrary>(connectionLibrary(), "mysql", editor, QueryLanguage::mysql,
+            [this] { if (gtk_widget_is_sensitive(run)) query(false); });
+        queries->report = [this](const std::string& message) { set(notice, message); };
+        auto spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+        gtk_widget_set_hexpand(spacer, true);
+        gtk_box_append(GTK_BOX(execution), spacer);
+        gtk_box_append(GTK_BOX(execution), queries->widget());
         gtk_box_append(GTK_BOX(desk), execution);
         auto paging = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         heading = label("Results");
@@ -496,6 +563,11 @@ public:
         }));
         exportCsv = button(paging, "Export CSV", G_CALLBACK(+[](MySqlView* view) { view->exportResults(false); }));
         exportJson = button(paging, "Export JSON", G_CALLBACK(+[](MySqlView* view) { view->exportResults(true); }));
+        chart = button(paging, "Chart", G_CALLBACK(+[](MySqlView* view) {
+            ResultChart::open(GTK_WINDOW(view->window), view->gridOptions.projected(view->result));
+        }));
+        gtk_widget_set_tooltip_text(chart, "Chart the rows on this page: bar, line, area, scatter, donut or a single number");
+        gtk_widget_add_css_class(chart, "tool");
         for (auto tool : {previous, next, copy, exportCsv, exportJson}) gtk_widget_add_css_class(tool, "tool");
         gtk_box_append(GTK_BOX(desk), paging);
         table = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);

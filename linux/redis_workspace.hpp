@@ -1,6 +1,8 @@
 #pragma once
 
 #include "engine_uri.hpp"
+#include "server_overview.hpp"
+#include "redis_memory.hpp"
 
 #include <gio/gio.h>
 #include <hiredis/hiredis.h>
@@ -11,6 +13,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -125,6 +128,41 @@ private:
                 }
             }
             if (settings.database != "0") call({"SELECT", settings.database});
+        }
+
+        // Sends several commands at once and reads their replies in order; error replies are returned as they are,
+        // for the caller to treat as unavailable. The reply budget covers the whole batch.
+        std::vector<Reply> pipeline(const std::vector<std::vector<std::string>>& commands) {
+            std::string batch;
+            for (const auto& arguments : commands) {
+                std::vector<const char*> values;
+                std::vector<size_t> sizes;
+                for (const auto& argument : arguments) { values.push_back(argument.data()); sizes.push_back(argument.size()); }
+                char* output = nullptr;
+                const auto length = redisFormatCommandArgv(&output, values.size(), values.data(), sizes.data());
+                std::unique_ptr<char, decltype(&redisFreeCommand)> command(output, redisFreeCommand);
+                if (length < 0) throw std::runtime_error("Could not prepare the Redis request.");
+                batch.append(command.get(), static_cast<size_t>(length));
+            }
+            auto writer = g_io_stream_get_output_stream(G_IO_STREAM(stream.get()));
+            if (!g_output_stream_write_all(writer, batch.data(), batch.size(), nullptr, cancel, nullptr))
+                throw std::runtime_error("Could not send the Redis request.");
+            auto input = g_io_stream_get_input_stream(G_IO_STREAM(stream.get()));
+            std::array<char, 8192> buffer;
+            size_t received = 0;
+            std::vector<Reply> replies;
+            while (replies.size() < commands.size()) {
+                void* result = nullptr;
+                if (redisReaderGetReply(reader.get(), &result) != REDIS_OK)
+                    throw std::runtime_error("Redis returned an invalid or oversized response.");
+                if (result) { replies.emplace_back(static_cast<redisReply*>(result), freeReplyObject); continue; }
+                const auto size = g_input_stream_read(input, buffer.data(), buffer.size(), cancel, nullptr);
+                if (size <= 0) throw std::runtime_error("Redis stopped responding.");
+                received += static_cast<size_t>(size);
+                if (received > readLimit || redisReaderFeed(reader.get(), buffer.data(), size) != REDIS_OK)
+                    throw std::runtime_error("The Redis response exceeded the preview limit.");
+            }
+            return replies;
         }
 
         Reply call(std::initializer_list<std::string_view> arguments, bool allowUnavailable = false) {
@@ -323,6 +361,98 @@ public:
             groups[position->second].indexes.push_back(index);
         }
         return groups;
+    }
+
+    // Version, uptime, memory, throughput, cache hit rate and persistence from INFO, and the connected clients from
+    // CLIENT LIST when the account may run it.
+    ServerOverview serverStatus(GCancellable* cancellation) const {
+        Connection connection(*this, cancellation);
+        const auto info = ServerFacts::parseInfo(std::string(bytes(*connection.call({"INFO"}))));
+        const auto get = [&](const char* key) { const auto found = info.find(key); return found == info.end() ? std::string{} : found->second; };
+        std::string product = get("redis_version").empty() ? "" : "Redis";
+        if (const auto name = get("server_name"); !name.empty()) product = std::string(1, g_ascii_toupper(name[0])) + name.substr(1);
+        const auto version = get("valkey_version").empty() ? get("redis_version") : get("valkey_version");
+        std::string lastSave;
+        if (const auto seconds = ServerFacts::number(get("rdb_last_save_time")); seconds && *seconds > 0) {
+            std::unique_ptr<GDateTime, decltype(&g_date_time_unref)> time(g_date_time_new_from_unix_local(static_cast<gint64>(*seconds)), g_date_time_unref);
+            std::unique_ptr<char, decltype(&g_free)> text(time ? g_date_time_format(time.get(), "%x %X") : g_strdup(""), g_free);
+            lastSave = text.get();
+        }
+        std::string memory;
+        if (!get("used_memory_human").empty()) {
+            memory = get("used_memory_human") + " · peak " + get("used_memory_peak_human");
+            if (!get("maxmemory_human").empty() && get("maxmemory_human") != "0B") memory += " · limit " + get("maxmemory_human");
+        }
+        ServerOverview overview;
+        overview.facts = ServerFacts::kept({
+            {"Version", product.empty() ? version : product + " " + version}, {"Mode", get("redis_mode")}, {"Role", get("role")},
+            {"Up for", ServerFacts::uptime(ServerFacts::number(get("uptime_in_seconds")))},
+            {"Clients", get("connected_clients")}, {"Memory in use", memory}, {"Eviction policy", get("maxmemory_policy")},
+            {"Operations per second", get("instantaneous_ops_per_sec")},
+            {"Cache hit rate", ServerFacts::hitRate(ServerFacts::number(get("keyspace_hits")), ServerFacts::number(get("keyspace_misses")))},
+            {"Last snapshot", lastSave},
+            {"Append-only file", get("aof_enabled") == "1" ? "On" : get("aof_enabled") == "0" ? "Off" : ""}});
+        if (const auto clients = connection.call({"CLIENT", "LIST"}, true)) {
+            overview.activity = ServerFacts::parseClients(std::string(bytes(*clients)));
+            overview.note = "Connected clients. The connection DB Cowboy is using is included.";
+        } else {
+            overview.activity = ServerFacts::parseClients("");
+            overview.note = "Listing clients needs the CLIENT LIST permission for this account.";
+        }
+        return overview;
+    }
+
+    // A sample of up to RedisMemory::sampleSize keys from SCAN, each measured with MEMORY USAGE and described by TYPE,
+    // OBJECT ENCODING, OBJECT IDLETIME (OBJECT FREQ under an LFU policy) and PTTL, sent in batches so the sample costs
+    // few round trips. Keys that vanish while being read are left out (README, Redis memory).
+    RedisMemory::Sample memory(GCancellable* cancellation) const {
+        Connection connection(*this, cancellation);
+        RedisMemory::Sample sample;
+        sample.info = ServerFacts::parseInfo(std::string(bytes(*connection.call({"INFO"}))));
+        sample.lfu = sample.info.contains("maxmemory_policy") && sample.info["maxmemory_policy"].find("lfu") != std::string::npos;
+        sample.databaseSize = integer(*connection.call({"DBSIZE"}));
+        std::set<std::string> seen;
+        std::vector<std::string> keys;
+        std::string cursor = "0";
+        int rounds = 0;
+        do {
+            const auto reply = connection.call({"SCAN", cursor, "COUNT", "1000"});
+            const auto& page = scanResponse(*reply, cursor);
+            for (size_t i = 0; i < page.elements; ++i) {
+                const std::string key(bytes(*page.element[i]));
+                if (keys.size() < RedisMemory::sampleSize && seen.insert(key).second) keys.push_back(key);
+            }
+        } while (cursor != "0" && keys.size() < RedisMemory::sampleSize && ++rounds < 200);
+        const bool scanned = cursor == "0";
+        for (size_t start = 0; start < keys.size(); start += 200) {
+            if (cancellation && g_cancellable_is_cancelled(cancellation)) throw std::runtime_error("Redis read canceled.");
+            std::vector<std::vector<std::string>> commands;
+            const auto end = std::min(keys.size(), start + 200);
+            for (size_t i = start; i < end; ++i) {
+                const auto& key = keys[i];
+                commands.push_back({"MEMORY", "USAGE", key, "SAMPLES", "5"});
+                commands.push_back({"TYPE", key});
+                commands.push_back({"OBJECT", "ENCODING", key});
+                commands.push_back({"OBJECT", sample.lfu ? "FREQ" : "IDLETIME", key});
+                commands.push_back({"PTTL", key});
+            }
+            const auto replies = connection.pipeline(commands);
+            auto number = [](const Reply& reply) { return reply && reply->type == REDIS_REPLY_INTEGER ? static_cast<long long>(reply->integer) : -1LL; };
+            auto text = [](const Reply& reply) {
+                return reply && (reply->type == REDIS_REPLY_STRING || reply->type == REDIS_REPLY_STATUS) && reply->str ? std::string(reply->str, reply->len) : std::string{};
+            };
+            for (size_t i = start; i < end; ++i) {
+                const auto at = (i - start) * 5;
+                const auto usage = number(replies[at]);
+                if (usage < 0) continue;
+                const auto shown = display(keys[i]);
+                const auto age = number(replies[at + 3]);
+                sample.keys.push_back({shown, RedisMemory::prefixOf(shown), text(replies[at + 1]).empty() ? "none" : text(replies[at + 1]),
+                    text(replies[at + 2]), usage, sample.lfu ? -1 : age, sample.lfu ? age : -1, number(replies[at + 4])});
+            }
+        }
+        sample.complete = scanned && sample.keys.size() == keys.size();
+        return sample;
     }
 
     KeyPage scan(std::string_view pattern, std::string_view cursor, GCancellable* cancellation, bool verifyStandalone = false) const {

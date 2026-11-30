@@ -18,7 +18,21 @@ struct ArangoView: View {
     @Binding private var page: Int
     @Binding private var status: String
     @Binding private var operation: Task<Void, Never>?
+    @Binding private var aql: AqlState
+    @Environment(\.trail) private var theme
     private let startup: EngineStartupProbe?
+
+    /// The AQL view: the query, its bind parameters, and the last result or plan.
+    struct AqlState {
+        var active = false
+        var text = ""
+        var parameters = ""
+        var result: ArangoWorkspace.AqlResult?
+        var plan: ArangoWorkspace.AqlPlan?
+        var selected: Int?
+        var summary = "Run a query to see its results here. ArangoDB checks each query, and one that would change data is refused."
+        var recent: [EngineQuery] = []
+    }
 
     struct WorkspaceState {
         var session: ArangoWorkspace?
@@ -35,6 +49,7 @@ struct ArangoView: View {
         var page = 0
         var status = "Enter an ArangoDB connection URI."
         var operation: Task<Void, Never>?
+        var aql = AqlState()
     }
 
     init(state: Binding<WorkspaceState>, startup: EngineStartupProbe? = nil) {
@@ -54,6 +69,7 @@ struct ArangoView: View {
         _page = state.page
         _status = state.status
         _operation = state.operation
+        _aql = state.aql
     }
 
     var body: some View {
@@ -91,14 +107,17 @@ struct ArangoView: View {
     }
 
     private var tabs: [TrailTab] {
+        let query = TrailTab(id: "aql", title: "AQL", systemImage: "chevron.left.forwardslash.chevron.right", active: aql.active,
+                             select: { aql.active = true })
         if let session, let name = selectedCollection ?? selectedGraph {
             return [TrailTab(id: "object", title: name, systemImage: graph != nil ? "point.3.connected.trianglepath.dotted" : "doc.on.doc",
-                             active: true, select: {}, close: {
+                             active: !aql.active, select: { aql.active = false }, close: {
                                  if selectedGraph != nil { selectedGraph = nil } else { selectCollection(nil, in: session) }
-                             })]
+                             }), query]
         }
         if session != nil {
-            return [TrailTab(id: "database", title: sessionName ?? "ArangoDB", systemImage: "cylinder", active: true, select: {})]
+            return [TrailTab(id: "database", title: sessionName ?? "ArangoDB", systemImage: "cylinder", active: !aql.active,
+                             select: { aql.active = false }), query]
         }
         return [TrailTab(id: "connect", title: "Connect", systemImage: "bolt.horizontal", active: true, select: {})]
     }
@@ -145,12 +164,34 @@ struct ArangoView: View {
             }
         }
             .onChange(of: selectedGraph) { selected in
-                if selected != nil { selectCollection(nil, in: session) }
+                if selected != nil {
+                    aql.active = false
+                    selectCollection(nil, in: session)
+                }
             }
     }
 
+    private var aqlRow: ArangoWorkspace.AqlRow? { aql.result?.rows.first { $0.id == aql.selected } }
+
     @ViewBuilder private var inspector: some View {
-        if let collection {
+        if aql.active {
+            if let result = aql.result {
+                EngineInspector(engine: .arango, "Result", title: aqlRow?.title ?? "AQL query", facts: [
+                    EngineFact("Rows shown", result.rows.count.formatted() + (result.more ? " · more available" : "")),
+                    EngineFact("Server time", String(format: "%.1f ms", result.seconds * 1000)),
+                    EngineFact("Documents scanned", (result.scannedFull + result.scannedIndex).formatted()),
+                    EngineFact("By full scan", result.scannedFull.formatted())
+                ]) {
+                    Button("Copy JSON", action: copyRow).disabled(aqlRow == nil)
+                }
+            } else if let plan = aql.plan {
+                EngineInspector(engine: .arango, "Plan", title: "Execution plan", facts: [
+                    EngineFact("Steps", plan.steps.count.formatted()),
+                    EngineFact("Estimated cost", String(format: "%.1f", plan.cost)),
+                    EngineFact("Indexes used", plan.indexes.isEmpty ? "None" : plan.indexes.joined(separator: ", "))
+                ])
+            }
+        } else if let collection {
             EngineInspector(engine: .arango, collection.edge ? "Edge" : "Document", title: document?.title ?? collection.name,
                             facts: [
                                 EngineFact("Kind", collection.edge ? "Edge collection" : "Document collection"),
@@ -167,11 +208,158 @@ struct ArangoView: View {
         }
     }
 
-    private func content(_ session: ArangoWorkspace) -> some View {
+    @ViewBuilder private func content(_ session: ArangoWorkspace) -> some View {
+        if aql.active { aqlContent(session) } else { browserContent(session) }
+    }
+
+    private func aqlContent(_ session: ArangoWorkspace) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            TrailObjectHeader(path: sessionName ?? "ArangoDB", title: "AQL query", type: "Read-only",
+                              meta: "\(collections.count) collections") {
+                EngineServerButton(title: "ArangoDB", load: { [session] in try await session.serverStatus() })
+                EngineReadOnlyPill(engine: .arango)
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                EngineQueryBox(engine: .arango, identity: session.identity, language: .aql, text: $aql.text,
+                               parameters: $aql.parameters, height: 160, editable: operation == nil, report: { status = $0 },
+                               catalog: collections.map { .init(label: $0.name, insertion: $0.name, kind: $0.edge ? "Edge collection" : "Collection") })
+                TextField("Bind parameters (JSON)", text: $aql.parameters, prompt: Text(#"{"state": "received"}"#))
+                    .trailField(mono: true)
+                    .accessibilityLabel("AQL bind parameters")
+                HStack(spacing: 8) {
+                    Button("Run") { runAql(session, explain: false) }.buttonStyle(.trailPrimary)
+                        .keyboardShortcut(.return, modifiers: .command)
+                        .disabled(aql.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button("Explain") { runAql(session, explain: true) }
+                        .disabled(aql.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Spacer()
+                }
+                Text(aql.summary).font(.trail(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                if let plan = aql.plan {
+                    planView(plan)
+                } else if let result = aql.result {
+                    HSplitView {
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 6) {
+                                ForEach(result.rows) { row in rowCard(row) }
+                            }
+                        }
+                        .frame(minWidth: 200, idealWidth: 260)
+                        ScrollView {
+                            Text(aqlRow?.json ?? "Select a result to inspect its JSON.")
+                                .font(.trailMono(12.5)).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(12)
+                        }
+                        .trailPanel()
+                        .frame(minWidth: 260)
+                    }
+                } else {
+                    TrailEmptyState(text: "Write a query and choose Run, or Explain to see how ArangoDB would run it.")
+                }
+            }
+            .padding(.horizontal, 24).padding(.vertical, 12)
+        }
+    }
+
+    private func rowCard(_ row: ArangoWorkspace.AqlRow) -> some View {
+        let active = row.id == aql.selected
+        return Button { aql.selected = row.id } label: {
+            Text(row.title).font(.trailMono(12)).lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 10).fill(active ? Color.accentColor.opacity(0.10) : Color.clear))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.secondary.opacity(active ? 0.45 : 0.2), lineWidth: 1))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? AccessibilityTraits.isSelected : [])
+    }
+
+    private func planView(_ plan: ArangoWorkspace.AqlPlan) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                TrailCaps("Execution plan · steps in the order the server runs them").padding(.bottom, 6)
+                ForEach(plan.steps) { step in
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(step.label).font(.trail(13.5, .semibold))
+                                .foregroundStyle(step.fullScan ? theme.accent : Color.primary)
+                            if !step.detail.isEmpty { Text(step.detail).font(.trail(12)).foregroundStyle(.secondary) }
+                            if step.fullScan {
+                                Text("Reads every document. An index on the filtered fields would avoid this.")
+                                    .font(.trail(12)).foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer()
+                        Text("\(Int(step.items.rounded()).formatted()) items").font(.trail(12.5)).foregroundStyle(.secondary)
+                            .frame(width: 100, alignment: .trailing)
+                        Text(String(format: "cost %.1f", step.cost)).font(.trail(12.5)).foregroundStyle(.secondary)
+                            .frame(width: 100, alignment: .trailing)
+                    }
+                    .padding(.vertical, 8).padding(.leading, 12 + CGFloat(step.depth) * 20).padding(.trailing, 12)
+                    .accessibilityElement(children: .combine)
+                    Divider()
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    TrailCaps("Summary")
+                    Text(String(format: "Estimated cost %.1f", plan.cost))
+                    Text(plan.indexes.isEmpty ? "No index is used." : "Indexes used: " + plan.indexes.joined(separator: ", "))
+                    Text(plan.rules.isEmpty ? "No optimizer rules applied." : "Optimizer rules: " + plan.rules.joined(separator: ", "))
+                    ForEach(plan.warnings, id: \.self) { Text("Warning: " + $0) }
+                }
+                .font(.trail(12.5)).foregroundStyle(.secondary).padding(.top, 14)
+            }
+            .padding(12)
+        }
+        .trailPanel()
+    }
+
+    private func runAql(_ session: ArangoWorkspace, explain: Bool) {
+        let text = aql.text
+        let parameters = aql.parameters
+        let started = Date()
+        if explain {
+            work("Explaining the AQL query…", request: { try await session.explainAql(text, parameters: parameters) }) { plan in
+                aql.plan = plan
+                aql.result = nil
+                aql.summary = "Plan with \(plan.steps.count) steps · estimated cost \(String(format: "%.1f", plan.cost))" +
+                    (plan.steps.contains(where: \.fullScan) ? " · includes a full collection scan" : "")
+                status = "Plan ready."
+            }
+            return
+        }
+        work("Running the AQL query…", request: { try await session.runAql(text, parameters: parameters) }) { result in
+            aql.result = result
+            aql.plan = nil
+            aql.selected = result.rows.first?.id
+            let scanned = result.scannedFull + result.scannedIndex
+            aql.summary = (result.rows.isEmpty ? "No results" : "\(result.rows.count) results") +
+                (result.more ? " · showing the first \(ArangoWorkspace.aqlRowLimit)" : "") +
+                " · \(String(format: "%.1f", result.seconds * 1000)) ms on the server · \(scanned) documents scanned" +
+                (result.scannedFull > 0 ? " (\(result.scannedFull) by full scan)" : "") +
+                result.warnings.map { " · Warning: \($0)" }.joined()
+            status = "Query finished."
+            aql.recent = EngineConnectionLibrary.shared.record(.arango, identity: session.identity, text: text,
+                                                               parameters: parameters.trimmingCharacters(in: .whitespacesAndNewlines),
+                                                               rows: result.rows.count,
+                                                               milliseconds: Int64(Date().timeIntervalSince(started) * 1000))
+        }
+    }
+
+    private func copyRow() {
+        guard let aqlRow else { return }
+        NSPasteboard.general.clearContents()
+        if NSPasteboard.general.setString(aqlRow.json, forType: .string) { status = "Result copied." }
+    }
+
+    private func browserContent(_ session: ArangoWorkspace) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             TrailObjectHeader(path: (selectedCollection ?? selectedGraph) == nil ? "ArangoDB" : (sessionName ?? "ArangoDB"),
                               title: (selectedCollection ?? selectedGraph) ?? sessionName ?? "ArangoDB", type: headerBadge,
                               meta: collection == nil ? nil : "Page \(page + 1) · \(preview.documents.count) documents") {
+                if let graph { ArangoExploreButton(session: session, graph: graph) }
+                EngineServerButton(title: "ArangoDB", load: { [session] in try await session.serverStatus() })
                 EngineReadOnlyPill(engine: .arango)
             }
             if collection != nil {
@@ -296,6 +484,7 @@ struct ArangoView: View {
     }
 
     private func selectCollection(_ name: String?, in session: ArangoWorkspace) {
+        if name != nil { aql.active = false }
         guard operation == nil, name != selectedCollection else { return }
         selectedCollection = name
         clearPreview()
@@ -347,6 +536,10 @@ struct ArangoView: View {
             graphs = []
             selectedGraph = nil
             showCollections($0.1)
+            if aql.text.isEmpty, let starter = $0.1.first(where: { !$0.edge }) {
+                aql.text = "FOR doc IN \(starter.name)\n  SORT doc._key\n  LIMIT 20\n  RETURN doc"
+            }
+            aql.recent = EngineConnectionLibrary.shared.history(.arango, identity: $0.0.identity)
         }
     }
 
@@ -414,6 +607,7 @@ struct ArangoView: View {
         selectedCollection = nil
         selectedGraph = nil
         clearPreview()
+        aql = AqlState()
         status = "Enter an ArangoDB connection URI."
     }
 
@@ -483,6 +677,28 @@ struct ArangoView: View {
         }
         value = #""received""#
         guard showingPreviousRead else { throw EngineStartupProbe.Failure("The empty result lost its previous-read state.") }
+
+        aql.active = true
+        aql.text = "FOR s IN shipments FILTER s.state == @state RETURN s._key"
+        aql.parameters = #"{"state": "received"}"#
+        runAql(session, explain: false)
+        await operation?.value
+        guard aql.result?.rows.map(\.title) == ["001"], aql.recent.first?.text == aql.text else {
+            throw EngineStartupProbe.Failure("The AQL query with a bind parameter did not return its row or record it.")
+        }
+        aql.text = "FOR s IN shipments REMOVE s IN shipments"
+        runAql(session, explain: false)
+        await operation?.value
+        guard status.hasPrefix("This query changes data."), aql.result?.rows.map(\.title) == ["001"] else {
+            throw EngineStartupProbe.Failure("The AQL view did not refuse a query that writes.")
+        }
+        aql.text = "FOR s IN shipments FILTER s.state == 'received' RETURN s"
+        aql.parameters = ""
+        runAql(session, explain: true)
+        await operation?.value
+        guard aql.plan?.steps.contains(where: { $0.fullScan && $0.detail == "shipments" }) == true, aql.result == nil else {
+            throw EngineStartupProbe.Failure("The AQL plan did not show the full collection scan.")
+        }
         disconnect()
     }
 

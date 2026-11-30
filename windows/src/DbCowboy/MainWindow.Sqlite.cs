@@ -27,18 +27,20 @@ public sealed partial class MainWindow
         var closeFile = Button("Close file");
         var refresh = Button("Refresh schema");
         var relations = new ListView { SelectionMode = ListViewSelectionMode.Single };
-        var sql = new TextBox
-        {
-            Header = "SQLite query", PlaceholderText = "SELECT * FROM orders LIMIT 100;",
-            FontFamily = Trail.Mono, FontSize = 13, TextWrapping = TextWrapping.Wrap,
-            AcceptsReturn = true, MinHeight = 64, MaxHeight = 160
-        };
+        var sql = new EngineQueryEditor("sqlite", SqlDialect.Sqlite.Language, "SQLite query", height: 120);
         var output = new ResultGrid
         {
             InitialTitle = "SQLite workspace", InitialMessage = "Choose a table in the sidebar or run a SELECT query."
         };
         var header = ObjectHeader("sqlite");
         output.Inspect += InspectCell;
+        var (chartHost, chartToggle) = ChartableResults(output, "SQLite");
+        var planView = new PlanStepsView { Visibility = Visibility.Collapsed };
+        var resultArea = new Grid();
+        resultArea.Children.Add(chartHost);
+        resultArea.Children.Add(planView);
+        var space = new InsightPane(resultArea, "Space", "Show where the space in this SQLite file goes",
+            "A treemap of every table and index by the pages it uses, and the free pages a VACUUM would give back");
         AutomationProperties.SetName(relations, "SQLite tables and views");
         var resultHeading = Text("Results", 15);
         var rows = Button("Rows");
@@ -53,7 +55,10 @@ public sealed partial class MainWindow
         var integrity = Button("Check file integrity");
         var cancel = Button("Cancel");
         var export = Button("Export visible rows");
-        bool replacing = false, pagination = false, more = false;
+        bool replacing = false, pagination = false, more = false, showingPlan = false;
+        // Any other result replaces a plan on screen.
+        output.ViewChanged += () => { space.Hide(); };
+        output.ViewChanged += () => { if (planView.Visibility == Visibility.Visible && !showingPlan) { planView.Visibility = Visibility.Collapsed; chartHost.Visibility = Visibility.Visible; } };
         int page = 0;
 
         void UpdateControls()
@@ -61,7 +66,8 @@ public sealed partial class MainWindow
             bool idle = sqliteOperation is null, connected = sqliteSession is not null;
             bool selected = connected && relations.SelectedItem is SqliteWorkspace.Relation;
             openFile.IsEnabled = idle;
-            closeFile.IsEnabled = refresh.IsEnabled = relations.IsEnabled = sql.IsEnabled = integrity.IsEnabled = idle && connected;
+            closeFile.IsEnabled = refresh.IsEnabled = relations.IsEnabled = integrity.IsEnabled = space.Open.IsEnabled = space.Refresh.IsEnabled = idle && connected;
+            sql.IsEnabled = idle && connected;
             rows.IsEnabled = structure.IsEnabled = definition.IsEnabled = idle && selected;
             indexes.IsEnabled = foreignKeys.IsEnabled = idle && selected && relations.SelectedItem is SqliteWorkspace.Relation { Kind: "table" };
             previous.IsEnabled = idle && selected && pagination && page > 0;
@@ -91,15 +97,16 @@ public sealed partial class MainWindow
             relations.ItemsSource = schema.Relations;
             relations.SelectedItem = schema.Relations.FirstOrDefault(item => item.Name == prior);
             replacing = false;
+            sql.Catalog = schema.Relations.Select(item => new Completion(item.Name, item.Name, item.Kind == "view" ? "View" : "Table")).ToList();
             ResetResult();
             identity.Text = $"{Path.GetFileName(session.FilePath)} · SQLite {schema.SQLiteVersion} · {schema.JournalMode.ToUpperInvariant()}";
             notice.Text = $"{schema.Relations.Count:N0} tables and views · {schema.FileBytes:N0} bytes";
         }
 
-        async Task Work(string message, Func<CancellationToken, Task> operation)
+        async Task Work(string message, Func<CancellationToken, Task> operation, int seconds = 15)
         {
             if (sqliteOperation is not null) return;
-            using var cancelRead = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            using var cancelRead = new CancellationTokenSource(TimeSpan.FromSeconds(seconds));
             sqliteOperation = cancelRead;
             notice.Text = message;
             UpdateControls();
@@ -150,12 +157,22 @@ public sealed partial class MainWindow
         {
             if (sqliteSession is not { } session || string.IsNullOrWhiteSpace(sql.Text)) return;
             var statement = sql.Text;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
             var result = await Task.Run(() => session.Query(statement, plan, token), token);
             token.ThrowIfCancellationRequested();
+            if (!plan) sql.Record(statement, "", result.Table.Rows.Count, clock.ElapsedMilliseconds);
             pagination = false;
             resultHeading.Text = plan ? "SQLite query plan" : "SQLite query results";
+            var steps = plan ? PlanSteps.Sqlite(result.Table) : [];
+            showingPlan = steps.Count > 0;
             output.Show(result.Table);
-            notice.Text = $"{result.Table.Rows.Count:N0} rows" + (result.MoreRows ? " · Preview limited" : "");
+            showingPlan = false;
+            planView.Visibility = steps.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            chartHost.Visibility = steps.Count > 0 ? Visibility.Collapsed : Visibility.Visible;
+            if (steps.Count > 0) planView.Show(steps, PlanSteps.Summary(steps));
+            notice.Text = steps.Count > 0
+                ? $"Plan with {steps.Count:N0} steps" + (steps.Any(step => step.FullScan) ? " · includes a full table scan" : "")
+                : $"{result.Table.Rows.Count:N0} rows" + (result.MoreRows ? " · Preview limited" : "");
         });
 
         Task ShowMetadata(string title, string empty, string unit,
@@ -171,6 +188,23 @@ public sealed partial class MainWindow
                 notice.Text = result.Table.Rows.Count == 0 ? empty : $"{result.Table.Rows.Count:N0} {unit}" + (result.MoreRows ? " · Preview limited" : "");
             });
 
+        Task MeasureSpace() => Work("Measuring the SQLite file…", async token =>
+        {
+            if (sqliteSession is not { } session) return;
+            var measure = await Task.Run(() => session.Space(token), token);
+            token.ThrowIfCancellationRequested();
+            space.Show(SqliteSpace.Report(measure));
+            notice.Text = measure.Measured ? $"{measure.Items.Count:N0} tables and indexes measured" : "This SQLite build has no dbstat table; showing file totals.";
+        }, seconds: 60);
+        space.Open.Click += async (_, _) => await MeasureSpace();
+        space.RefreshRequested += async () => await MeasureSpace();
+        space.Figure.Picked += key =>
+        {
+            if ((relations.ItemsSource as IEnumerable<SqliteWorkspace.Relation>)?.FirstOrDefault(r => r.Name == key) is not { } relation) return;
+            space.Hide();
+            relations.SelectedItem = relation;
+        };
+
         Task CheckIntegrity() => Work("Checking SQLite file integrity…", async token =>
         {
             if (sqliteSession is not { } session) return;
@@ -179,6 +213,7 @@ public sealed partial class MainWindow
             pagination = more = false;
             resultHeading.Text = "SQLite file integrity";
             output.Show(result.Table);
+            space.Hide();
             notice.Text = result.Table.Rows.Count == 1 && (string)result.Table.Rows[0][0] == "ok"
                 ? "SQLite reported no integrity errors."
                 : $"SQLite reported integrity errors · {result.Table.Rows.Count:N0} messages shown" +
@@ -201,6 +236,7 @@ public sealed partial class MainWindow
             relations.ItemsSource = null;
             sqliteSession = session;
             sql.Text = "";
+            sql.Connect(session.FilePath);
             UpdateSchema(session, schema);
             saved.Connected(session.FilePath);
             RefreshShell();
@@ -228,6 +264,8 @@ public sealed partial class MainWindow
             sqliteSession = null;
             relations.ItemsSource = null;
             sql.Text = "";
+            sql.Catalog = [];
+            sql.Connect(null);
             ResetResult();
             identity.Text = "No file open";
             notice.Text = "Open a local SQLite database file.";
@@ -274,7 +312,9 @@ public sealed partial class MainWindow
                 (sqliteSession is { } current && current != source && current.ProtectsExportDestination(destination)));
         };
         cancel.Click += (_, _) => sqliteOperation?.Cancel();
-        sql.TextChanged += (_, _) => UpdateControls();
+        sql.Changed += UpdateControls;
+        sql.Report = message => notice.Text = message;
+        sql.RunRequested += async () => { if (execute.IsEnabled) await Query(false); };
         runSqliteQuery = async () => { if (execute.IsEnabled) await Query(false); };
         openSqlitePath = OpenPath;
         openSqliteFile = () => { InvokeButton(openFile); return Task.CompletedTask; };
@@ -293,10 +333,10 @@ public sealed partial class MainWindow
         var strip = Surface(ScrollTools(Row(saved.Picker, openFile, closeFile, integrity, saved.Save, saved.Remove, saved.Badge)), 12);
         engineConnectionStrips[SqliteRoute] = strip;
         var views = SegmentedButtons(0, rows, structure, indexes, foreignKeys);
-        var modeRow = CommandRow([views], [definition, previous, next, export]);
-        var sqlCard = Surface(Stack(sql, Row(execute, explain, cancel)), 14);
+        var modeRow = CommandRow([views], [space.Open, chartToggle, definition, previous, next, export]);
+        var sqlCard = Surface(Stack(sql.Editor, CommandRow([execute, explain, cancel], [sql.Library])), 14);
         resultHeading.Visibility = Visibility.Collapsed;
-        var layout = EnginePage(strip, header.Root, modeRow, sqlCard, notice, output);
+        var layout = EnginePage(strip, header.Root, modeRow, sqlCard, notice, space.Over());
         UpdateControls();
         return layout;
     }

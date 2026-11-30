@@ -37,6 +37,36 @@ foreach (var (full, saved, secret) in new[]
         $"A saved CQL address must drop only the password: {stored}");
 }
 
+// The WHERE check: what Cassandra would refuse, explained before the query is sent.
+CqlModel.Column Key(string name, string kind, int position, string order = "none") => new(name, kind, position, "int", order);
+var composite = new CqlModel.Model("legs", [Key("a", "partition_key", 0), Key("b", "partition_key", 1), Key("c1", "clustering", 0, "asc"),
+    Key("c2", "clustering", 1, "desc"), Key("s", "static", -1), Key("note", "regular", -1), Key("tagged", "regular", -1)], ["tagged"]);
+foreach (var (cql, expected) in new[]
+{
+    ("SELECT * FROM legs WHERE a = 1 AND b = 2", ""), ("SELECT * FROM fleet.legs WHERE a = 1 AND b IN (2, 3) AND c1 = 1 AND c2 > 3", ""),
+    ("SELECT * FROM legs", ""), ("SELECT * FROM legs WHERE token(a, b) > 0", ""), ("SELECT * FROM legs WHERE note = 'x' ALLOW FILTERING", ""),
+    ("SELECT * FROM legs WHERE tagged = 1", ""), ("SELECT * FROM other WHERE note = 1", ""), ("SELECT * FROM legs WHERE (c1, c2) > (1, 2)", ""),
+    ("SELECT * FROM legs WHERE a = 1", "partition key needs every column: b"),
+    ("SELECT * FROM \"legs\" WHERE a = 1 AND b = 2 AND c2 = 3", "has to be restricted before c2"),
+    ("SELECT * FROM legs WHERE a = 1 AND b = 2 AND c1 > 1 AND c2 = 3", "After a range on c1"),
+    ("SELECT * FROM legs WHERE c1 = 1", "Without the partition key"),
+    ("select * from LEGS where A = 1 and B = 2 and NOTE = 'where c1 = 1' -- and c2 = 2", "note isn't part of the primary key")
+})
+{
+    var problem = CqlModel.Check(composite, cql);
+    Require(expected.Length == 0 ? problem.Length == 0 : problem.Contains(expected, StringComparison.Ordinal), $"The CQL WHERE check was wrong for {cql}: {problem}");
+}
+Require(CqlModel.IndexTarget("values(tags)") == "tags" && CqlModel.IndexTarget("\"Note\"") == "Note" && CqlModel.Target("SELECT x FROM \"Fleet\".legs") == ("Fleet", "legs"),
+    "CQL index targets or query targets were read wrongly.");
+var card = CqlModel.Report(composite, 60, 0);
+Require(card.Figure!.Marks.Any(mark => mark.Key == "query") && card.Sections[0].Table.Rows.Count >= 8 &&
+    CqlModel.PartitionQuery(composite) == "SELECT * FROM legs WHERE a = ? AND b = ?", "The CQL data model card was incomplete.");
+var traced = CqlTrace.Report(new("10.0.0.1", 1200, "Execute CQL3 query", "now",
+    [new("10.0.0.1", "Native-1", 10, "Parsing"), new("10.0.0.2", "Read-1", 300, "Read 3 live rows and 412 tombstone cells"),
+     new("10.0.0.2", "Read-1", 500, "Merged data from memtables and 2 sstables"), new("10.0.0.1", "Native-1", 900, "Sending response")]));
+Require(traced.Facts.Any(f => f is { Name: "Tombstones read", Value: "412" }) && traced.Facts.Any(f => f is { Name: "SSTables merged", Value: "2" }) &&
+    traced.Figure!.Marks.Any(mark => mark.Role == "accent") && traced.Sections[0].Table.Rows.Count == 4, "The CQL trace report was wrong.");
+
 if (address is null)
 {
     Require(args.Contains("--parser-only"), "Set DBCOWBOY_TEST_CQL_URI or pass --parser-only.");
@@ -76,4 +106,18 @@ Require(second.Rows.Rows.Count == 5 && second.Continuation is null &&
 var query = await session.Query("SELECT ttl(note) AS remaining, note FROM shipments WHERE depot = 'western' AND sequence = 2", null, deadline.Token);
 Require(query.Rows.Rows.Count == 1 && (string)query.Rows.Rows[0]["note"] == "Shipment 2" &&
     int.TryParse((string)query.Rows.Rows[0]["remaining"], out var ttl) && ttl > 0, "CQL fault or TTL query failed.");
-Console.WriteLine($"{session.Engine} keyspace, partition metadata, native paging, TTL and typed values passed.");
+// Server status: the node and cluster from the system tables, and the clients table where the server has one.
+var serverStatus = await session.ServerStatus(deadline.Token);
+Require(serverStatus.Facts.Any(fact => fact.Name == "Engine" && fact.Value == session.Engine) &&
+    serverStatus.Facts.Any(fact => fact.Name == "Nodes" && fact.Value == "1") && serverStatus.ActivityNote.Length > 0 &&
+    (session.Engine != "Cassandra" || serverStatus.Activity.Rows.Count >= 1),
+    $"CQL server status failed: {serverStatus.ActivityNote}");
+// The data model of the fixture table, and a traced read of one partition.
+var shape = await session.Model(table, deadline.Token);
+Require(shape.Partition.Select(c => c.Name).SequenceEqual(["depot"]) && shape.Clustering.Single() is { Name: "sequence", Order: "asc" } &&
+    shape.Regular.Select(c => c.Name).SequenceEqual(["note", "packet", "tags"]) && shape.Indexed.SequenceEqual(["note"]) &&
+    CqlModel.Check(shape, "SELECT * FROM shipments WHERE sequence = 3").Contains("Without the partition key") &&
+    CqlModel.Check(shape, "SELECT * FROM shipments WHERE note = 'Shipment 3'").Length == 0, $"The CQL data model was read wrongly: {string.Join(" / ", shape.Columns)} idx {string.Join(",", shape.Indexed)} chk {CqlModel.Check(shape, "SELECT * FROM shipments WHERE sequence = 3")}");
+var trace = await session.Trace("SELECT * FROM shipments WHERE depot = 'western' LIMIT 5", deadline.Token);
+Require(trace.Events.Count > 0 && trace.DurationMicros > 0 && CqlTrace.Report(trace).Figure is not null, "The CQL trace was empty.");
+Console.WriteLine($"{session.Engine} keyspace, partition metadata, native paging, TTL, typed values, server status, data model and tracing passed.");

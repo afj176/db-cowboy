@@ -154,6 +154,9 @@ public sealed partial class MainWindow
         }
 
         var header = ObjectHeader("mongodb");
+        ServerPane server = null!;
+        Button? schemaOpen = null;
+        Action? hideSchema = null;
         var modeButtons = operations.Select(option => new Button { Content = option.Content }).ToArray();
         for (int i = 0; i < modeButtons.Length; i++) { int index = i; modeButtons[i].Click += (_, _) => mode.SelectedIndex = index; Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(modeButtons[i], operations[i].Content + " view"); }
         var modeSegments = SegmentedButtons(0, modeButtons);
@@ -176,6 +179,7 @@ public sealed partial class MainWindow
         address.PasswordChanged += (_, _) => UpdateControls();
         disconnectMongo.Click += (_, _) =>
         {
+            server?.Hide();
             mongoSession?.Dispose();
             mongoSession = null;
             engineTabs.Remove(MongoRoute);
@@ -212,6 +216,8 @@ public sealed partial class MainWindow
         void UpdateControls()
         {
             bool available = mongoOperation is null;
+            if (server is not null) server.Open.IsEnabled = available && mongoSession is not null;
+            if (schemaOpen is not null) schemaOpen.IsEnabled = available && mongoSession is not null && collections.SelectedItem is MongoWorkspace.Source;
             address.IsEnabled = database.IsEnabled = available;
             connectMongo.Content = mongoSession is null ? "Connect" : "Switch connection";
             connectMongo.IsEnabled = available && !string.IsNullOrWhiteSpace(address.Password);
@@ -407,6 +413,7 @@ public sealed partial class MainWindow
         collections.SelectionChanged += async (_, _) =>
         {
             if (repopulating) return;
+            hideSchema?.Invoke();
             var selected = collections.SelectedItem as MongoWorkspace.Source;
             if (selected?.IsView == true && queryMode >= 2) mode.SelectedIndex = 0;
             ClearDocuments();
@@ -432,6 +439,8 @@ public sealed partial class MainWindow
         modeRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         modeRow.Children.Add(modeSegments);
         var modeTools = Row(cancelMongo); Grid.SetColumn(modeTools, 1); modeRow.Children.Add(modeTools);
+        var serverSlot = new ContentControl();
+        modeTools.Children.Insert(0, serverSlot);
         mode.Visibility = Visibility.Collapsed;   // the segments above drive it
         var filterRow = new Grid { ColumnSpacing = 8 };
         filterRow.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
@@ -460,6 +469,51 @@ public sealed partial class MainWindow
         browser.Children.Add(listPane);
         Grid.SetColumn(treeScroll, 1); browser.Children.Add(treeScroll);
         var card = Surface(browser, 0, 12);
+        server = new ServerPane(card, "MongoDB");
+        serverSlot.Content = server.Open;
+        Task ReadServer() => Work("Reading server status…", async token =>
+        {
+            if (mongoSession is not { } current) return;
+            var overview = await current.ServerStatus(token);
+            token.ThrowIfCancellationRequested();
+            server.Show(overview);
+            notice.Text = $"MongoDB server · {overview.Activity.Rows.Count:N0} active";
+        });
+        server.Open.Click += async (_, _) => await ReadServer();
+        server.RefreshRequested += async () => await ReadServer();
+        server.Activity.Inspect += InspectCell;
+        execute.Click += (_, _) => server.Hide();
+
+        // Schema: field paths, presence and BSON types from a random sample (README, MongoDB schema).
+        var schema = new InsightPane(server.Over(), "Schema", "Show the shape of this collection's documents",
+            "Every field in a sample of documents: how often it appears, its BSON types, and examples");
+        modeTools.Children.Insert(0, schema.Open);
+        schemaOpen = schema.Open;
+        hideSchema = schema.Hide;
+        MongoSchema.Analysis? sampledShape = null;
+        Task ReadSchema() => Work("Sampling documents…", async token =>
+        {
+            if (mongoSession is not { } current || collections.SelectedItem is not MongoWorkspace.Source source) return;
+            var (sample, estimated) = await current.Sample(source.Name, MongoSchema.SampleSize, token);
+            token.ThrowIfCancellationRequested();
+            var analysis = await Task.Run(() => MongoSchema.Analyze(sample), token);
+            sampledShape = analysis;
+            schema.Show(MongoSchema.Report(source.Name, analysis, estimated));
+            notice.Text = $"{analysis.Fields.Count:N0} field paths in {analysis.Sampled:N0} sampled documents";
+        });
+        schema.Open.Click += async (_, _) => await ReadSchema();
+        schema.RefreshRequested += async () => await ReadSchema();
+        schema.Figure.Picked += async path =>
+        {
+            if (sampledShape?.Fields.FirstOrDefault(f => f.Path == path) is not { } field) return;
+            schema.Hide();
+            server.Hide();
+            mode.SelectedIndex = 0;
+            SelectSegment(modeSegments, 0);
+            query.Text = MongoSchema.FilterFor(field);
+            await ReadMongo();
+        };
+        execute.Click += (_, _) => schema.Hide();
 
         var page = new Grid { RowSpacing = 12 };
         foreach (var height in new[] { GridLength.Auto, GridLength.Auto, GridLength.Auto, GridLength.Auto, GridLength.Auto, new GridLength(1, GridUnitType.Star) })
@@ -469,7 +523,8 @@ public sealed partial class MainWindow
         Grid.SetRow(modeRow, 2); page.Children.Add(modeRow);
         Grid.SetRow(filterRow, 3); page.Children.Add(filterRow);
         Grid.SetRow(notice, 4); page.Children.Add(notice);
-        Grid.SetRow(card, 5); page.Children.Add(card);
+        var cardHost = schema.Over();
+        Grid.SetRow(cardHost, 5); page.Children.Add(cardHost);
         RenderMongoInspector();
         UpdateControls();
         return page;

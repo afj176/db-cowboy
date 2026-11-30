@@ -61,6 +61,85 @@ internal sealed class MongoWorkspace : IDisposable
         database = client.GetDatabase(databaseName);
     }
 
+    /// <summary>
+    /// Version, role and replica set from hello and buildInfo; uptime, connections and operation counts from
+    /// serverStatus when the account may read it; and this account's running operations from $currentOp.
+    /// </summary>
+    public async Task<ServerOverview> ServerStatus(CancellationToken token)
+    {
+        var admin = client.GetDatabase("admin");
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
+        limit.CancelAfter(Timeout);
+        var hello = await admin.RunCommandAsync<BsonDocument>(new BsonDocument("hello", 1), cancellationToken: limit.Token).ConfigureAwait(false);
+        var build = await admin.RunCommandAsync<BsonDocument>(new BsonDocument("buildInfo", 1), cancellationToken: limit.Token).ConfigureAwait(false);
+        BsonDocument? status = null;
+        try { status = await admin.RunCommandAsync<BsonDocument>(new BsonDocument("serverStatus", 1), cancellationToken: limit.Token).ConfigureAwait(false); }
+        catch (MongoCommandException error) when (error.Code == 13) { }
+        string Text(BsonDocument? document, params string[] path)
+        {
+            BsonValue? value = document;
+            foreach (var part in path) value = value is BsonDocument inner && inner.TryGetValue(part, out var next) ? next : null;
+            return value is null || value.IsBsonNull ? "" : value.IsNumeric ? value.ToDouble().ToString("N0", System.Globalization.CultureInfo.InvariantCulture) : value.ToString() ?? "";
+        }
+        var role = hello.GetValue("isWritablePrimary", hello.GetValue("ismaster", false)).ToBoolean()
+            ? hello.Contains("setName") ? "Primary" : "Standalone"
+            : hello.GetValue("secondary", false).ToBoolean() ? "Secondary" : "Other member";
+        var opcounters = status?.GetValue("opcounters", null) as BsonDocument;
+        var facts = ServerFacts.Kept(
+            ("Version", Text(build, "version")),
+            ("Role", role),
+            ("Replica set", Text(hello, "setName")),
+            ("Up for", status is null ? "" : ServerFacts.Uptime(status.GetValue("uptime", 0).ToDouble())),
+            ("Connections", status is null ? "" : $"{Text(status, "connections", "current")} open · {Text(status, "connections", "available")} available"),
+            ("Operations since start", opcounters is null ? "" : string.Join(" · ",
+                new[] { "query", "insert", "update", "delete", "getmore", "command" }.Select(name => $"{name} {Text(opcounters, name)}"))),
+            ("Memory in use", status is null ? "" : $"{Text(status, "mem", "resident")} MB"),
+            ("Server status", status is null ? "Uptime, connections and counters need the clusterMonitor role." : ""));
+        var activity = ServerFacts.Table("Operation", "Type", "Namespace", "Seconds", "Client", "Description");
+        string note;
+        try
+        {
+            var pipeline = new[] { new BsonDocument("$currentOp", new BsonDocument { { "allUsers", false }, { "idleConnections", false } }), new BsonDocument("$limit", 100) };
+            using var cursor = await admin.AggregateAsync<BsonDocument>(pipeline, cancellationToken: limit.Token).ConfigureAwait(false);
+            foreach (var op in await cursor.ToListAsync(limit.Token).ConfigureAwait(false))
+                activity.Rows.Add(Text(op, "opid"), Text(op, "op"), Text(op, "ns"), Text(op, "secs_running"), Text(op, "client"),
+                    op.TryGetValue("command", out var command) && command is BsonDocument body ? Shorten(body.ToJson()) : Text(op, "desc"));
+            note = "Operations this account is running now. Other users' operations need the inprog privilege.";
+        }
+        catch (MongoCommandException error) { note = $"Running operations are unavailable: {error.ErrorMessage}"; }
+        return new ServerOverview(facts, activity, note);
+    }
+
+    static string Shorten(string text) => text.Length > 300 ? text[..300] + "…" : text;
+
+    /// <summary>
+    /// A random sample of a collection's documents as canonical Extended JSON, for the schema map, and the estimated
+    /// document count. $sample reads only; a view is sampled through its own pipeline.
+    /// </summary>
+    public async Task<(IReadOnlyList<string> Documents, long Estimated)> Sample(string name, int size, CancellationToken token)
+    {
+        if (!collections.TryGetValue(name, out var source)) throw new ArgumentException("Select an available collection or view.");
+        var collection = database.GetCollection<BsonDocument>(name);
+        long estimated = 0;
+        if (!source.IsView)
+            try { estimated = await collection.EstimatedDocumentCountAsync(new EstimatedDocumentCountOptions { MaxTime = Timeout }, token); }
+            catch (MongoCommandException) { }
+        var pipeline = PipelineDefinition<BsonDocument, BsonDocument>.Create(new BsonDocument("$sample", new BsonDocument("size", size)));
+        using var cursor = await collection.AggregateAsync(pipeline, new AggregateOptions { MaxTime = TimeSpan.FromSeconds(30), BatchSize = 200 }, token);
+        var settings = new MongoDB.Bson.IO.JsonWriterSettings { OutputMode = MongoDB.Bson.IO.JsonOutputMode.CanonicalExtendedJson };
+        var documents = new List<string>();
+        long bytes = 0;
+        while (await cursor.MoveNextAsync(token))
+            foreach (var document in cursor.Current)
+            {
+                var text = document.ToJson(settings);
+                bytes += text.Length;
+                documents.Add(text);
+                if (bytes > 64L * 1024 * 1024) return (documents, Math.Max(estimated, documents.Count));
+            }
+        return (documents, Math.Max(estimated, documents.Count));
+    }
+
     public async Task<IReadOnlyList<Source>> RefreshCollections(CancellationToken token)
     {
         using var cursor = await database.ListCollectionNamesAsync(

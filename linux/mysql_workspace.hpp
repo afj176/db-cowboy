@@ -1,6 +1,8 @@
 #pragma once
 
 #include "engine_uri.hpp"
+#include "server_overview.hpp"
+#include "mysql_health.hpp"
 #include "system_ca.hpp"
 
 #include "database.hpp"
@@ -469,6 +471,116 @@ public:
                 throw;
             }
         }
+    }
+
+    // Reads the server's health instrumentation (README, MySQL and MariaDB health). Each part is read on its own, so a
+    // missing privilege or a server with performance_schema off costs only that part, with the reason in its note.
+    MySqlHealth::Reading health(GCancellable* cancel) const {
+        Connection connection(*this, cancel);
+        MySqlHealth::Reading reading;
+        auto part = [&](const std::function<void()>& read) -> std::string {
+            try { read(); return ""; }
+            catch (const StatementError& error) {
+                // 1044, 1142, 1143: no access to the database, table or column; 1227: a privilege such as PROCESS is missing.
+                if (error.code == 1044 || error.code == 1142 || error.code == 1143 || error.code == 1227)
+                    return std::string("This account can't read it: ") + error.what();
+                return error.what();
+            }
+        };
+        for (const auto& row : connection.rows(R"SQL(
+            SHOW GLOBAL STATUS WHERE Variable_name IN ('Innodb_buffer_pool_read_requests','Innodb_buffer_pool_reads','Select_scan',
+              'Select_full_join','Created_tmp_tables','Created_tmp_disk_tables','Slow_queries')
+        )SQL", 20).rows) {
+            if (row.size() < 2) continue;
+            std::string key = row[0];
+            for (auto& c : key) c = static_cast<char>(g_ascii_tolower(c));
+            reading.status[key] = row[1];
+        }
+        const auto enabled = connection.rows("SELECT @@performance_schema", 1);
+        reading.performanceSchema = !enabled.rows.empty() && (enabled.rows[0][0] == "1" || enabled.rows[0][0] == "ON");
+        const std::string off = "performance_schema is off on this server, so there are no statement or index statistics. Start the server with performance_schema=ON to collect them.";
+        auto number = [](const std::string& text) { return ServerFacts::number(text).value_or(0); };
+        if (reading.performanceSchema) {
+            reading.digestNote = part([&] {
+                std::vector<MySqlHealth::Digest> digests;
+                for (const auto& row : connection.rows(MySqlHealth::digestQuery, 50, 20000).rows)
+                    digests.push_back({row[0], row[1], static_cast<long long>(number(row[2])), number(row[3]), number(row[4]),
+                        static_cast<long long>(number(row[5])), static_cast<long long>(number(row[6])), static_cast<long long>(number(row[7])),
+                        static_cast<long long>(number(row[8])), static_cast<long long>(number(row[9]))});
+                reading.digests = std::move(digests);
+            });
+            reading.unusedNote = part([&] { reading.unused = connection.rows(MySqlHealth::unusedIndexQuery, 200); });
+            reading.tableIoNote = part([&] {
+                Result table = Figures::table({"Schema", "Table", "Reads", "Writes", "Time"});
+                for (const auto& row : connection.rows(MySqlHealth::tableIoQuery, 25).rows)
+                    Figures::addRow(table, {row[0], row[1], MySqlHealth::grouped(static_cast<long long>(number(row[2]))),
+                        MySqlHealth::grouped(static_cast<long long>(number(row[3]))), MySqlHealth::picos(number(row[4]))});
+                reading.tableIo = std::move(table);
+            });
+        } else reading.digestNote = reading.unusedNote = reading.tableIoNote = off;
+        reading.indexNote = part([&] {
+            std::vector<MySqlHealth::IndexColumn> columns;
+            for (const auto& row : connection.rows(MySqlHealth::indexColumnsQuery, 20000).rows)
+                columns.push_back({row[0], row[1], row[2], row[3] == "0", static_cast<int>(number(row[4])), row[5],
+                    static_cast<long long>(number(row[6])), row[7]});
+            reading.indexes = std::move(columns);
+        });
+        const auto version = connection.rows("SELECT VERSION()", 1);
+        const bool mariaDb = !version.rows.empty() && version.rows[0][0].find("MariaDB") != std::string::npos;
+        reading.lockNote = part([&] { reading.lockWaits = connection.rows(mariaDb ? MySqlHealth::mariaDbLockWaitQuery : MySqlHealth::mySqlLockWaitQuery, 50); });
+        reading.innodbNote = part([&] {
+            const auto status = connection.rows("SHOW ENGINE INNODB STATUS", 1, 1'000'000);
+            if (!status.rows.empty() && status.rows[0].size() > 2) reading.innodbStatus = status.rows[0][2];
+        });
+        if (!reading.innodbNote.empty()) reading.innodbNote = "The latest deadlock needs the PROCESS privilege. " + reading.innodbNote;
+        return reading;
+    }
+
+    // Version, uptime, connections, query rate and InnoDB buffer pool hit rate, and the connections running something
+    // now. Without the PROCESS privilege the list holds only this account's connections.
+    ServerOverview serverStatus(GCancellable* cancel) const {
+        Connection connection(*this, cancel);
+        std::map<std::string, std::string> status;
+        for (const auto& row : connection.rows(R"SQL(
+            SHOW GLOBAL STATUS WHERE Variable_name IN ('Uptime','Threads_connected','Threads_running','Questions',
+              'Slow_queries','Innodb_buffer_pool_read_requests','Innodb_buffer_pool_reads','Aborted_connects')
+        )SQL", 20).rows) {
+            if (row.size() < 2) continue;
+            std::string key = row[0];
+            for (auto& c : key) c = static_cast<char>(g_ascii_tolower(c));
+            status[key] = row[1];
+        }
+        const auto server = connection.rows("SELECT VERSION(), @@version_comment, @@max_connections", 1);
+        const auto get = [&](std::string key) {
+            for (auto& c : key) c = static_cast<char>(g_ascii_tolower(c));
+            return status.contains(key) ? status[key] : std::string{};
+        };
+        const auto first = server.rows.empty() ? std::vector<std::string>{} : server.rows.front();
+        std::string version = first.empty() ? "" : first[0];
+        if (first.size() > 1 && !first[1].empty()) version += " · " + first[1];
+        const auto uptime = ServerFacts::number(get("Uptime")), questions = ServerFacts::number(get("Questions"));
+        const auto requests = ServerFacts::number(get("Innodb_buffer_pool_read_requests"));
+        const auto reads = ServerFacts::number(get("Innodb_buffer_pool_reads"));
+        std::string rate;
+        if (uptime && questions && *uptime > 0) {
+            std::unique_ptr<char, decltype(&g_free)> text(g_strdup_printf("%.1f", *questions / *uptime), g_free);
+            rate = text.get();
+        }
+        ServerOverview overview;
+        overview.facts = ServerFacts::kept({
+            {"Version", version}, {"Up for", ServerFacts::uptime(uptime)},
+            {"Connections", get("Threads_connected").empty() ? "" : get("Threads_connected") + " of " + (first.size() > 2 ? first[2] : "?") + " allowed"},
+            {"Running now", get("Threads_running")}, {"Queries per second", rate}, {"Slow queries", get("Slow_queries")},
+            {"Buffer pool hit rate", requests && reads ? ServerFacts::hitRate(*requests - *reads, *reads) : ""},
+            {"Failed connection attempts", get("Aborted_connects")}});
+        overview.activity = connection.rows(R"SQL(
+            SELECT ID AS `Connection`, USER AS `User`, HOST AS `Host`, DB AS `Database`, COMMAND AS `Command`,
+                   TIME AS `Seconds`, STATE AS `State`, LEFT(INFO, 300) AS `Statement`
+            FROM information_schema.PROCESSLIST WHERE COMMAND NOT IN ('Sleep', 'Daemon', 'Binlog Dump')
+            ORDER BY TIME DESC LIMIT 100
+        )SQL", 100);
+        overview.note = "Connections running something now, longest first. Idle connections are hidden. Without the PROCESS privilege only this account's connections are listed.";
+        return overview;
     }
 
     Result query(const std::string& sql, bool plan, GCancellable* cancel) const {

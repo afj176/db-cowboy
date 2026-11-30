@@ -104,7 +104,10 @@ internal sealed class RedisWorkspace : IDisposable
             ConnectTimeout = 5_000,
             SyncTimeout = 5_000,
             AsyncTimeout = 5_000,
-            BacklogPolicy = BacklogPolicy.FailFast
+            BacklogPolicy = BacklogPolicy.FailFast,
+            // The library counts INFO and CLIENT LIST as admin commands. This workspace sends only the reads written
+            // in this class, never a command the user types, and the server's ACL still decides what is allowed.
+            AllowAdmin = true
         };
         var pending = ConnectionMultiplexer.ConnectAsync(options);
         ConnectionMultiplexer? connected = null;
@@ -130,6 +133,112 @@ internal sealed class RedisWorkspace : IDisposable
     {
         try { (await pending.ConfigureAwait(false)).Dispose(); }
         catch (RedisException) { }
+    }
+
+    /// <summary>Reads INFO into its sections' name and value pairs.</summary>
+    internal static Dictionary<string, string> ParseInfo(string text)
+    {
+        var values = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var line in text.Split('\n'))
+        {
+            var trimmed = line.TrimEnd('\r');
+            if (trimmed.Length == 0 || trimmed[0] == '#') continue;
+            var colon = trimmed.IndexOf(':');
+            if (colon > 0) values[trimmed[..colon]] = trimmed[(colon + 1)..];
+        }
+        return values;
+    }
+
+    /// <summary>
+    /// Version, uptime, memory, throughput, cache hit rate, persistence and replication from INFO, and the connected
+    /// clients from CLIENT LIST when the account may run it.
+    /// </summary>
+    public async Task<ServerOverview> ServerStatus(CancellationToken token)
+    {
+        // The library's own server calls, which it allows without admin mode; the server's ACL still decides.
+        var server = connection.GetServer(connection.GetEndPoints()[0]);
+        var info = ParseInfo(await server.InfoRawAsync().WaitAsync(token).ConfigureAwait(false) ?? "");
+        string Get(string name) => info.TryGetValue(name, out var value) ? value : "";
+        var product = Get("redis_version").Length > 0 ? "Redis" : "";
+        if (Get("server_name") is { Length: > 0 } name) product = char.ToUpperInvariant(name[0]) + name[1..];
+        var lastSave = long.TryParse(Get("rdb_last_save_time"), out var seconds) && seconds > 0
+            ? DateTimeOffset.FromUnixTimeSeconds(seconds).ToLocalTime().ToString("g", System.Globalization.CultureInfo.CurrentCulture) : "";
+        var facts = ServerFacts.Kept(
+            ("Version", $"{product} {Get("valkey_version").OrIfEmpty(Get("redis_version"))}".Trim()),
+            ("Mode", Get("redis_mode")),
+            ("Role", Get("role")),
+            ("Up for", ServerFacts.Uptime(ServerFacts.Number(Get("uptime_in_seconds")))),
+            ("Clients", Get("connected_clients")),
+            ("Memory in use", Get("used_memory_human").Length == 0 ? "" :
+                $"{Get("used_memory_human")} · peak {Get("used_memory_peak_human")}" + (Get("maxmemory_human") is { Length: > 0 } cap && cap != "0B" ? $" · limit {cap}" : "")),
+            ("Eviction policy", Get("maxmemory_policy")),
+            ("Operations per second", Get("instantaneous_ops_per_sec")),
+            ("Cache hit rate", ServerFacts.HitRate(ServerFacts.Number(Get("keyspace_hits")), ServerFacts.Number(Get("keyspace_misses")))),
+            ("Last snapshot", lastSave),
+            ("Append-only file", Get("aof_enabled") switch { "1" => "On", "0" => "Off", _ => "" }));
+        var activity = ServerFacts.Table("Client", "Address", "Name", "Database", "Seconds idle", "Last command");
+        string note;
+        try
+        {
+            foreach (var client in (await server.ClientListAsync().WaitAsync(token).ConfigureAwait(false)).Take(200))
+                activity.Rows.Add(client.Id.ToString(System.Globalization.CultureInfo.InvariantCulture), client.Address?.ToString() ?? "",
+                    client.Name ?? "", client.Database.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    client.IdleSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture), client.LastCommand ?? "");
+            note = "Connected clients. The connection DB Cowboy is using is included.";
+        }
+        catch (RedisServerException error) when (error.Message.Contains("NOPERM", StringComparison.Ordinal) || error.Message.Contains("permission", StringComparison.OrdinalIgnoreCase))
+        { note = "Listing clients needs the CLIENT LIST permission for this account."; }
+        return new ServerOverview(facts, activity, note);
+    }
+
+    /// <summary>
+    /// A sample of up to <see cref="RedisMemory.SampleSize"/> keys from SCAN, each measured with MEMORY USAGE and
+    /// described by TYPE, OBJECT ENCODING, OBJECT IDLETIME (OBJECT FREQ under an LFU policy) and PTTL, sent together so
+    /// the sample costs few round trips. Keys that vanish while being read are left out.
+    /// </summary>
+    public async Task<RedisMemory.Sample> Memory(CancellationToken token)
+    {
+        var server = connection.GetServer(connection.GetEndPoints()[0]);
+        var info = ParseInfo(await server.InfoRawAsync().WaitAsync(token).ConfigureAwait(false) ?? "");
+        var lfu = info.TryGetValue("maxmemory_policy", out var policy) && policy.Contains("lfu", StringComparison.Ordinal);
+        var size = (long)await Execute("DBSIZE", token).ConfigureAwait(false);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var keys = new List<byte[]>();
+        string cursor = "0";
+        int rounds = 0;
+        do
+        {
+            var (next, found) = ReadScan(await Execute("SCAN", token, cursor, "COUNT", 1000).ConfigureAwait(false));
+            foreach (var key in found.Select(Bytes))
+                if (keys.Count < RedisMemory.SampleSize && seen.Add(Convert.ToBase64String(key))) keys.Add(key);
+            cursor = next;
+        } while (cursor != "0" && keys.Count < RedisMemory.SampleSize && ++rounds < 200);
+        var complete = cursor == "0";
+        var measured = new List<RedisMemory.Key>();
+        foreach (var batch in keys.Chunk(200))
+        {
+            token.ThrowIfCancellationRequested();
+            var reads = batch.Select(raw =>
+            {
+                RedisKey key = raw;
+                Task<RedisResult> Safe(string command, params object[] arguments) =>
+                    database.ExecuteAsync(command, arguments).ContinueWith(task => task.IsCompletedSuccessfully ? task.Result : RedisResult.Create(RedisValue.Null),
+                        TaskScheduler.Default);
+                return (Raw: raw, Usage: Safe("MEMORY", "USAGE", key, "SAMPLES", 5), Type: Safe("TYPE", key), Encoding: Safe("OBJECT", "ENCODING", key),
+                    Age: Safe("OBJECT", lfu ? "FREQ" : "IDLETIME", key), Ttl: Safe("PTTL", key));
+            }).ToList();
+            await Task.WhenAll(reads.SelectMany(r => new[] { r.Usage, r.Type, r.Encoding, r.Age, r.Ttl })).WaitAsync(token).ConfigureAwait(false);
+            foreach (var read in reads)
+            {
+                var usage = read.Usage.Result;
+                if (usage.IsNull) continue;
+                var display = Display(read.Raw);
+                long Number(RedisResult result) => result.IsNull ? -1 : (long)result;
+                measured.Add(new(display, RedisMemory.PrefixOf(display), (string?)read.Type.Result ?? "none", (string?)read.Encoding.Result ?? "",
+                    (long)usage, lfu ? -1 : Number(read.Age.Result), lfu ? Number(read.Age.Result) : -1, Number(read.Ttl.Result)));
+            }
+        }
+        return new RedisMemory.Sample(size, measured, complete && measured.Count == keys.Count, lfu, info);
     }
 
     Task<RedisResult> Execute(string command, CancellationToken token, params object[] arguments)

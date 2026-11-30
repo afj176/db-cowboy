@@ -126,4 +126,24 @@ foreach (var (key, type, middle, end) in new[] {
     var reset = await workspace.Inspect(raw, "*", type == "list" ? "zset:100" : "list:100", token.Token);
     Require(reset.Entries[0] == first.Entries[0], "A Redis continuation for a different data type must restart at the first page.");
 }
-Console.WriteLine("Redis endpoint, bounded SCAN, field filtering, binary preview, TTL and data type checks passed.");
+// Server status from INFO, and the connected clients (the fixture account may run CLIENT LIST).
+var parsedInfo = RedisWorkspace.ParseInfo("# Server\r\nredis_version:8.0.2\r\nuptime_in_seconds:90\r\n\r\n# Stats\r\nkeyspace_hits:3\r\n");
+Require(parsedInfo["redis_version"] == "8.0.2" && parsedInfo["keyspace_hits"] == "3" && parsedInfo.Count == 3, "Redis INFO was not read.");
+var serverStatus = await workspace.ServerStatus(token.Token);
+Require(serverStatus.Facts.Any(fact => fact.Name == "Version" && fact.Value.Length > 0) &&
+    serverStatus.Facts.Any(fact => fact.Name == "Memory in use") && serverStatus.Activity.Rows.Count >= 1,
+    "Redis server status or client list failed.");
+// Memory: every key in the fixture database is measured, grouped by prefix, with its type, encoding and expiry.
+var memory = await workspace.Memory(token.Token);
+var memoryReport = RedisMemory.Report(memory);
+var prefixes = memory.Keys.GroupBy(key => key.Prefix).ToDictionary(group => group.Key, group => group.ToList());
+Require(memory.Complete && memory.Keys.Count == memory.DatabaseSize && memory.DatabaseSize > 280 && !memory.Lfu &&
+    prefixes["scan"].Count == 280 && prefixes["scan"].All(key => key is { Type: "string", Encoding: "embstr", Bytes: > 0, TtlMilliseconds: -1, Idle: >= 0 }) &&
+    prefixes["shipment"].Any(key => key is { Display: "shipment:2048", Type: "hash", TtlMilliseconds: > 0 }) &&
+    prefixes["page"].Any(key => key is { Display: "page:stream", Type: "stream" }) && !memory.Keys.Any(key => key.Display == "unrelated") &&
+    memoryReport.Figure!.Marks.Any(mark => mark.Kind == "Rect" && mark.Key == "scan") &&
+    memoryReport.Sections[0].Table.Rows.Count == prefixes.Count && memoryReport.Facts.Any(fact => fact.Name == "Keys with an expiry"),
+    $"The Redis memory sample was wrong: {memory.Keys.Count} of {memory.DatabaseSize}, {string.Join(", ", prefixes.Keys)}");
+Require(RedisMemory.Pattern("a*b?[c]") == @"a\*b\?\[c\]:*" && RedisMemory.PrefixOf("user:1:name") == "user" && RedisMemory.PrefixOf(":lead") == "" &&
+    RedisMemory.PrefixOf("plain") == "", "Redis prefix patterns were not escaped.");
+Console.WriteLine("Redis endpoint, bounded SCAN, field filtering, binary preview, TTL, data type, server status and memory checks passed.");

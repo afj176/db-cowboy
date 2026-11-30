@@ -59,6 +59,45 @@ public:
 
     bool ready() const { return store && loadError.empty(); }
 
+    // Queries saved by name for one engine, by name.
+    std::vector<EngineSavedQuery> saved(const std::string& engine) const {
+        std::vector<EngineSavedQuery> result;
+        if (!store) return result;
+        try {
+            for (auto& item : store->engineSavedQueries()) if (item.engine == engine) result.push_back(std::move(item));
+        } catch (const std::exception&) {}
+        std::ranges::sort(result, [](const auto& a, const auto& b) { return g_utf8_collate(a.name.c_str(), b.name.c_str()) < 0; });
+        return result;
+    }
+
+    // Throws when the file can't be written or read, so the caller can say why.
+    void save(const EngineSavedQuery& query) const {
+        if (!store) throw std::runtime_error("Saved queries are unavailable.");
+        store->saveEngineQuery(query);
+    }
+
+    void deleteSaved(const std::string& engine, const std::string& name) const {
+        if (!store) throw std::runtime_error("Saved queries are unavailable.");
+        store->deleteEngineQuery(engine, name);
+    }
+
+    // Recent queries for one engine connection, newest first.
+    std::vector<EngineQuery> history(const std::string& engine, const std::string& identity) const {
+        std::vector<EngineQuery> result;
+        if (!store) return result;
+        try {
+            for (auto& item : store->engineHistory())
+                if (item.engine == engine && item.identity == identity) result.push_back(std::move(item));
+        } catch (const std::exception&) {}
+        return result;
+    }
+
+    // Records a query that ran; returns the connection's recent queries afterwards.
+    std::vector<EngineQuery> record(const EngineQuery& query) const {
+        if (store) { try { store->addEngineQuery(query); } catch (const std::exception&) {} }
+        return history(query.engine, query.identity);
+    }
+
     // Favorites first, then the most recently connected, then by name.
     std::vector<EngineConnection> forEngine(const std::string& engine) const {
         std::vector<EngineConnection> result;

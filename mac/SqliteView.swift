@@ -15,6 +15,8 @@ struct SqliteView: View {
     @Binding private var page: Int
     @Binding private var paging: Bool
     @Binding private var operation: Task<Void, Never>?
+    /// The drawn plan and the result it was read from; another result hides it.
+    @State private var plan: (result: UUID, steps: [PlanStep])?
     private let startup: EngineStartupProbe?
 
     struct WorkspaceState {
@@ -174,6 +176,17 @@ struct SqliteView: View {
             }
             HStack(spacing: 8) {
                 Button("Check integrity") { checkIntegrity(session) }
+                InsightButton(label: "Space", systemImage: "square.grid.2x2",
+                              help: "A treemap of every table and index by the pages it uses, and the free pages a VACUUM would give back",
+                              title: "Show where the space in this SQLite file goes",
+                              subtitle: "\(session.file.lastPathComponent) · where the space goes",
+                              load: { SqliteSpace.report(try await Task.detached { try session.space() }.value) },
+                              picked: { table in
+                                  // A table's tile opens that table.
+                                  guard overview?.objects.contains(where: { $0.id == table }) == true else { return false }
+                                  select(table, in: session)
+                                  return true
+                              })
                 Button("Open another…", action: openFile)
             }
             .buttonStyle(.trail)
@@ -221,6 +234,7 @@ struct SqliteView: View {
                     .accessibilityLabel("Previous page").help("Previous page").disabled(!canGoPrevious)
                 Button { browse(session, target: page + 1) } label: { Image(systemName: "chevron.right") }
                     .accessibilityLabel("Next page").help("Next page").disabled(!canGoNext)
+                EngineChartButton(result: gridOptions.projected(output))
                 Menu("Export") {
                     Button("CSV") { export(as: .commaSeparatedText) }
                     Button("JSON") { export(as: .json) }
@@ -236,14 +250,18 @@ struct SqliteView: View {
                         Button("Explain plan") { query(session, explain: true) }.buttonStyle(.trail)
                     }
                     .disabled(sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    TextEditor(text: $sql).font(.trailMono(12.5)).frame(height: 76)
-                        .scrollContentBackground(.hidden).padding(6).trailPanel()
-                        .accessibilityLabel("SQLite query")
+                    EngineQueryBox(engine: .sqlite, identity: session.file.path, language: .sqlite, text: $sql,
+                                   editable: operation == nil, report: { status = $0 },
+                                   catalog: (overview?.objects ?? []).map { .init(label: $0.name, insertion: $0.name, kind: $0.kind == "view" ? "View" : "Table") })
                 }
                 TrailCaps(heading)
-                SqlResultTable(output: output, options: $gridOptions)
-                    .padding(8)
-                    .trailPanel()
+                if let plan, plan.result == output.presentationID {
+                    PlanStepsView(steps: plan.steps, summary: PlanSteps.summary(plan.steps))
+                } else {
+                    SqlResultTable(output: output, options: $gridOptions)
+                        .padding(8)
+                        .trailPanel()
+                }
             }
             .padding(.horizontal, 24)
             .padding(.vertical, 12)
@@ -317,11 +335,23 @@ struct SqliteView: View {
 
     private func query(_ session: SqliteWorkspace, explain: Bool) {
         let source = sql
+        let started = Date()
         run(explain ? "Planning SQLite query…" : "Running SQLite query…", work: { try session.query(source, explain: explain) }) {
+            if !explain {
+                _ = EngineConnectionLibrary.shared.record(.sqlite, identity: session.file.path, text: source, parameters: "",
+                                                          rows: $0.rows.count, milliseconds: Int64(Date().timeIntervalSince(started) * 1000))
+            }
             output = $0
             paging = false
             heading = explain ? "SQLite query plan" : "SQLite query results"
             status = "\($0.rows.count) rows" + ($0.truncated ? " · Preview limited" : "")
+            if explain {
+                let steps = PlanSteps.sqlite($0)
+                if !steps.isEmpty {
+                    plan = ($0.presentationID, steps)
+                    status = "Plan with \(steps.count) steps" + (steps.contains(where: \.fullScan) ? " · includes a full table scan" : "")
+                }
+            }
         }
     }
 

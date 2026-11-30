@@ -80,6 +80,39 @@ final class EngineConnectionLibrary: ObservableObject {
         reload()
     }
 
+    /// Bumped when recent or saved queries change, so open query boxes refresh their menus.
+    @Published private(set) var queryRevision = 0
+
+    /// Queries saved by name for one engine, by name.
+    func saved(_ engine: EngineKind) -> [EngineSavedQuery] {
+        ((try? store.engineSavedQueries()) ?? []).filter { $0.engine == engine.rawValue }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    func save(_ engine: EngineKind, name: String, text: String, parameters: String) throws {
+        try store.saveEngineQuery(EngineSavedQuery(engine: engine.rawValue, name: name, text: text, parameters: parameters))
+        queryRevision += 1
+    }
+
+    func deleteSaved(_ engine: EngineKind, name: String) throws {
+        try store.deleteEngineQuery(engine: engine.rawValue, name: name)
+        queryRevision += 1
+    }
+
+    /// Recent queries for one engine connection, newest first.
+    func history(_ engine: EngineKind, identity: String) -> [EngineQuery] {
+        ((try? store.engineHistory()) ?? []).filter { $0.engine == engine.rawValue && $0.identity == identity }
+    }
+
+    /// Records a query that ran. Returns the connection's recent queries afterwards.
+    func record(_ engine: EngineKind, identity: String, text: String, parameters: String, rows: Int, milliseconds: Int64) -> [EngineQuery] {
+        let query = EngineQuery(engine: engine.rawValue, identity: identity, text: text, parameters: parameters, rows: rows,
+                                milliseconds: milliseconds)
+        _ = try? store.addEngineQuery(query)
+        queryRevision += 1
+        return history(engine, identity: identity)
+    }
+
     private func reload() {
         do {
             let loaded = try store.engineConnections()

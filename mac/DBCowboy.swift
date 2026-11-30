@@ -22,6 +22,9 @@ enum DBCowboy {
                     try ResultChartModel.check()
                     try ResultChartSVG.check()
                     try SQLLanguage.check()
+                    try PlanSteps.check()
+                    try ServerFacts.check()
+                    try EngineCompletion.check()
                     guard CellJSONPreview.check() else {
                         throw DatabaseError(message: "JSON cell previews changed a token or accepted invalid JSON.")
                     }

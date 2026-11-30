@@ -7,6 +7,8 @@ struct MySqlView: View {
     @State private var endpoint = ""
     @State private var objectSearch = ""
     @State private var editingConnection = false
+    /// The last health reading, so a click on a statement can copy it into the editor.
+    @State private var healthDigests: [MySqlHealth.Digest] = []
     @Binding private var session: MySqlWorkspace?
     @Binding private var overview: MySqlWorkspace.Overview?
     @Binding private var selected: String?
@@ -21,6 +23,8 @@ struct MySqlView: View {
     @Binding private var heading: String
     @Binding private var status: String
     @Binding private var operation: Task<Void, Never>?
+    /// The drawn plan and the result it was read from; another result hides it.
+    @State private var plan: (result: UUID, steps: [PlanStep])?
 
     struct WorkspaceState {
         var session: MySqlWorkspace?
@@ -222,6 +226,22 @@ struct MySqlView: View {
             TrailObjectHeader(path: relation == nil ? productName : (sessionName ?? productName),
                               title: relation?.name ?? sessionName ?? productName, type: headerBadge,
                               meta: relation == nil ? nil : "\(output.rows.count)\(output.truncated ? "+" : "") rows in this read") {
+                EngineServerButton(title: "MySQL and MariaDB", load: { [session] in try await Task.detached { try session.serverStatus() }.value })
+                InsightButton(label: "Health", systemImage: "stethoscope",
+                              help: "The slowest statements, full scans, unused and redundant indexes, lock waits and the latest deadlock",
+                              title: "Show the MySQL or MariaDB server's health", subtitle: "Health of this database",
+                              load: { [session] in
+                                  let reading = try await Task.detached { try session.health() }.value
+                                  await MainActor.run { healthDigests = reading.digests ?? [] }
+                                  return MySqlHealth.report(reading)
+                              },
+                              picked: { key in
+                                  // A statement's bar copies its digest into the editor, with ? where its values were.
+                                  guard let index = Int(key), healthDigests.indices.contains(index) else { return false }
+                                  sql = healthDigests[index].text
+                                  status = "Statement copied into the editor. Replace each ? with a value before running or explaining it."
+                                  return true
+                              })
                 EngineReadOnlyPill(engine: .mysql)
             }
             TrailViewBar {
@@ -235,6 +255,7 @@ struct MySqlView: View {
                     .accessibilityLabel("Previous page").help("Previous page").disabled(!canGoPrevious)
                 Button { readTable(session, target: page + 1, structure: false) } label: { Image(systemName: "chevron.right") }
                     .accessibilityLabel("Next page").help("Next page").disabled(!canGoNext)
+                EngineChartButton(result: gridOptions.projected(output))
                 Button("Copy CSV", action: copyResults).disabled(output.columns.isEmpty)
                 Menu("Export") {
                     Button("CSV") { export(as: .commaSeparatedText) }
@@ -252,15 +273,19 @@ struct MySqlView: View {
                             Button("Explain plan") { query(session, plan: true) }.buttonStyle(.trail)
                         }
                         .disabled(sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        TextEditor(text: $sql).font(.trailMono(12.5)).frame(height: 76)
-                            .scrollContentBackground(.hidden).padding(6).trailPanel()
-                            .accessibilityLabel("SQL query")
+                        EngineQueryBox(engine: .mysql, identity: session.identity, language: .mysql, text: $sql,
+                                       editable: operation == nil, report: { status = $0 },
+                                       catalog: (overview?.relations ?? []).map { .init(label: $0.name, insertion: $0.name, kind: $0.kind == "VIEW" ? "View" : "Table") })
                     }
                     TrailCaps(heading)
-                    SqlResultTable(output: output, options: $gridOptions)
-                        .frame(minHeight: 260)
-                        .padding(8)
-                        .trailPanel()
+                    if let plan, plan.result == output.presentationID {
+                        PlanStepsView(steps: plan.steps, summary: PlanSteps.summary(plan.steps)).frame(minHeight: 260)
+                    } else {
+                        SqlResultTable(output: output, options: $gridOptions)
+                            .frame(minHeight: 260)
+                            .padding(8)
+                            .trailPanel()
+                    }
                     if let historySnapshot { comparison(historySnapshot) }
                 }
                 .padding(.horizontal, 24)
@@ -448,12 +473,24 @@ struct MySqlView: View {
 
     private func query(_ session: MySqlWorkspace, plan: Bool) {
         let source = sql
+        let started = Date()
         work(plan ? "Planning query…" : "Running query…", operation: { try session.query(source, explain: plan) }) {
+            if !plan {
+                _ = EngineConnectionLibrary.shared.record(.mysql, identity: session.identity, text: source, parameters: "",
+                                                          rows: $0.rows.count, milliseconds: Int64(Date().timeIntervalSince(started) * 1000))
+            }
             historySnapshot = nil
             output = $0
             paging = false
             heading = plan ? "Query plan" : "Query results"
             status = "\($0.rows.count) rows" + ($0.truncated ? " · Preview limited" : "")
+            if plan, let json = $0.rows.first?.first {
+                let steps = PlanSteps.mySql(json)
+                if !steps.isEmpty {
+                    self.plan = ($0.presentationID, steps)
+                    status = "Plan with \(steps.count) steps" + (steps.contains(where: \.fullScan) ? " · includes a full table scan" : "")
+                }
+            }
         }
     }
 
