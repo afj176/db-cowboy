@@ -43,6 +43,15 @@ public sealed partial class MainWindow
             "A treemap of every table and index by the pages it uses, and the free pages a VACUUM would give back");
         var capabilities = new InsightPane(space.Over(), "Capabilities", "Show what this SQLite build and file can do",
             "The SQLite version, the features compiled in, the file's settings and virtual tables, and the quick and foreign-key checks");
+        // Full-text search (README, SQLite search): an FTS5 table, a MATCH query, bm25 ranking and marked snippets.
+        var searchTable = new ComboBox { Header = "Full-text table", MinWidth = 200 };
+        var searchText = new TextBox { Header = "Search", PlaceholderText = "words, \"a phrase\", prefix*, a OR b", MinWidth = 280 };
+        var runSearch = Button("Search", accent: true);
+        runSearch.VerticalAlignment = VerticalAlignment.Bottom;
+        AutomationProperties.SetName(runSearch, "Run the full-text search");
+        var search = new InsightPane(capabilities.Over(), "Search", "Search this file's full-text tables",
+            "FTS5 tables with their tokenizer, and a full-text search ranked by bm25 with the matches marked",
+            Row(searchTable, searchText, runSearch));
         AutomationProperties.SetName(relations, "SQLite tables and views");
         var resultHeading = Text("Results", 15);
         var rows = Button("Rows");
@@ -59,7 +68,7 @@ public sealed partial class MainWindow
         var export = Button("Export visible rows");
         bool replacing = false, pagination = false, more = false, showingPlan = false;
         // Any other result replaces a plan on screen.
-        output.ViewChanged += () => { space.Hide(); capabilities.Hide(); };
+        output.ViewChanged += () => { space.Hide(); capabilities.Hide(); search.Hide(); };
         output.ViewChanged += () => { if (planView.Visibility == Visibility.Visible && !showingPlan) { planView.Visibility = Visibility.Collapsed; chartHost.Visibility = Visibility.Visible; } };
         int page = 0;
 
@@ -68,7 +77,8 @@ public sealed partial class MainWindow
             bool idle = sqliteOperation is null, connected = sqliteSession is not null;
             bool selected = connected && relations.SelectedItem is SqliteWorkspace.Relation;
             openFile.IsEnabled = idle;
-            closeFile.IsEnabled = refresh.IsEnabled = relations.IsEnabled = integrity.IsEnabled = space.Open.IsEnabled = space.Refresh.IsEnabled = capabilities.Open.IsEnabled = capabilities.Refresh.IsEnabled = idle && connected;
+            closeFile.IsEnabled = refresh.IsEnabled = relations.IsEnabled = integrity.IsEnabled = space.Open.IsEnabled = space.Refresh.IsEnabled = capabilities.Open.IsEnabled = capabilities.Refresh.IsEnabled =
+                search.Open.IsEnabled = search.Refresh.IsEnabled = runSearch.IsEnabled = idle && connected;
             sql.IsEnabled = idle && connected;
             rows.IsEnabled = structure.IsEnabled = definition.IsEnabled = idle && selected;
             indexes.IsEnabled = foreignKeys.IsEnabled = idle && selected && relations.SelectedItem is SqliteWorkspace.Relation { Kind: "table" };
@@ -209,6 +219,26 @@ public sealed partial class MainWindow
         }, seconds: 60);
         capabilities.Open.Click += async (_, _) => await ReadCapabilities();
         capabilities.RefreshRequested += async () => await ReadCapabilities();
+        Task Search(bool run) => Work(run ? "Searching…" : "Reading full-text tables…", async token =>
+        {
+            if (sqliteSession is not { } session) return;
+            var reading = await Task.Run(() => session.SearchTables(token), token);
+            token.ThrowIfCancellationRequested();
+            var chosen = searchTable.SelectedItem as string;
+            var names = reading.Tables.Where(t => t.Module == "fts5").Select(t => t.Name).ToList();
+            searchTable.ItemsSource = names;
+            searchTable.SelectedItem = names.Contains(chosen ?? "") ? chosen : names.FirstOrDefault();
+            SearchHits.Search? found = null;
+            if (run && searchTable.SelectedItem is string table && !string.IsNullOrWhiteSpace(searchText.Text))
+                found = await Task.Run(() => session.FullText(table, searchText.Text, SearchHits.DefaultLimit, token), token);
+            token.ThrowIfCancellationRequested();
+            search.Show(SqliteSearch.Report(reading, found, ""));
+            notice.Text = found is null ? $"{names.Count:N0} FTS5 tables" : $"{found.Hits.Count:N0} matches in {found.Target}";
+        }, seconds: 60);
+        search.Open.Click += async (_, _) => await Search(false);
+        search.RefreshRequested += async () => await Search(!string.IsNullOrWhiteSpace(searchText.Text));
+        runSearch.Click += async (_, _) => await Search(true);
+        searchText.KeyDown += async (_, e) => { if (e.Key == Windows.System.VirtualKey.Enter) { e.Handled = true; await Search(true); } };
         space.RefreshRequested += async () => await MeasureSpace();
         space.Figure.Picked += key =>
         {
@@ -345,10 +375,10 @@ public sealed partial class MainWindow
         var strip = Surface(ScrollTools(Row(saved.Picker, openFile, closeFile, integrity, saved.Save, saved.Remove, saved.Badge)), 12);
         engineConnectionStrips[SqliteRoute] = strip;
         var views = SegmentedButtons(0, rows, structure, indexes, foreignKeys);
-        var modeRow = CommandRow([views], [space.Open, capabilities.Open, chartToggle, definition, previous, next, export]);
+        var modeRow = CommandRow([views], [space.Open, capabilities.Open, search.Open, chartToggle, definition, previous, next, export]);
         var sqlCard = Surface(Stack(sql.Editor, CommandRow([execute, explain, cancel], [sql.Library])), 14);
         resultHeading.Visibility = Visibility.Collapsed;
-        var layout = EnginePage(strip, header.Root, modeRow, sqlCard, notice, capabilities.Over());
+        var layout = EnginePage(strip, header.Root, modeRow, sqlCard, notice, search.Over());
         UpdateControls();
         return layout;
     }

@@ -344,6 +344,187 @@ internal sealed class RedisWorkspace : IDisposable
         return reading;
     }
 
+    static bool Denied(RedisServerException error) =>
+        error.Message.Contains("NOPERM", StringComparison.Ordinal) || error.Message.Contains("permission", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Search indexes with their fields and vector fields, and the vector sets among a sample of up to 2,000 keys
+    /// (README, Redis search). Vector set commands need their own permissions; without them the sets say so.
+    /// </summary>
+    public async Task<RedisSearch.Reading> SearchTargets(CancellationToken token)
+    {
+        var reading = new RedisSearch.Reading();
+        var server = connection.GetServer(connection.GetEndPoints()[0]);
+        var values = ParseInfo(await server.InfoRawAsync("server").WaitAsync(token).ConfigureAwait(false) ?? "");
+        reading.Server = values.TryGetValue("redis_version", out var version) ? "Redis " + version : "";
+        var modules = RedisModules.ParseModules(await server.InfoRawAsync("modules").WaitAsync(token).ConfigureAwait(false) ?? "");
+        if (modules.Any(m => m.Name == "search"))
+        {
+            try
+            {
+                var names = ((RedisResult[]?)await Execute("FT._LIST", token).ConfigureAwait(false) ?? []).Select(Text).Order(StringComparer.Ordinal).Take(100).ToList();
+                foreach (var name in names)
+                {
+                    var raw = (RedisResult[]?)await Execute("FT.INFO", token, name).ConfigureAwait(false) ?? [];
+                    string on = "", prefixes = "", fields = "";
+                    long documents = 0;
+                    var vectors = new List<RedisSearch.VectorField>();
+                    for (int i = 0; i + 1 < raw.Length; i += 2)
+                    {
+                        switch (Text(raw[i]))
+                        {
+                            case "index_definition":
+                                foreach (var (key, value) in Pairs(raw[i + 1]))
+                                    if (key == "key_type") on = value; else if (key == "prefixes") prefixes = value.Trim('[', ']');
+                                break;
+                            case "attributes":
+                                (fields, vectors) = RedisSearch.ReadAttributes(((RedisResult[]?)raw[i + 1] ?? [])
+                                    .Select(attribute => (IReadOnlyList<string>)((RedisResult[]?)attribute ?? []).Select(Text).ToList()));
+                                break;
+                            case "num_docs":
+                                long.TryParse(Text(raw[i + 1]), NumberStyles.Float, CultureInfo.InvariantCulture, out documents);
+                                break;
+                        }
+                    }
+                    reading.Indexes.Add(new(name, on, prefixes, documents, fields, vectors));
+                }
+            }
+            catch (RedisServerException error) when (Denied(error))
+            {
+                reading.IndexNote = "Listing Search indexes needs the FT._LIST and FT.INFO permissions for this account.";
+            }
+        }
+        else reading.IndexNote = "The Search module isn't loaded, so this server has no Search indexes.";
+        var keys = new List<byte[]>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        string cursor = "0";
+        int rounds = 0;
+        do
+        {
+            var (next, found) = ReadScan(await Execute("SCAN", token, cursor, "COUNT", 1000).ConfigureAwait(false));
+            foreach (var key in found.Select(Bytes)) if (keys.Count < RedisMemory.SampleSize && seen.Add(Convert.ToBase64String(key))) keys.Add(key);
+            cursor = next;
+        } while (cursor != "0" && keys.Count < RedisMemory.SampleSize && ++rounds < 200);
+        reading.Sampled = keys.Count;
+        var types = await Task.WhenAll(keys.Select(key => database.ExecuteAsync("TYPE", (RedisKey)key))).WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            foreach (var key in keys.Zip(types).Where(pair => pair.Second.ToString() == "vectorset").Select(pair => pair.First).Take(100))
+            {
+                var size = (long)await Execute("VCARD", token, (RedisKey)key).ConfigureAwait(false);
+                var dimensions = (long)await Execute("VDIM", token, (RedisKey)key).ConfigureAwait(false);
+                var quantization = Pairs(await Execute("VINFO", token, (RedisKey)key).ConfigureAwait(false)).FirstOrDefault(p => p.Name == "quant-type").Value ?? "";
+                reading.Sets.Add(new(Display(key), size, dimensions, quantization, key));
+            }
+        }
+        catch (RedisServerException error) when (Denied(error))
+        {
+            reading.Sets.Clear();
+            reading.SetNote = "Reading vector sets needs the VCARD, VDIM, VINFO and VSIM permissions for this account.";
+        }
+        reading.Sets.Sort((a, b) => string.CompareOrdinal(a.Key, b.Key));
+        return reading;
+    }
+
+    /// <summary>
+    /// FT.SEARCH on a Search index (README, Redis search). Text is a Search query ranked by relevance; a vector in
+    /// brackets finds the nearest documents by the index's first VECTOR field, closest first.
+    /// </summary>
+    public async Task<SearchHits.Search> SearchIndex(RedisSearch.Index index, string text, int limit, CancellationToken token)
+    {
+        var query = text.Trim();
+        if (query.Length == 0) throw new ArgumentException("Enter a Search query, or a vector like [0.1, 0.2].");
+        limit = Math.Clamp(limit, 1, 100);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        bool vector = query.StartsWith('[');
+        RedisSearch.VectorField? field = null;
+        RedisResult reply;
+        // Search indexes cover database 0, and FT.SEARCH run from another database looks its documents up there,
+        // misses them and leaves the index returning them without fields afterwards. So it always runs on database 0.
+        var indexed = connection.GetDatabase(0);
+        try
+        {
+            if (vector)
+            {
+                field = index.Vectors.FirstOrDefault() ?? throw new ArgumentException($"{index.Name} has no vector field; search it with words instead.");
+                var blob = RedisSearch.Blob(field, SearchHits.ParseVector(query));
+                reply = await indexed.ExecuteAsync("FT.SEARCH", index.Name, RedisSearch.Knn(field, limit), "PARAMS", 2, "vector", blob,
+                    "SORTBY", "__distance", "ASC", "LIMIT", 0, limit, "DIALECT", 2).WaitAsync(token).ConfigureAwait(false);
+            }
+            else reply = await indexed.ExecuteAsync("FT.SEARCH", index.Name, query, "WITHSCORES", "LIMIT", 0, limit, "DIALECT", 2).WaitAsync(token).ConfigureAwait(false);
+        }
+        catch (RedisServerException error) when (!Denied(error))
+        {
+            throw new ArgumentException($"Redis couldn't run that search: {error.Message}");
+        }
+        var items = (RedisResult[]?)reply ?? [];
+        var hidden = index.Vectors.Select(v => v.Name).ToHashSet(StringComparer.Ordinal);
+        var hits = new List<SearchHits.Hit>();
+        for (int i = 1; i < items.Length;)
+        {
+            var key = Display(Bytes(items[i++]));
+            double score = 0;
+            if (!vector && i < items.Length)
+                double.TryParse(Text(items[i++]), NumberStyles.Float, CultureInfo.InvariantCulture, out score);
+            var fields = new List<(string, string)>();
+            if (i < items.Length && items[i].Resp2Type == ResultType.Array)
+            {
+                foreach (var (name, value) in Pairs(items[i++]))
+                {
+                    if (name == "__distance") double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out score);
+                    else if (!hidden.Contains(name)) fields.Add((name, value.Length > 160 ? value[..160] + "…" : value));
+                }
+            }
+            hits.Add(new(key, score, "", fields, key));
+        }
+        return new SearchHits.Search(vector ? "Vector" : "Text", index.Name, query, vector ? RedisSearch.Measure(field!.Metric) : "relevance", vector, hits, watch.Elapsed.TotalMilliseconds);
+    }
+
+    /// <summary>
+    /// VSIM on a vector set (README, Redis search): the elements most similar to a vector in brackets, or to one of the
+    /// set's own elements by name, with their attributes when they have any.
+    /// </summary>
+    public async Task<SearchHits.Search> SearchVectorSet(RedisSearch.VectorSet set, string text, int limit, CancellationToken token)
+    {
+        var query = text.Trim();
+        if (query.Length == 0) throw new ArgumentException("Enter a vector like [0.1, 0.2], or the name of an element in the set.");
+        limit = Math.Clamp(limit, 1, 100);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var arguments = new List<object> { (RedisKey)set.Raw };
+        if (query.StartsWith('['))
+        {
+            var values = SearchHits.ParseVector(query);
+            if (set.Dimensions > 0 && values.Length != set.Dimensions)
+                throw new ArgumentException($"{set.Key} holds vectors of {set.Dimensions:N0} numbers; this one has {values.Length:N0}.");
+            arguments.AddRange(["VALUES", values.Length]);
+            arguments.AddRange(values.Select(v => (object)v.ToString("R", CultureInfo.InvariantCulture)));
+        }
+        else arguments.AddRange(["ELE", query]);
+        arguments.AddRange(["WITHSCORES", "COUNT", limit]);
+        RedisResult reply;
+        try
+        {
+            reply = await Execute("VSIM", token, [.. arguments]).ConfigureAwait(false);
+        }
+        catch (RedisServerException error) when (!Denied(error))
+        {
+            throw new ArgumentException($"Redis couldn't run that search: {error.Message}");
+        }
+        var hits = new List<SearchHits.Hit>();
+        foreach (var (element, score) in Pairs(reply))
+        {
+            var fields = new List<(string, string)>();
+            try
+            {
+                var attributes = await Execute("VGETATTR", token, (RedisKey)set.Raw, element).ConfigureAwait(false);
+                if (!attributes.IsNull) fields.Add(("attributes", Text(attributes)));
+            }
+            catch (RedisServerException) { }
+            hits.Add(new(element, double.TryParse(score, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) ? value : 0, "", fields, element));
+        }
+        return new SearchHits.Search("Vector", set.Key, query, "similarity", false, hits, watch.Elapsed.TotalMilliseconds);
+    }
+
     Task<RedisResult> Execute(string command, CancellationToken token, params object[] arguments)
     {
         token.ThrowIfCancellationRequested();

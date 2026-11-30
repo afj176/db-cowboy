@@ -119,6 +119,68 @@ try
         SqliteCapabilities.Readable(capable, "fts5") == "Yes" && SqliteCapabilities.Readable(capable, "vec0").StartsWith("Needs", StringComparison.Ordinal) &&
         File.ReadAllBytes(fixture).SequenceEqual(beforeCheck),
         "SQLite capabilities were read wrongly.");
+    // Full-text search: a separate file with an FTS5 table (external content), an FTS4 table and a contentless one.
+    var searchFile = Path.Combine(Path.GetTempPath(), $"dbcowboy-fts-{Guid.NewGuid():N}.db");
+    try
+    {
+        using (var seed = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = searchFile, Pooling = false }.ToString()))
+        {
+            seed.Open();
+            using var command = seed.CreateCommand();
+            command.CommandText = """"
+                CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT, body TEXT);
+                INSERT INTO notes (title, body) VALUES
+                  ('Harbour delay', 'The parcel shipment waits at the harbour for customs.'),
+                  ('Rail freight', 'A shipment of parcels left by rail; the parcel count matched.'),
+                  ('Warehouse', 'Nothing to report from the warehouse.'),
+                  ('Customs', 'Customs cleared the parcel shipment after a shipment check and a parcel check.');
+                CREATE VIRTUAL TABLE "note ""search""" USING fts5(title, body, content='notes', content_rowid='id', tokenize = 'porter unicode61');
+                INSERT INTO "note ""search""" (rowid, title, body) SELECT id, title, body FROM notes;
+                CREATE VIRTUAL TABLE old_search USING fts4(body);
+                CREATE VIRTUAL TABLE bare USING fts5(body, content='');
+                """";
+            command.ExecuteNonQuery();
+        }
+        var searchBefore = File.ReadAllBytes(searchFile);
+        var searching = new SqliteWorkspace(searchFile);
+        var fts = searching.SearchTables(CancellationToken.None);
+        var noted = fts.Tables.FirstOrDefault(t => t.Name == "note \"search\"");
+        Require(fts.Fts5 && fts.Tables.Count == 3 && noted is { Module: "fts5", Tokenizer: "porter unicode61", Content: "notes", Rows: 4 } &&
+            noted.Columns.SequenceEqual(["title", "body"]) && fts.Tables.Any(t => t is { Name: "old_search", Module: "fts4", Tokenizer: "simple", Content: null }) &&
+            fts.Tables.Any(t => t is { Name: "bare", Content: "" }),
+            $"SQLite full-text tables were read wrongly: {string.Join(" / ", fts.Tables.Select(t => $"{t.Name}:{t.Module}:{t.Tokenizer}:{t.Content}:{t.Rows}"))}");
+        // Porter stemming finds "parcels" for "parcel"; the customs note mentions both words most, so it ranks first.
+        var found = searching.FullText("note \"search\"", "parcel shipment", 20, CancellationToken.None);
+        var searchReport = SqliteSearch.Report(fts, found, "");
+        Require(found.Hits.Count == 3 && found.Hits[0].Label == "Customs" && found.Hits.All(h => h.Score < 0) &&
+            found.Hits.Zip(found.Hits.Skip(1)).All(p => p.First.Score <= p.Second.Score) && found.Hits.Any(h => h.Label == "Rail freight") &&
+            found.Hits[0].Snippet.Contains("[parcel]") && found.Hits[0].Fields.Any(f => f is ("body", var body) && body.StartsWith("Customs cleared", StringComparison.Ordinal)) &&
+            searchReport.Sections[0].Title == "Matches" && searchReport.Sections[0].Table.Rows.Count == 3 &&
+            searchReport.Figure!.Marks.Count(m => m.Kind == "Rect" && m.Role is "accent" or "teal") == 3 && searchReport.FigureCaption.Contains("bm25"),
+            $"SQLite full-text search was wrong: {string.Join(" / ", found.Hits.Select(h => $"{h.Label}:{h.Score}:{h.Snippet}"))}");
+        Require(searching.FullText("note \"search\"", "title:warehouse", 20, CancellationToken.None).Hits is [{ Label: "Warehouse" }] &&
+            searching.FullText("note \"search\"", "zebra", 20, CancellationToken.None).Hits.Count == 0,
+            "SQLite full-text column filters or empty searches were wrong.");
+        try
+        {
+            searching.FullText("note \"search\"", "AND OR (", 20, CancellationToken.None);
+            throw new InvalidOperationException("SQLite accepted a malformed full-text search.");
+        }
+        catch (ArgumentException error) when (error.Message.StartsWith("SQLite couldn't read that search", StringComparison.Ordinal)) { }
+        Require(SearchHits.ParseVector("[1, -2.5e-1, 3]").SequenceEqual([1, -0.25, 3]) && SearchHits.ParseVector("0.5 0.25").Length == 2 &&
+            SearchHits.VectorText([0.5, -1]) == "[0.5,-1]" && SearchHits.Float32([1.0]).SequenceEqual(new byte[] { 0, 0, 0x80, 0x3F }),
+            "Pasted vectors were read wrongly.");
+        foreach (var bad in new[] { "", "[1, x]", "[1, NaN]" })
+        {
+            try { SearchHits.ParseVector(bad); throw new InvalidOperationException($"A malformed vector was accepted: {bad}"); }
+            catch (ArgumentException) { }
+        }
+        Require(File.ReadAllBytes(searchFile).SequenceEqual(searchBefore), "Searching changed the SQLite file.");
+    }
+    finally
+    {
+        File.Delete(searchFile);
+    }
     // The treemap covers the whole area with tiles in proportion to their values.
     var tiles = Figures.Squarify([new("a", 6, "teal"), new("b", 6, "teal"), new("c", 4, "teal"), new("d", 3, "teal"), new("e", 2, "teal"), new("f", 2, "teal"), new("g", 1, "teal")], 24, 0, 0, 600, 400);
     Require(tiles.Count == 7 && Math.Abs(tiles.Sum(t => t.W * t.H) - 240000) < 1 &&

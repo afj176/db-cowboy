@@ -255,6 +255,86 @@ internal sealed class SqliteWorkspace
         return reading;
     });
 
+    /// <summary>The file's full-text tables and whether this build has FTS5 (README, SQLite search).</summary>
+    public SqliteSearch.Reading SearchTables(CancellationToken token) => Read(token, database =>
+    {
+        var reading = new SqliteSearch.Reading();
+        using (var command = Command(database, "PRAGMA compile_options"))
+        using (var rows = command.ExecuteReader())
+            while (rows.Read()) reading.Fts5 |= rows.GetString(0) == "ENABLE_FTS5";
+        var found = new List<(string Name, string Sql)>();
+        using (var command = Command(database, "SELECT name, sql FROM main.sqlite_schema WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%' ORDER BY name"))
+        using (var rows = command.ExecuteReader())
+            while (rows.Read()) found.Add((rows.GetString(0), rows.GetString(1)));
+        foreach (var (name, sql) in found)
+        {
+            var module = SqliteCapabilities.ModuleOf(sql);
+            if (module is not ("fts5" or "fts4" or "fts3")) continue;
+            var columns = new List<string>();
+            long count = -1;
+            try
+            {
+                columns = SearchColumns(database, name);
+                using var command = Command(database, $"SELECT count(*) FROM main.{Identifier(name)}");
+                count = Convert.ToInt64(command.ExecuteScalar(), CultureInfo.InvariantCulture);
+            }
+            catch (SqliteException) when (!token.IsCancellationRequested) { }
+            reading.Tables.Add(new(name, module, columns, SqliteSearch.Option(sql, "tokenize") ?? (module == "fts5" ? "unicode61" : "simple"),
+                SqliteSearch.Option(sql, "content"), count));
+        }
+        return reading;
+    });
+
+    static List<string> SearchColumns(SqliteConnection database, string table)
+    {
+        var columns = new List<string>();
+        using var command = Command(database, $"PRAGMA main.table_info({Identifier(table)})");
+        using var rows = command.ExecuteReader();
+        while (rows.Read()) columns.Add(rows.GetString(1));
+        return columns;
+    }
+
+    /// <summary>
+    /// An FTS5 MATCH query on one table, best match first by bm25, with snippet() marking the matched terms in
+    /// brackets (README, SQLite search). The query text is bound, never spliced into the SQL.
+    /// </summary>
+    public SearchHits.Search FullText(string table, string query, int limit, CancellationToken token) => Read(token, database =>
+    {
+        if (string.IsNullOrWhiteSpace(query) || query.Contains('\0')) throw new ArgumentException("Enter what to search for.");
+        var columns = SearchColumns(database, table);
+        if (columns.Count == 0) throw new ArgumentException($"{table} isn't a full-text table in this file.");
+        var id = Identifier(table);
+        var shown = columns.Take(4).ToList();
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        using var command = Command(database,
+            $"SELECT rowid, bm25({id}), snippet({id}, -1, '[', ']', '…', 12){string.Concat(shown.Select(c => ", " + Identifier(c)))} " +
+            $"FROM main.{id} WHERE {id} MATCH $query ORDER BY rank LIMIT {Math.Clamp(limit, 1, 200)}");
+        command.Parameters.AddWithValue("$query", query);
+        var hits = new List<SearchHits.Hit>();
+        try
+        {
+            using var rows = command.ExecuteReader();
+            while (rows.Read())
+            {
+                var rowid = Convert.ToString(rows.GetValue(0), CultureInfo.InvariantCulture) ?? "";
+                var fields = new List<(string, string)>();
+                for (int i = 0; i < shown.Count; i++)
+                {
+                    var value = rows.IsDBNull(3 + i) ? "" : Convert.ToString(rows.GetValue(3 + i), CultureInfo.InvariantCulture) ?? "";
+                    fields.Add((shown[i], value.Length > 160 ? value[..160] + "…" : value));
+                }
+                var first = fields.Select(f => f.Item2).FirstOrDefault(v => v.Length > 0) ?? "";
+                var label = first.Length == 0 ? $"rowid {rowid}" : first.Length > 48 ? first[..48] + "…" : first;
+                hits.Add(new(label, rows.GetDouble(1), rows.IsDBNull(2) ? "" : SqliteSearch.Marked(rows.GetString(2)), fields, rowid));
+            }
+        }
+        catch (SqliteException error) when (!token.IsCancellationRequested && error.SqliteErrorCode == 1)
+        {
+            throw new ArgumentException($"SQLite couldn't read that search: {error.Message.Replace("SQLite Error 1: ", "")}");
+        }
+        return new SearchHits.Search("Text", table, query, "bm25", true, hits, watch.Elapsed.TotalMilliseconds);
+    });
+
     public Result Query(string sql, bool explain, CancellationToken token) => Read(token, database =>
     {
         if (string.IsNullOrWhiteSpace(sql) || sql.Contains('\0'))

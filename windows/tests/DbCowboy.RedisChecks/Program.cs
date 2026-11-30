@@ -152,7 +152,7 @@ var modulesReport = RedisModules.Report(modules);
 if (modules.Modules.Any(m => m.Name == "ReJSON"))
 {
     Require(modules.Modules.Any(m => m.Name == "search" && m.Using.Contains("ReJSON")) && modules.Modules.All(m => m.Version.Length > 0) &&
-        modules.Indexes is [{ Name: "module_index", On: "JSON", Documents: 1 } index] && index.Prefixes.Contains("module:") && index.Fields.Contains("name") &&
+        modules.Indexes?.FirstOrDefault(i => i.Name == "module_index") is { On: "JSON", Documents: 1 } index && index.Prefixes.Contains("module:") && index.Fields.Contains("name") &&
         modules.Keys.Any(k => k is { Key: "module:json", Type: "ReJSON-RL", Summary: "Root object" }) &&
         modules.Keys.Any(k => k.Key == "module:temps" && k.Summary.Contains("totalSamples 2")) &&
         modules.Keys.Any(k => k.Key == "module:seen" && k.Summary.Contains("Number of items inserted 1")) &&
@@ -166,10 +166,59 @@ if (modules.Modules.Any(m => m.Name == "ReJSON"))
         temps.Count == 2 && temps.Entries[0].Name == "2023-11-14 22:14:20.000Z" && temps.Entries[0].Value == "4.25" &&
         seen.Entries.Any(e => e.Name == "Capacity"), "Redis module keys did not open in the inspector.");
 }
-// Without JSON (Homebrew Redis loads only vector sets, Redis 7 loads nothing) the fixture adds no module keys.
-else Require(modules.Keys.Count == 0 && (modules.Indexes ?? []).Count == 0 && (modules.Modules.Count > 0 || modulesReport.FigureCaption.Contains("no modules")), "A server without JSON reported module keys.");
+// Without JSON (Homebrew Redis loads only vector sets, Redis 7 loads nothing) the fixture adds no module keys but a vector set.
+else Require(modules.Keys.All(k => k.Type == "vectorset") && (modules.Indexes ?? []).Count == 0 && (modules.Modules.Count > 0 || modulesReport.FigureCaption.Contains("no modules")), "A server without JSON reported module keys.");
 Require(RedisModules.ParseModules("# Modules\r\nmodule:name=search,ver=80001,api=1,filters=0,usedby=[],using=[ReJSON|x],options=[handle-io-errors]\r\n")
         is [{ Name: "search", Version: "8.0.1", UsedBy: "", Using: "ReJSON, x" }] &&
     RedisModules.FlattenJson("""[{"a b":[],"c":{}}]""", 10).Leaves.SequenceEqual([("$[\"a b\"]", "[]"), ("$.c", "{}")]),
     "Redis module lines or JSON paths were read wrongly.");
-Console.WriteLine("Redis endpoint, bounded SCAN, field filtering, binary preview, TTL, data type, server status, memory and module checks passed.");
+// Search: the fixture's cargo_index (text, tag and a 3-dimensional cosine vector field) and vectors:cargo.
+var targets = await workspace.SearchTargets(token.Token);
+var hasSearch = modules.Modules.Any(m => m.Name == "search");
+var hasSets = targets.Sets.Count > 0;
+Require(hasSets ? targets.Sets is [{ Key: "vectors:cargo", Size: 3, Dimensions: 3 } set] && set.Quantization.Length > 0 && targets.SetNote.Length == 0
+        : targets.SetNote.Length == 0 && !modules.Keys.Any(k => k.Type == "vectorset"),
+    $"Redis vector sets were read wrongly: {string.Join(", ", targets.Sets.Select(v => $"{v.Key}:{v.Size}:{v.Dimensions}"))} {targets.SetNote}");
+if (hasSets)
+{
+    var near = await workspace.SearchVectorSet(targets.Sets[0], "[1, 0.1, 0]", 5, token.Token);
+    var byName = await workspace.SearchVectorSet(targets.Sets[0], "north", 2, token.Token);
+    Require(near is { Kind: "Vector", Measure: "similarity", LowerIsCloser: false } && near.Hits.Select(h => h.Label).SequenceEqual(["north", "northeast", "east"]) &&
+        near.Hits[0].Fields.Any(f => f.Name == "attributes" && f.Value.Contains("cold")) && near.Hits.Zip(near.Hits.Skip(1)).All(p => p.First.Score >= p.Second.Score) &&
+        byName.Hits.Select(h => h.Label).SequenceEqual(["north", "northeast"]),
+        $"Redis vector set search was wrong: {string.Join(", ", near.Hits.Select(h => $"{h.Label}={h.Score}"))}");
+    try { await workspace.SearchVectorSet(targets.Sets[0], "[1, 0]", 5, token.Token); throw new InvalidOperationException("A 2-number vector searched a 3-dimensional set."); }
+    catch (ArgumentException error) when (error.Message.Contains("3 numbers")) { }
+}
+if (hasSearch)
+{
+    var cargo = targets.Indexes.FirstOrDefault(i => i.Name == "cargo_index");
+    Require(cargo is { On: "HASH", Documents: 3, Vectors: [{ Name: "embedding", DataType: "FLOAT32", Dimensions: 3, Metric: "COSINE", Algorithm: "FLAT" }] } &&
+        cargo.Fields.Contains("title TEXT") && cargo.Fields.Contains("kind TAG") && targets.Indexes.Any(i => i is { Name: "module_index", Vectors.Count: 0 }),
+        $"Redis Search indexes were read wrongly: {string.Join(" / ", targets.Indexes.Select(i => $"{i.Name}:{i.On}:{i.Documents}:{i.Fields}"))}");
+    var words = await workspace.SearchIndex(cargo!, "cold", 10, token.Token);
+    var tagged = await workspace.SearchIndex(cargo!, "@kind:{dry}", 10, token.Token);
+    var knn = await workspace.SearchIndex(cargo!, "[0, 1, 0]", 3, token.Token);
+    var report = RedisSearch.Report(targets, knn, "");
+    Require(words is { Kind: "Text", Measure: "relevance" } && words.Hits.Count == 2 && words.Hits.All(h => h.Score > 0 && h.Label.StartsWith("cargo:", StringComparison.Ordinal)) &&
+        words.Hits.All(h => h.Fields.Any(f => f.Name == "title") && !h.Fields.Any(f => f.Name == "embedding")) &&
+        tagged.Hits is [{ Label: "cargo:east" }] &&
+        knn is { Kind: "Vector", Measure: "cosine distance", LowerIsCloser: true } && knn.Hits.Select(h => h.Label).SequenceEqual(["cargo:east", "cargo:northeast", "cargo:north"]) &&
+        Math.Abs(knn.Hits[0].Score) < 1e-6 && Math.Abs(knn.Hits[2].Score - 1) < 1e-6 &&
+        report.Sections[0].Title == "Neighbours" && report.Sections[0].Table.Rows.Count == 3 && report.Sections[1].Table.Rows.Count == targets.Indexes.Count &&
+        report.Figure!.Marks.Count(m => m.Kind == "Rect" && m.Role == "accent") == 1,
+        $"Redis Search was wrong: {string.Join(", ", knn.Hits.Select(h => $"{h.Label}={h.Score}"))} / {string.Join(", ", words.Hits.Select(h => h.Label))}");
+    foreach (var bad in new[] { "[1, 2]", "@kind:{" })
+    {
+        try { await workspace.SearchIndex(cargo!, bad, 3, token.Token); throw new InvalidOperationException($"Redis accepted a bad search: {bad}"); }
+        catch (ArgumentException) { }
+    }
+    try { await workspace.SearchIndex(targets.Indexes.First(i => i.Name == "module_index"), "[1, 2, 3]", 3, token.Token); throw new InvalidOperationException("A vector searched an index without vectors."); }
+    catch (ArgumentException error) when (error.Message.Contains("no vector field")) { }
+}
+else Require(targets.IndexNote.Contains("isn't loaded") && targets.Indexes.Count == 0, "A server without Search listed Search indexes.");
+Require(RedisSearch.ReadAttributes([["identifier", "t", "attribute", "t", "type", "TEXT", "WEIGHT", "1", "SORTABLE"], ["identifier", "v", "attribute", "v", "type", "VECTOR", "algorithm", "HNSW", "data_type", "FLOAT64", "dim", "4", "distance_metric", "L2"]])
+        is ("t TEXT, v VECTOR", [{ Name: "v", DataType: "FLOAT64", Dimensions: 4, Metric: "L2", Algorithm: "HNSW" } v]) &&
+    RedisSearch.Blob(v, [1, 2, 3, 4]).Length == 32 && RedisSearch.Measure("IP") == "inner product distance",
+    "Redis Search attributes were read wrongly.");
+Console.WriteLine("Redis endpoint, bounded SCAN, field filtering, binary preview, TTL, data type, server status, memory, module and search checks passed.");
