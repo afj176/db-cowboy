@@ -4,6 +4,7 @@
 #include "engine_query.hpp"
 #include "plan_steps.hpp"
 #include "server_window.hpp"
+#include "insight_window.hpp"
 #include "result_chart.hpp"
 #include "workspace_shortcut.hpp"
 #include "sql_language.hpp"
@@ -183,7 +184,17 @@ class CqlView : public EnginePage {
         }
         auto pending = std::make_shared<CqlWorkspace::Page>();
         const auto started = g_get_monotonic_time();
-        work("Reading CQL…", [pending, current = session, source, mode, token](GCancellable* cancel) {
+        std::vector<std::string> known;
+        for (const auto& row : catalogue.rows) known.push_back(row[0]);
+        work("Reading CQL…", [pending, current = session, source, mode, token, move, known](GCancellable* cancel) {
+            if (mode == Mode::query && move == PageMove::first) {
+                // Check the WHERE clause against the table's keys first, and explain what the server would refuse.
+                const auto [space, name] = CqlModel::target(source);
+                if (!name.empty() && (space.empty() || space == current->keyspaceName()) && std::ranges::find(known, name) != known.end()) {
+                    const auto problem = CqlModel::check(current->model(name, cancel), source);
+                    if (!problem.empty()) throw std::runtime_error(problem + " Add ALLOW FILTERING to run it anyway.");
+                }
+            }
             switch (mode) {
                 case Mode::rows: *pending = current->browse(source, token, cancel); break;
                 case Mode::columns: *pending = current->columns(source, token, cancel); break;
@@ -392,6 +403,38 @@ public:
         g_signal_connect_swapped(serverButton, "clicked", G_CALLBACK(+[](CqlView* view) {
             if (!view->session) return;
             ServerWindow::open(GTK_WINDOW(view->window), "Cassandra and ScyllaDB", [current = view->session](GCancellable* cancel) { return current->serverStatus(cancel); });
+        }), this);
+        // The data model card and the tracing timeline (README, Cassandra data model and tracing).
+        auto modelButton = gtk_button_new_with_label("Data model");
+        gtk_widget_add_css_class(modelButton, "flat");
+        gtk_widget_set_tooltip_text(modelButton, "The partition key, the clustering order, and the queries this table can answer");
+        gtk_box_append(GTK_BOX(tables), modelButton);
+        g_signal_connect_swapped(modelButton, "clicked", G_CALLBACK(+[](CqlView* view) {
+            const auto index = gtk_drop_down_get_selected(GTK_DROP_DOWN(view->picker));
+            if (!view->session || index >= view->catalogue.rows.size()) return;
+            const auto row = view->catalogue.rows[index];
+            auto model = std::make_shared<CqlModel::Model>();
+            InsightWindow::open(GTK_WINDOW(view->window), "Cassandra data model", row[0] + " · how its rows are partitioned and sorted",
+                [current = view->session, row, model](GCancellable* cancel) {
+                    *model = current->model(row[0], cancel);
+                    return CqlModel::report(*model, std::atoi(row[1].c_str()), std::atoi(row[2].c_str()));
+                },
+                [view, model](const std::shared_ptr<InsightWindow::State>& state, const std::string& key) {
+                    if (key != "query" || model->table.empty()) return;
+                    gtk_window_destroy(GTK_WINDOW(state->window));
+                    gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(view->editor)), CqlModel::partitionQuery(*model).c_str(), -1);
+                    view->message("A one-partition query is in the editor. Replace each ? with a value and run it.");
+                });
+        }), this);
+        auto traceButton = gtk_button_new_with_label("Trace query");
+        gtk_widget_add_css_class(traceButton, "flat");
+        gtk_widget_set_tooltip_text(traceButton, "Runs the query in the editor once with tracing on and draws every step the coordinator and replicas recorded");
+        gtk_box_append(GTK_BOX(tables), traceButton);
+        g_signal_connect_swapped(traceButton, "clicked", G_CALLBACK(+[](CqlView* view) {
+            const auto source = view->query();
+            if (!view->session || source.empty()) return;
+            InsightWindow::open(GTK_WINDOW(view->window), "Cassandra trace", "How the query travelled",
+                [current = view->session, source](GCancellable* cancel) { return CqlTrace::report(current->trace(source, cancel)); });
         }), this);
         sidebarRoot = tables;
 

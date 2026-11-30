@@ -33,7 +33,17 @@ public sealed partial class MainWindow
         output.Inspect += InspectCell;
         var (chartHost, chartToggle) = ChartableResults(output, "CQL");
         var server = new ServerPane(chartHost, "Cassandra and ScyllaDB");
+        // The data model card and the tracing timeline (README, Cassandra data model and tracing) lie over the results too.
+        var model = new InsightPane(server.Over(), "Data model", "Show how this table's rows are partitioned and sorted",
+            "The partition key, the clustering order, and the queries this table can answer");
+        var trace = new InsightPane(model.Over(), "Trace", "Run the query with tracing and show each step on a timeline",
+            "Runs the query once with tracing on and draws every step the coordinator and replicas recorded");
+        var traceQuery = Button("Trace");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(traceQuery, "Run the query with tracing");
+        ToolTipService.SetToolTip(traceQuery, "Runs the query once with tracing on and draws every step the coordinator and replicas recorded");
+        var models = new Dictionary<string, CqlModel.Model>(StringComparer.Ordinal);
         output.ViewChanged += () => { if (server.Showing && cqlOperation is not null) server.Hide(); };
+        output.ViewChanged += () => { if (cqlOperation is not null) { model.Hide(); trace.Hide(); } };
         var connect = Button("Connect", accent: true);
         var disconnect = Button("Disconnect");
         var refresh = Button("Refresh schema");
@@ -66,6 +76,8 @@ public sealed partial class MainWindow
             connect.IsEnabled = idle && !string.IsNullOrWhiteSpace(endpoint.Password);
             disconnect.IsEnabled = refresh.IsEnabled = tables.IsEnabled = idle && connected;
             server.Open.IsEnabled = idle && connected;
+            model.Open.IsEnabled = model.Refresh.IsEnabled = idle && connected && selected;
+            traceQuery.IsEnabled = trace.Refresh.IsEnabled = idle && connected && !string.IsNullOrWhiteSpace(editor.Text);
             editor.IsEnabled = idle && connected;
             rows.IsEnabled = columns.IsEnabled = indexes.IsEnabled = idle && connected && selected;
             run.IsEnabled = idle && connected && !string.IsNullOrWhiteSpace(editor.Text);
@@ -108,6 +120,7 @@ public sealed partial class MainWindow
             catch (QueryValidationException ex) { notice.Text = ex.Message; }
             catch (DriverException) { notice.Text = "The CQL server could not complete the read."; }
             catch (ArgumentException ex) { notice.Text = ex.Message; }
+            catch (InvalidOperationException ex) { notice.Text = ex.Message; }
             finally
             {
                 cqlOperation = null;
@@ -117,6 +130,7 @@ public sealed partial class MainWindow
 
         void ShowCatalog(CqlWorkspace.Catalogue catalogue)
         {
+            models.Clear();
             replacing = true;
             tables.ItemsSource = catalogue.Tables;
             tables.SelectedIndex = -1;
@@ -140,6 +154,18 @@ public sealed partial class MainWindow
             if (move == CqlPageMove.Next && continuation is not { Length: > 0 }) return;
             if (move == CqlPageMove.Previous && previousStarts.Count == 0) return;
             var paging = move == CqlPageMove.Next ? continuation : move == CqlPageMove.Previous ? previousStarts[^1] : null;
+            if (mode == CqlReadMode.Query && move == CqlPageMove.First)
+            {
+                // Check the WHERE clause against the table's keys first, and explain what the server would refuse.
+                var (keyspace, name) = CqlModel.Target(source);
+                if (name.Length > 0 && (keyspace.Length == 0 || keyspace == session.Keyspace) &&
+                    (tables.ItemsSource as IEnumerable<CqlWorkspace.Table>)?.FirstOrDefault(t => t.Name == name) is { } target)
+                {
+                    if (!models.TryGetValue(name, out var known)) models[name] = known = await session.Model(target, token);
+                    var problem = CqlModel.Check(known, source);
+                    if (problem.Length > 0) { notice.Text = problem + " Add ALLOW FILTERING to run it anyway."; return; }
+                }
+            }
             var response = mode switch
             {
                 CqlReadMode.Query => await session.Query(source, paging, token),
@@ -197,6 +223,34 @@ public sealed partial class MainWindow
             notice.Text = $"CQL server · {overview.Activity.Rows.Count:N0} active";
         });
         server.Open.Click += async (_, _) => await ReadServer();
+        Task ReadModel() => Work("Reading the table's keys…", async token =>
+        {
+            if (cqlSession is not { } current || tables.SelectedItem is not CqlWorkspace.Table table) return;
+            var read = await current.Model(table, token);
+            token.ThrowIfCancellationRequested();
+            models[table.Name] = read;
+            model.Show(CqlModel.Report(read, table.DefaultTtl, table.GraceSeconds));
+            notice.Text = $"{table.Name}: {read.Partition.Count:N0} partition key and {read.Clustering.Count:N0} clustering columns";
+        });
+        model.Open.Click += async (_, _) => await ReadModel();
+        model.RefreshRequested += async () => await ReadModel();
+        model.Figure.Picked += key =>
+        {
+            if (key != "query" || tables.SelectedItem is not CqlWorkspace.Table table || !models.TryGetValue(table.Name, out var known)) return;
+            model.Hide();
+            editor.Text = CqlModel.PartitionQuery(known);
+            notice.Text = "A one-partition query is in the editor. Replace each ? with a value and run it.";
+        };
+        Task ReadTrace() => Work("Tracing the query…", async token =>
+        {
+            if (cqlSession is not { } current || string.IsNullOrWhiteSpace(editor.Text)) return;
+            var read = await current.Trace(editor.Text, token);
+            token.ThrowIfCancellationRequested();
+            trace.Show(CqlTrace.Report(read));
+            notice.Text = $"Traced: {read.Events.Count:N0} steps in {Figures.Micros(read.DurationMicros)}";
+        });
+        traceQuery.Click += async (_, _) => await ReadTrace();
+        trace.RefreshRequested += async () => await ReadTrace();
         server.RefreshRequested += async () => await ReadServer();
         server.Activity.Inspect += InspectCell;
         endpoint.PasswordChanged += (_, _) => UpdateControls();
@@ -282,10 +336,10 @@ public sealed partial class MainWindow
         var strip = Surface(ScrollTools(Row(saved.Picker, endpoint, connect, disconnect, saved.Save, saved.Remove, saved.Badge)), 12);
         engineConnectionStrips[CqlRoute] = strip;
         var views = SegmentedButtons(0, rows, columns, indexes);
-        var modeRow = CommandRow([views], [chartToggle, previous, next, copyCsv, export]);
-        var queryCard = Surface(Stack(editor.Editor, CommandRow([run, server.Open, cancel], [editor.Library])), 14);
+        var modeRow = CommandRow([views], [model.Open, chartToggle, previous, next, copyCsv, export]);
+        var queryCard = Surface(Stack(editor.Editor, CommandRow([run, traceQuery, server.Open, cancel], [editor.Library])), 14);
         heading.Visibility = details.Visibility = Visibility.Collapsed;
-        var layout = EnginePage(strip, header.Root, modeRow, queryCard, notice, server.Over());
+        var layout = EnginePage(strip, header.Root, modeRow, queryCard, notice, trace.Over());
         UpdateControls();
         return layout;
     }

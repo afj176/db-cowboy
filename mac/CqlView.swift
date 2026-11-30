@@ -9,6 +9,8 @@ struct CqlView: View {
     @State private var address = ""
     @State private var objectSearch = ""
     @State private var editingConnection = false
+    /// The last data model shown, so a click on the partition can put a one-partition query in the editor.
+    @State private var modelShown: CqlModel.Model?
     @Binding private var session: CqlWorkspace?
     @Binding private var tables: [CqlWorkspace.Table]
     @Binding private var selection: String?
@@ -172,6 +174,29 @@ struct CqlView: View {
                               title: selection ?? sessionName ?? productName, type: headerBadge,
                               meta: activeSource.isEmpty ? nil : "\(result.rows.rows.count) rows · page \(page + 1)") {
                 EngineServerButton(title: "Cassandra and ScyllaDB", load: { [session] in try await Task.detached { try session.serverStatus() }.value })
+                if let table = tables.first(where: { $0.name == selection }) {
+                    InsightButton(label: "Data model", systemImage: "square.stack.3d.down.right",
+                                  help: "The partition key, the clustering order, and the queries this table can answer",
+                                  title: "Show how this table's rows are partitioned and sorted",
+                                  subtitle: "\(table.name) · how its rows are partitioned and sorted",
+                                  load: { [session] in
+                                      let model = try await Task.detached { try session.model(table.name) }.value
+                                      await MainActor.run { modelShown = model }
+                                      return CqlModel.report(model, defaultTtl: Int(table.ttl) ?? 0, graceSeconds: Int(table.graceSeconds) ?? 0)
+                                  },
+                                  picked: { key in
+                                      guard key == "query", let model = modelShown, model.table == table.name else { return false }
+                                      query = CqlModel.partitionQuery(model)
+                                      status = "A one-partition query is in the editor. Replace each ? with a value and run it."
+                                      return true
+                                  })
+                }
+                if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    InsightButton(label: "Trace", systemImage: "point.topleft.down.to.point.bottomright.curvepath",
+                                  help: "Runs the query once with tracing on and draws every step the coordinator and replicas recorded",
+                                  title: "Run the query with tracing and show each step on a timeline", subtitle: "How the query travelled",
+                                  load: { [session, query] in CqlTrace.report(try await Task.detached { try session.trace(query) }.value) })
+                }
                 EngineReadOnlyPill(engine: .cql)
             }
             TrailViewBar {
@@ -374,8 +399,17 @@ struct CqlView: View {
             token = next
         }
         let started = Date()
+        let known = Set(tables.map(\.name))
         work("Reading CQL…") {
-            try session.read(mode, source: source, token: token)
+            if mode == .query, move == .first {
+                // Check the WHERE clause against the table's keys first, and explain what the server would refuse.
+                let target = CqlModel.target(source)
+                if !target.table.isEmpty, target.keyspace.isEmpty || target.keyspace == session.keyspaceName, known.contains(target.table) {
+                    let problem = CqlModel.check(try session.model(target.table), source)
+                    if !problem.isEmpty { throw CqlWorkspace.Failure(problem + " Add ALLOW FILTERING to run it anyway.") }
+                }
+            }
+            return try session.read(mode, source: source, token: token)
         } show: { response in
             if mode == .query, move == .first {
                 _ = EngineConnectionLibrary.shared.record(.cql, identity: session.identity, text: source, parameters: "",

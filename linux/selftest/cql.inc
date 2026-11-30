@@ -7,6 +7,36 @@ int runCqlCheck() {
                 catch (const std::exception&) { continue; }
                 throw std::runtime_error("The CQL read-only guard accepted a prohibited statement.");
             }
+            // The WHERE check: what Cassandra would refuse, explained before the query is sent.
+            auto key = [](const char* name, const char* kind, int position, const char* order = "none") { return CqlModel::Column{name, kind, position, "int", order}; };
+            const CqlModel::Model composite{"legs", {key("a", "partition_key", 0), key("b", "partition_key", 1), key("c1", "clustering", 0, "asc"),
+                key("c2", "clustering", 1, "desc"), key("s", "static", -1), key("note", "regular", -1), key("tagged", "regular", -1)}, {"tagged"}};
+            const std::pair<const char*, const char*> cases[] = {
+                {"SELECT * FROM legs WHERE a = 1 AND b = 2", ""}, {"SELECT * FROM fleet.legs WHERE a = 1 AND b IN (2, 3) AND c1 = 1 AND c2 > 3", ""},
+                {"SELECT * FROM legs", ""}, {"SELECT * FROM legs WHERE token(a, b) > 0", ""}, {"SELECT * FROM legs WHERE note = 'x' ALLOW FILTERING", ""},
+                {"SELECT * FROM legs WHERE tagged = 1", ""}, {"SELECT * FROM other WHERE note = 1", ""}, {"SELECT * FROM legs WHERE (c1, c2) > (1, 2)", ""},
+                {"SELECT * FROM legs WHERE a = 1", "partition key needs every column: b"},
+                {"SELECT * FROM \"legs\" WHERE a = 1 AND b = 2 AND c2 = 3", "has to be restricted before c2"},
+                {"SELECT * FROM legs WHERE a = 1 AND b = 2 AND c1 > 1 AND c2 = 3", "After a range on c1"},
+                {"SELECT * FROM legs WHERE c1 = 1", "Without the partition key"},
+                {"select * from LEGS where A = 1 and B = 2 and NOTE = 'where c1 = 1' -- and c2 = 2", "note isn't part of the primary key"}};
+            for (const auto& [query, expected] : cases) {
+                const auto problem = CqlModel::check(composite, query);
+                if (*expected ? problem.find(expected) == std::string::npos : !problem.empty())
+                    throw std::runtime_error(std::string("The CQL WHERE check was wrong for ") + query + ": " + problem);
+            }
+            if (CqlModel::indexTarget("values(tags)") != "tags" || CqlModel::indexTarget("\"Note\"") != "Note" ||
+                CqlModel::target("SELECT x FROM \"Fleet\".legs") != std::pair<std::string, std::string>{"Fleet", "legs"} ||
+                CqlModel::partitionQuery(composite) != "SELECT * FROM legs WHERE a = ? AND b = ?" ||
+                CqlModel::report(composite, 60, 0).sections.at(0).table.rows.size() < 8)
+                throw std::runtime_error("CQL index targets, query targets or the data model card were wrong.");
+            const auto traced = CqlTrace::report({"10.0.0.1", 1200, "Execute CQL3 query", "now", {{"10.0.0.1", "Native-1", 10, "Parsing"},
+                {"10.0.0.2", "Read-1", 300, "Read 3 live rows and 412 tombstone cells"}, {"10.0.0.2", "Read-1", 500, "Merged data from memtables and 2 sstables"},
+                {"10.0.0.1", "Native-1", 900, "Sending response"}}});
+            if (std::ranges::none_of(traced.facts, [](const auto& f) { return f.name == "Tombstones read" && f.value == "412"; }) ||
+                std::ranges::none_of(traced.facts, [](const auto& f) { return f.name == "SSTables merged" && f.value == "2"; }) ||
+                !traced.figure || std::ranges::none_of(traced.figure->marks, [](const auto& m) { return m.role == "accent"; }) || traced.sections.at(0).table.rows.size() != 4)
+                throw std::runtime_error("The CQL trace report was wrong.");
             const auto address = std::getenv("DBCOWBOY_TEST_CQL_URI");
             if (address) {
                 const CqlWorkspace cql(address);
@@ -45,7 +75,17 @@ int runCqlCheck() {
                     std::ranges::none_of(status.facts, [](const auto& fact) { return fact.name == "Nodes" && fact.value == "1"; }) ||
                     status.note.empty() || (cql.engine == "Cassandra" && status.activity.rows.empty()))
                     throw std::runtime_error("CQL server status failed: " + status.note);
-                std::cout << cql.engine << " table discovery, key metadata, paging, typed values and server status passed.\n";
+                // The data model of the fixture table, and a traced read of one partition.
+                const auto shape = cql.model("shipments", nullptr);
+                auto names = [](const std::vector<CqlModel::Column>& columns) { std::vector<std::string> n; for (const auto& c : columns) n.push_back(c.name); return n; };
+                if (names(shape.partition()) != std::vector<std::string>{"depot"} || shape.clustering().size() != 1 || shape.clustering()[0].order != "asc" ||
+                    names(shape.regular()) != std::vector<std::string>{"note", "packet", "tags"} || shape.indexed != std::vector<std::string>{"note"} ||
+                    CqlModel::check(shape, "SELECT * FROM shipments WHERE sequence = 3").find("Without the partition key") == std::string::npos ||
+                    !CqlModel::check(shape, "SELECT * FROM shipments WHERE note = 'Shipment 3'").empty())
+                    throw std::runtime_error("The CQL data model was read wrongly.");
+                const auto trace = cql.trace("SELECT * FROM shipments WHERE depot = 'western' LIMIT 5", nullptr);
+                if (trace.events.empty() || trace.durationMicros <= 0 || !CqlTrace::report(trace).figure) throw std::runtime_error("The CQL trace was empty.");
+                std::cout << cql.engine << " table discovery, key metadata, paging, typed values, server status, data model and tracing passed.\n";
             } else std::cout << "CQL read-only statement guard passed.\n";
             return 0;
         } catch (const std::exception& error) {
