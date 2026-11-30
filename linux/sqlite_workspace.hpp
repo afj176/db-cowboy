@@ -4,6 +4,7 @@
 
 #include "database.hpp"
 #include "sqlite_space.hpp"
+#include "sqlite_capabilities.hpp"
 
 #include <gio/gio.h>
 #include <sqlite3.h>
@@ -229,6 +230,28 @@ public:
             measure.items.push_back({name, owner.first, owner.second, count.pages, count.pages * measure.pageSize, count.unused, count.payload});
         }
         return measure;
+    }
+
+    // The build's features, the file's settings and virtual tables, and the quick and foreign-key checks (README, SQLite
+    // capabilities).
+    SqliteCapabilities::Reading capabilities(GCancellable* cancel) const {
+        Connection connection(*this, cancel);
+        connection.deadline = g_get_monotonic_time() + 60 * G_TIME_SPAN_SECOND;
+        SqliteCapabilities::Reading reading;
+        reading.version = sqlite3_libversion();
+        for (const auto& row : connection.rows(connection.prepare("PRAGMA compile_options"), 1000).rows) reading.options.push_back(row[0]);
+        for (const auto& name : SqliteCapabilities::settingNames) {
+            const auto value = connection.rows(connection.prepare("PRAGMA main." + name), 1);
+            reading.settings[name] = value.rows.empty() ? "" : value.rows[0][0];
+        }
+        for (const auto& row : connection.rows(connection.prepare(
+                "SELECT name, sql FROM main.sqlite_schema WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%' ORDER BY name"), 10000,
+                std::numeric_limits<int>::max()).rows)
+            reading.virtualTables.push_back({row[0], SqliteCapabilities::moduleOf(row[1])});
+        for (const auto& row : connection.rows(connection.prepare("PRAGMA main.quick_check(20)"), 20).rows) reading.quickCheck.push_back(row[0]);
+        for (const auto& row : connection.rows(connection.prepare("PRAGMA main.foreign_key_check"), 200).rows)
+            reading.foreignKeyProblems.push_back({row[0], row[1], row[2], row[3]});
+        return reading;
     }
 
     Overview discover(GCancellable* cancel) const {

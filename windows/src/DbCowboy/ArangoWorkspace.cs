@@ -390,6 +390,34 @@ internal sealed class ArangoWorkspace
         catch (Exception ex) when (ex is JsonException or IOException or InvalidOperationException) { return null; }
     }
 
+    /// <summary>The database's Foxx services (system services aside) and user-defined AQL functions (README, ArangoDB services).</summary>
+    public async Task<ArangoServices.Reading> Services(CancellationToken token)
+    {
+        var services = new List<ArangoServices.Service>();
+        var functions = new List<ArangoServices.Function>();
+        string serviceNote = "", functionNote = "";
+        try
+        {
+            var list = await Request(HttpMethod.Get, "_api/foxx?excludeSystem=true", null, token).ConfigureAwait(false);
+            foreach (var item in list.EnumerateArray().Take(100))
+            {
+                JsonElement? details = null;
+                var mount = item.TryGetProperty("mount", out var m) ? m.GetString() ?? "" : "";
+                try { details = await Request(HttpMethod.Get, "_api/foxx/service?mount=" + Uri.EscapeDataString(mount), null, token).ConfigureAwait(false); }
+                catch (HttpRequestException) { }
+                services.Add(ArangoServices.ReadService(item, details));
+            }
+        }
+        catch (HttpRequestException error) { serviceNote = $"The Foxx service list is unavailable: {error.Message}"; }
+        try
+        {
+            var reply = await Request(HttpMethod.Get, "_api/aqlfunction", null, token).ConfigureAwait(false);
+            foreach (var item in reply.GetProperty("result").EnumerateArray().Take(500)) functions.Add(ArangoServices.ReadFunction(item));
+        }
+        catch (HttpRequestException error) { functionNote = $"The AQL function list is unavailable: {error.Message}"; }
+        return new(services, serviceNote, functions, functionNote);
+    }
+
     async Task<JsonElement> Request(HttpMethod method, string path, object? body, CancellationToken token)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);

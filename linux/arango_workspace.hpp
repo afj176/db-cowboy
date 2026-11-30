@@ -2,6 +2,7 @@
 
 #include "engine_uri.hpp"
 #include "server_overview.hpp"
+#include "arango_services.hpp"
 
 #include <curl/curl.h>
 #include <gio/gio.h>
@@ -487,6 +488,32 @@ public:
     }
     static bool signsIn(const std::string& address) { return EngineUri::signsIn(address); }
 
+
+    // The database's Foxx services (system services aside) and user-defined AQL functions (README, ArangoDB services).
+    ArangoServices::Reading services(GCancellable* cancel) const {
+        ArangoServices::Reading reading;
+        try {
+            const auto list = request("_api/foxx?excludeSystem=true", "GET", "", cancel);
+            if (JSON_NODE_HOLDS_ARRAY(list.get())) {
+                auto items = json_node_get_array(list.get());
+                for (guint i = 0; i < std::min<guint>(json_array_get_length(items), 100); ++i) {
+                    auto item = json_array_get_object_element(items, i);
+                    Json details(nullptr, json_node_unref);
+                    try { details = request("_api/foxx/service?mount=" + quote(ArangoServices::text(item, "mount")), "GET", "", cancel); }
+                    catch (const std::runtime_error&) {}
+                    reading.services.push_back(ArangoServices::readService(item,
+                        details && JSON_NODE_HOLDS_OBJECT(details.get()) ? json_node_get_object(details.get()) : nullptr));
+                }
+            }
+        } catch (const std::runtime_error& error) { reading.serviceNote = std::string("The Foxx service list is unavailable: ") + error.what(); }
+        try {
+            const auto reply = request("_api/aqlfunction", "GET", "", cancel);
+            auto items = array(object(reply.get()), "result");
+            for (guint i = 0; i < std::min<guint>(json_array_get_length(items), 500); ++i)
+                reading.functions.push_back(ArangoServices::readFunction(json_array_get_object_element(items, i)));
+        } catch (const std::runtime_error& error) { reading.functionNote = std::string("The AQL function list is unavailable: ") + error.what(); }
+        return reading;
+    }
 
     std::vector<Collection> collections(GCancellable* cancel) const {
         const auto response = request("_api/collection?excludeSystem=true", "GET", "", cancel);

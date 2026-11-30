@@ -158,6 +158,11 @@ def requests(mode):
         ("GET", f"{PREFIX}/query/slow", None, 200,
          [{"id": "41", "query": "FOR s IN shipments RETURN s", "runTime": 1.25, "state": "finished",
            "user": "cowboy_reader", "started": "2026-01-01T00:00:00Z"}]),
+        # Services: no Foxx services beyond the system ones, and one user-defined AQL function.
+        ("GET", f"{PREFIX}/foxx?excludeSystem=true", None, 200, []),
+        ("GET", f"{PREFIX}/aqlfunction", None, 200,
+         {"error": False, "code": 200, "result": [{"name": "COWBOY::DOUBLE", "code": "function (value) { return value * 2; }",
+                                                    "isDeterministic": True}]}),
         # Graph explorer: one hop from a shipment (with the dangling edge), then the shortest path to the warehouse.
         parse(WALK, [], ["start", "depth", "graph"]),
         cursor(WALK, {"start": "shipments/001", "depth": 1, "graph": "registry"},

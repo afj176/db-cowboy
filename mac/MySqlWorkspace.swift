@@ -464,6 +464,30 @@ struct MySqlWorkspace: Sendable {
         }
     }
 
+    /// Plugins, storage engines and components (README, MySQL plugins). MariaDB lists the plugins it could load too;
+    /// components need SELECT on mysql.component, and their absence is noted rather than failing the view.
+    func plugins() throws -> MySqlPlugins.Reading {
+        try read { connection in
+            var reading = MySqlPlugins.Reading()
+            reading.version = try connection.read("SELECT VERSION()", limit: 1).rows.first?.first ?? ""
+            reading.mariaDb = reading.version.contains("MariaDB")
+            reading.listsAvailable = reading.mariaDb
+            reading.plugins = try connection.read(MySqlPlugins.pluginQuery(allPlugins: reading.mariaDb), limit: 2000).rows.map { row in
+                MySqlPlugins.Plugin(name: row[0], version: row[1], status: row[2], type: row[3], library: row[4], author: row[5],
+                                    description: row[6], license: row[7], load: row[8], maturity: row[9])
+            }
+            do { reading.engines = try connection.read(MySqlPlugins.engineQuery, limit: 100) }
+            catch { reading.engineNote = error.localizedDescription }
+            if !reading.mariaDb {
+                do { reading.components = try connection.read(MySqlPlugins.componentQuery, limit: 200) }
+                catch let error as Failure where [1142, 1044, 1146].contains(error.code ?? 0) {
+                    reading.componentNote = error.code == 1146 ? "This server has no component table." : "Listing components needs SELECT on mysql.component for this account."
+                }
+            }
+            return reading
+        }
+    }
+
     func statementDigests() throws -> QueryResult {
         try read { connection in
             do {
@@ -703,6 +727,20 @@ struct MySqlWorkspace: Sendable {
                   MySqlHealth.report(healthy).sections.first?.table.rows.count == found.count else {
                 throw Failure("MySQL health with statement statistics failed.")
             }
+        }
+        // Plugins: every server lists InnoDB and an active authentication plugin; MariaDB also lists plugins it could
+        // install, and MySQL components need a grant this account lacks.
+        let plugins = try session.plugins()
+        let maria = disabled
+        let pluginReport = MySqlPlugins.report(plugins)
+        guard plugins.mariaDb == maria, plugins.listsAvailable == maria,
+              plugins.plugins.contains(where: { $0.name == "InnoDB" && $0.type == "STORAGE ENGINE" && $0.status == "ACTIVE" }),
+              plugins.plugins.contains(where: { $0.type == "AUTHENTICATION" && $0.status == "ACTIVE" }),
+              !maria || plugins.plugins.contains(where: { $0.status == "NOT INSTALLED" && !$0.library.isEmpty }),
+              plugins.engines?.rows.contains(where: { $0[0] == "InnoDB" && $0[1] == "DEFAULT" }) == true,
+              maria || (plugins.components == nil && plugins.componentNote.contains("mysql.component")),
+              pluginReport.figure != nil, pluginReport.sections.contains(where: { $0.title == "Available" }) == maria else {
+            throw Failure("MySQL or MariaDB plugins were read wrongly.")
         }
         // Redundant indexes: a leading prefix is covered; uniqueness is kept; of two identical indexes the later name goes.
         func indexColumn(_ index: String, _ unique: Bool, _ position: Int, _ name: String) -> MySqlHealth.IndexColumn {

@@ -107,6 +107,18 @@ try
         report.FigureCaption.Contains("VACUUM") && report.Sections[0].Table.Rows.Count == measure.Items.Count &&
         File.ReadAllBytes(fixture).SequenceEqual(beforeCheck),
         $"The SQLite space analyzer was wrong (measured {measure.Measured}): {string.Join(" / ", measure.Items.Select(item => $"{item.Name}:{item.Kind}:{item.Pages}"))}, free {measure.FreePages}");
+    // Capabilities: the bundled build's features, the file's settings, and clean quick and foreign-key checks.
+    var capable = sqlite.Capabilities(CancellationToken.None);
+    var capableReport = SqliteCapabilities.Report(capable, "fixture.db");
+    Require(capable.Version.Length > 0 && capable.Options.Contains("ENABLE_FTS5") && capable.Settings["journal_mode"] == "delete" &&
+        capable.Settings["encoding"] == "UTF-8" && capable.VirtualTables.Count == 0 && capable.QuickCheck.SequenceEqual(["ok"]) &&
+        capable.ForeignKeyProblems.Count == 0 && SqliteCapabilities.Has(capable, SqliteCapabilities.Features[0]) &&
+        SqliteCapabilities.Has(capable, SqliteCapabilities.Features[2]) && !SqliteCapabilities.Has(capable, SqliteCapabilities.Features[6]) &&
+        capableReport.Figure!.Marks.Count(mark => mark.Kind == "Rect") == SqliteCapabilities.Features.Count &&
+        SqliteCapabilities.ModuleOf("CREATE VIRTUAL TABLE docs USING FTS5(body)") == "fts5" &&
+        SqliteCapabilities.Readable(capable, "fts5") == "Yes" && SqliteCapabilities.Readable(capable, "vec0").StartsWith("Needs", StringComparison.Ordinal) &&
+        File.ReadAllBytes(fixture).SequenceEqual(beforeCheck),
+        "SQLite capabilities were read wrongly.");
     // The treemap covers the whole area with tiles in proportion to their values.
     var tiles = Figures.Squarify([new("a", 6, "teal"), new("b", 6, "teal"), new("c", 4, "teal"), new("d", 3, "teal"), new("e", 2, "teal"), new("f", 2, "teal"), new("g", 1, "teal")], 24, 0, 0, 600, 400);
     Require(tiles.Count == 7 && Math.Abs(tiles.Sum(t => t.W * t.H) - 240000) < 1 &&

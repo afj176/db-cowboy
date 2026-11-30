@@ -114,7 +114,9 @@ public sealed partial class MainWindow
         int page = 0;
         bool more = false, changing = false;
 
-        Button? explorerOpen = null;
+        Button? explorerOpen = null, servicesOpen = null;
+        Action? hideServices = null;
+        Func<Grid>? servicesOver = null;
         Action? hideExplorer = null;
         void UpdateControls()
         {
@@ -136,6 +138,7 @@ public sealed partial class MainWindow
             cancel.Visibility = idle ? Visibility.Collapsed : Visibility.Visible;
             graphSection.Visibility = !aqlMode && graph ? Visibility.Visible : Visibility.Collapsed;
             if (explorerOpen is not null) explorerOpen.IsEnabled = idle && graph;
+            if (servicesOpen is not null) servicesOpen.IsEnabled = idle && connected;
             graphSection.IsEnabled = idle;
             documentsPanel.Visibility = aqlMode || graph ? Visibility.Collapsed : Visibility.Visible;
             aqlPanel.Visibility = aqlMode ? Visibility.Visible : Visibility.Collapsed;
@@ -331,6 +334,7 @@ public sealed partial class MainWindow
         {
             server?.Hide();
             hideExplorer?.Invoke();
+            hideServices?.Invoke();
             aqlMode = query;
             if (views.Tag is Action<int> select) select(query ? 1 : 0);
             UpdateControls();
@@ -604,12 +608,28 @@ public sealed partial class MainWindow
             await Traverse(explored.Start, true, token);
         });
         explorerOpen = explorer.Open;
+        // Services: Foxx services and user-defined AQL functions (README, ArangoDB services).
+        var services = new InsightPane(explorer.Over(), "Services", "Show this database's Foxx services and AQL functions",
+            "Foxx microservices mounted in this database and user-defined AQL functions");
+        servicesOpen = services.Open;
+        hideServices = services.Hide;
+        Task ReadServices() => Work("Reading services…", async token =>
+        {
+            if (arangoSession is not { } current) return;
+            var reading = await current.Services(token);
+            token.ThrowIfCancellationRequested();
+            services.Show(ArangoServices.Report(reading));
+            statusLine.Text = $"{reading.Services.Count:N0} Foxx services · {reading.Functions.Count:N0} AQL functions";
+        });
+        services.Open.Click += async (_, _) => await ReadServices();
+        services.RefreshRequested += async () => await ReadServices();
+        servicesOver = services.Over;
         hideExplorer = explorer.Hide;
         explorer.Open.Click += async (_, _) => await Explore();
         draw.Click += async (_, _) => await Explore();
         explorer.RefreshRequested += async () => await Explore();
         explorer.Figure.Picked += async id => await Work("Drawing neighbours…", token => Traverse(id, false, token));
-        var layout = EnginePage(strip, header.Root, CommandRow([views], [explorer.Open, server.Open]), statusLine, explorer.Over());
+        var layout = EnginePage(strip, header.Root, CommandRow([views], [explorer.Open, servicesOpen!, server.Open]), statusLine, servicesOver!());
         UpdateControls();
         return layout;
     }

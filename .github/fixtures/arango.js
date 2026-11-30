@@ -17,6 +17,8 @@ depots.insert({ _key: "overflow", city: "Boise" });
 graphs._create("registry", [graphs._relation("routes", ["shipments"], ["warehouses"])], ["depots"]);
 db.routes.insert({ _key: "audit", _from: "shipments/001", _to: "warehouses/western" });
 db.routes.insert({ _key: "dangling", _from: "shipments/001", _to: "warehouses/missing" });
+// A user-defined AQL function for the Services view.
+require("@arangodb/aql/functions").register("COWBOY::DOUBLE", function (value) { return value * 2; }, true);
 db._useDatabase("_system");
 users.save("cowboy_reader", "cowboy-arango-fixture", true);
 users.grantDatabase("cowboy_reader", "cowboy_arango_fixture", "ro");

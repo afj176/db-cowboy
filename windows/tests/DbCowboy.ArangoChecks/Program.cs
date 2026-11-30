@@ -203,3 +203,11 @@ if (explored.Nodes.Select(n => n.Id).Order(StringComparer.Ordinal).SequenceEqual
     explored.Report().Figure is null)
     throw new InvalidOperationException("The ArangoDB graph explorer did not draw the fixture graph.");
 Console.WriteLine("ArangoDB graph explorer passed.");
+// Services: no Foxx services beyond the system ones, and the fixture's AQL function.
+var services = await session.Services(cancellation.Token);
+var servicesReport = ArangoServices.Report(services);
+if (services.ServiceNote.Length > 0 || services.Services.Count != 0 || services.FunctionNote.Length > 0 ||
+    services.Functions is not [{ Name: "COWBOY::DOUBLE", Deterministic: true } function] || !function.Code.Contains("value * 2") ||
+    servicesReport.Sections[1].Table.Rows.Count != 1 || !servicesReport.Facts.Any(f => f is { Name: "Function namespaces", Value: "COWBOY" }))
+    throw new InvalidOperationException($"ArangoDB services were read wrongly: {services.ServiceNote} {services.FunctionNote} {services.Functions.Count}");
+Console.WriteLine("ArangoDB services passed.");

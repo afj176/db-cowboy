@@ -146,4 +146,30 @@ Require(memory.Complete && memory.Keys.Count == memory.DatabaseSize && memory.Da
     $"The Redis memory sample was wrong: {memory.Keys.Count} of {memory.DatabaseSize}, {string.Join(", ", prefixes.Keys)}");
 Require(RedisMemory.Pattern("a*b?[c]") == @"a\*b\?\[c\]:*" && RedisMemory.PrefixOf("user:1:name") == "user" && RedisMemory.PrefixOf(":lead") == "" &&
     RedisMemory.PrefixOf("plain") == "", "Redis prefix patterns were not escaped.");
-Console.WriteLine("Redis endpoint, bounded SCAN, field filtering, binary preview, TTL, data type, server status and memory checks passed.");
+// Modules: Redis 8 ships JSON, Search, time series and Bloom; the fixture adds a key of each and a Search index.
+var modules = await workspace.Modules(token.Token);
+var modulesReport = RedisModules.Report(modules);
+if (modules.Modules.Any(m => m.Name == "ReJSON"))
+{
+    Require(modules.Modules.Any(m => m.Name == "search" && m.Using.Contains("ReJSON")) && modules.Modules.All(m => m.Version.Length > 0) &&
+        modules.Indexes is [{ Name: "module_index", On: "JSON", Documents: 1 } index] && index.Prefixes.Contains("module:") && index.Fields.Contains("name") &&
+        modules.Keys.Any(k => k is { Key: "module:json", Type: "ReJSON-RL", Summary: "Root object" }) &&
+        modules.Keys.Any(k => k.Key == "module:temps" && k.Summary.Contains("totalSamples 2")) &&
+        modules.Keys.Any(k => k.Key == "module:seen" && k.Summary.Contains("Number of items inserted 1")) &&
+        modulesReport.Figure is not null && modulesReport.Sections[2].Table.Rows.Count == modules.Keys.Count,
+        $"Redis modules were read wrongly: {string.Join(", ", modules.Keys.Select(k => $"{k.Key}={k.Summary}"))} / {modules.IndexNote}");
+    // The inspector opens module keys: JSON by path, a time series newest first, a Bloom filter's info.
+    var json = await workspace.Inspect(System.Text.Encoding.UTF8.GetBytes("module:json"), "*", "0", token.Token);
+    var temps = await workspace.Inspect(System.Text.Encoding.UTF8.GetBytes("module:temps"), "*", "0", token.Token);
+    var seen = await workspace.Inspect(System.Text.Encoding.UTF8.GetBytes("module:seen"), "*", "0", token.Token);
+    Require(json.Entries.Select(e => $"{e.Name}={e.Value}").SequenceEqual(["$.name=\"Durango\"", "$.stops[0]=1", "$.stops[1]=2", "$.cold=true", "$.route.from=\"Boise\""]) &&
+        temps.Count == 2 && temps.Entries[0].Name == "2023-11-14 22:14:20.000Z" && temps.Entries[0].Value == "4.25" &&
+        seen.Entries.Any(e => e.Name == "Capacity"), "Redis module keys did not open in the inspector.");
+}
+// Without JSON (Homebrew Redis loads only vector sets, Redis 7 loads nothing) the fixture adds no module keys.
+else Require(modules.Keys.Count == 0 && (modules.Indexes ?? []).Count == 0 && (modules.Modules.Count > 0 || modulesReport.FigureCaption.Contains("no modules")), "A server without JSON reported module keys.");
+Require(RedisModules.ParseModules("# Modules\r\nmodule:name=search,ver=80001,api=1,filters=0,usedby=[],using=[ReJSON|x],options=[handle-io-errors]\r\n")
+        is [{ Name: "search", Version: "8.0.1", UsedBy: "", Using: "ReJSON, x" }] &&
+    RedisModules.FlattenJson("""[{"a b":[],"c":{}}]""", 10).Leaves.SequenceEqual([("$[\"a b\"]", "[]"), ("$.c", "{}")]),
+    "Redis module lines or JSON paths were read wrongly.");
+Console.WriteLine("Redis endpoint, bounded SCAN, field filtering, binary preview, TTL, data type, server status, memory and module checks passed.");

@@ -41,6 +41,8 @@ public sealed partial class MainWindow
         resultArea.Children.Add(planView);
         var space = new InsightPane(resultArea, "Space", "Show where the space in this SQLite file goes",
             "A treemap of every table and index by the pages it uses, and the free pages a VACUUM would give back");
+        var capabilities = new InsightPane(space.Over(), "Capabilities", "Show what this SQLite build and file can do",
+            "The SQLite version, the features compiled in, the file's settings and virtual tables, and the quick and foreign-key checks");
         AutomationProperties.SetName(relations, "SQLite tables and views");
         var resultHeading = Text("Results", 15);
         var rows = Button("Rows");
@@ -57,7 +59,7 @@ public sealed partial class MainWindow
         var export = Button("Export visible rows");
         bool replacing = false, pagination = false, more = false, showingPlan = false;
         // Any other result replaces a plan on screen.
-        output.ViewChanged += () => { space.Hide(); };
+        output.ViewChanged += () => { space.Hide(); capabilities.Hide(); };
         output.ViewChanged += () => { if (planView.Visibility == Visibility.Visible && !showingPlan) { planView.Visibility = Visibility.Collapsed; chartHost.Visibility = Visibility.Visible; } };
         int page = 0;
 
@@ -66,7 +68,7 @@ public sealed partial class MainWindow
             bool idle = sqliteOperation is null, connected = sqliteSession is not null;
             bool selected = connected && relations.SelectedItem is SqliteWorkspace.Relation;
             openFile.IsEnabled = idle;
-            closeFile.IsEnabled = refresh.IsEnabled = relations.IsEnabled = integrity.IsEnabled = space.Open.IsEnabled = space.Refresh.IsEnabled = idle && connected;
+            closeFile.IsEnabled = refresh.IsEnabled = relations.IsEnabled = integrity.IsEnabled = space.Open.IsEnabled = space.Refresh.IsEnabled = capabilities.Open.IsEnabled = capabilities.Refresh.IsEnabled = idle && connected;
             sql.IsEnabled = idle && connected;
             rows.IsEnabled = structure.IsEnabled = definition.IsEnabled = idle && selected;
             indexes.IsEnabled = foreignKeys.IsEnabled = idle && selected && relations.SelectedItem is SqliteWorkspace.Relation { Kind: "table" };
@@ -197,6 +199,16 @@ public sealed partial class MainWindow
             notice.Text = measure.Measured ? $"{measure.Items.Count:N0} tables and indexes measured" : "This SQLite build has no dbstat table; showing file totals.";
         }, seconds: 60);
         space.Open.Click += async (_, _) => await MeasureSpace();
+        Task ReadCapabilities() => Work("Reading what this SQLite build and file can do…", async token =>
+        {
+            if (sqliteSession is not { } session) return;
+            var reading = await Task.Run(() => session.Capabilities(token), token);
+            token.ThrowIfCancellationRequested();
+            capabilities.Show(SqliteCapabilities.Report(reading, Path.GetFileName(session.FilePath)));
+            notice.Text = $"SQLite {reading.Version} · {reading.Options.Count:N0} compile options";
+        }, seconds: 60);
+        capabilities.Open.Click += async (_, _) => await ReadCapabilities();
+        capabilities.RefreshRequested += async () => await ReadCapabilities();
         space.RefreshRequested += async () => await MeasureSpace();
         space.Figure.Picked += key =>
         {
@@ -333,10 +345,10 @@ public sealed partial class MainWindow
         var strip = Surface(ScrollTools(Row(saved.Picker, openFile, closeFile, integrity, saved.Save, saved.Remove, saved.Badge)), 12);
         engineConnectionStrips[SqliteRoute] = strip;
         var views = SegmentedButtons(0, rows, structure, indexes, foreignKeys);
-        var modeRow = CommandRow([views], [space.Open, chartToggle, definition, previous, next, export]);
+        var modeRow = CommandRow([views], [space.Open, capabilities.Open, chartToggle, definition, previous, next, export]);
         var sqlCard = Surface(Stack(sql.Editor, CommandRow([execute, explain, cancel], [sql.Library])), 14);
         resultHeading.Visibility = Visibility.Collapsed;
-        var layout = EnginePage(strip, header.Root, modeRow, sqlCard, notice, space.Over());
+        var layout = EnginePage(strip, header.Root, modeRow, sqlCard, notice, capabilities.Over());
         UpdateControls();
         return layout;
     }
