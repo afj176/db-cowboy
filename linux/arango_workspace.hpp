@@ -7,6 +7,7 @@
 #include <json-glib/json-glib.h>
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -31,6 +32,26 @@ public:
     };
     struct Document { std::string name, json; std::optional<EdgeEndpoint> from, to; };
     struct Page { std::vector<Document> documents; bool more = false; };
+
+    // AQL (README, ArangoDB): read-only queries checked by the server's own parser.
+    static constexpr int aqlRowLimit = 100;
+    /// What ArangoDB's parser reported: the collections a query names and the bind parameters it declares.
+    struct AqlCheck { std::vector<std::string> collections, parameters; };
+    struct AqlRow { std::string title, json; };
+    struct AqlResult {
+        std::vector<AqlRow> rows;
+        bool more = false;
+        double seconds = 0;
+        int64_t scannedFull = 0, scannedIndex = 0;
+        std::vector<std::string> warnings;
+    };
+    /// One step of an execution plan, in the order the server runs it. Cost is the running total.
+    struct AqlStep { int depth; std::string label, detail; double items, cost; bool fullScan; };
+    struct AqlPlan {
+        std::vector<AqlStep> steps;
+        std::vector<std::string> rules, indexes, warnings;
+        double cost = 0;
+    };
 
 private:
     struct Http {
@@ -127,8 +148,82 @@ private:
         long code = 0;
         curl_easy_getinfo(handle.get(), CURLINFO_RESPONSE_CODE, &code);
         if (code == 401 || code == 403) throw std::runtime_error("ArangoDB denied access. Check account and database permissions.");
-        if (code < 200 || code >= 300) throw std::runtime_error("ArangoDB declined the request (HTTP " + std::to_string(code) + ").");
+        if (code < 200 || code >= 300) {
+            if (const auto message = queryError(code, buffer)) throw std::runtime_error(*message);
+            throw std::runtime_error("ArangoDB declined the request (HTTP " + std::to_string(code) + ").");
+        }
         return parse(buffer);
+    }
+
+    static double number(JsonObject* value, const char* key) {
+        auto node = json_object_get_member(value, key);
+        if (!node || !JSON_NODE_HOLDS_VALUE(node)) return 0;
+        const auto type = json_node_get_value_type(node);
+        return type == G_TYPE_DOUBLE ? json_node_get_double(node) : type == G_TYPE_INT64 ? static_cast<double>(json_node_get_int(node)) : 0;
+    }
+
+    static std::vector<std::string> strings(JsonObject* value, const char* key) {
+        std::vector<std::string> result;
+        auto node = json_object_get_member(value, key);
+        if (!node || !JSON_NODE_HOLDS_ARRAY(node)) return result;
+        auto items = json_node_get_array(node);
+        for (guint i = 0; i < json_array_get_length(items); ++i) {
+            auto item = json_array_get_element(items, i);
+            if (JSON_NODE_HOLDS_VALUE(item) && json_node_get_value_type(item) == G_TYPE_STRING) result.emplace_back(json_node_get_string(item));
+        }
+        return result;
+    }
+
+    static std::vector<std::string> warnings(JsonObject* holder) {
+        std::vector<std::string> result;
+        auto node = holder ? json_object_get_member(holder, "warnings") : nullptr;
+        if (!node || !JSON_NODE_HOLDS_ARRAY(node)) return result;
+        auto items = json_node_get_array(node);
+        for (guint i = 0; i < json_array_get_length(items); ++i) {
+            auto item = json_array_get_element(items, i);
+            if (JSON_NODE_HOLDS_OBJECT(item)) {
+                if (auto text = string(json_node_get_object(item), "message"); !text.empty()) result.push_back(std::move(text));
+            }
+        }
+        return result;
+    }
+
+    static void checkText(const std::string& query) {
+        if (query.find_first_not_of(" \t\r\n") == std::string::npos) throw std::invalid_argument("Enter an AQL query.");
+        if (query.size() > 256 * 1024) throw std::invalid_argument("The AQL query is too large to send.");
+    }
+
+    /// The values for the parameters the query declares. Extra values are dropped.
+    static JsonObject* bind(const AqlCheck& check, JsonNode* values) {
+        auto given = json_node_get_object(values);
+        auto result = json_object_new();
+        for (const auto& name : check.parameters) {
+            if (!json_object_has_member(given, name.c_str())) {
+                json_object_unref(result);
+                throw std::invalid_argument("Add a value for @" + name + " in the bind parameters.");
+            }
+            json_object_set_member(result, name.c_str(), json_node_copy(json_object_get_member(given, name.c_str())));
+        }
+        return result;
+    }
+
+    static std::string describe(JsonNode* value, size_t index) {
+        if (JSON_NODE_HOLDS_OBJECT(value)) {
+            auto item = json_node_get_object(value);
+            if (auto id = string(item, "_id"); !id.empty()) return id;
+            return "Object " + std::to_string(index + 1) + " · " + std::to_string(json_object_get_size(item)) + " fields";
+        }
+        if (JSON_NODE_HOLDS_ARRAY(value))
+            return "Array " + std::to_string(index + 1) + " · " + std::to_string(json_array_get_length(json_node_get_array(value))) + " items";
+        if (JSON_NODE_HOLDS_VALUE(value) && json_node_get_value_type(value) == G_TYPE_STRING) {
+            std::string text = json_node_get_string(value);
+            if (g_utf8_strlen(text.c_str(), -1) > 60) {
+                const auto end = g_utf8_offset_to_pointer(text.c_str(), 60);
+                text = text.substr(0, static_cast<size_t>(end - text.c_str())) + "…";
+            }
+            return text;
+        }
+        return json(value, false);
     }
 
 public:
@@ -159,6 +254,187 @@ public:
     }
 
     const std::string& name() const { return identity; }
+
+    /// The server's own message for a query error (AQL syntax, a missing collection or bind parameter).
+    static std::optional<std::string> queryError(long status, const std::string& body) {
+        if ((status != 400 && status != 404) || body.size() > 64 * 1024) return std::nullopt;
+        try {
+            const auto parsed = parse(body);
+            if (!JSON_NODE_HOLDS_OBJECT(parsed.get())) return std::nullopt;
+            auto value = json_node_get_object(parsed.get());
+            const auto code = static_cast<long>(number(value, "errorNum"));
+            const auto message = string(value, "errorMessage");
+            if (message.empty() || !(code == 1203 || (code >= 1500 && code < 1600))) return std::nullopt;
+            return "ArangoDB: " + message;
+        } catch (const std::exception&) { return std::nullopt; }
+    }
+
+    /// Whether ArangoDB's syntax tree contains an operation that writes. The server parses the query, so comments,
+    /// strings and odd spacing can't hide a write the way they can from a text check.
+    static bool modifies(JsonNode* nodes) {
+        if (!nodes || !JSON_NODE_HOLDS_ARRAY(nodes)) return false;
+        auto items = json_node_get_array(nodes);
+        for (guint i = 0; i < json_array_get_length(items); ++i) {
+            auto node = json_array_get_element(items, i);
+            if (!JSON_NODE_HOLDS_OBJECT(node)) continue;
+            auto value = json_node_get_object(node);
+            const auto type = string(value, "type");
+            if (type == "insert" || type == "update" || type == "replace" || type == "remove" || type == "upsert") return true;
+            if (modifies(json_object_get_member(value, "subNodes"))) return true;
+        }
+        return false;
+    }
+
+    /// Reads the bind parameters box: empty, or one JSON object.
+    static Json bindParameters(const std::string& text) {
+        if (text.find_first_not_of(" \t\r\n") == std::string::npos) {
+            Json empty(json_node_new(JSON_NODE_OBJECT), json_node_unref);
+            json_node_take_object(empty.get(), json_object_new());
+            return empty;
+        }
+        if (text.size() > 256 * 1024) throw std::invalid_argument("The bind parameters are too large to send.");
+        try {
+            auto parsed = parse(text);
+            if (JSON_NODE_HOLDS_OBJECT(parsed.get())) return parsed;
+        } catch (const std::exception&) {}
+        throw std::invalid_argument("Enter bind parameters as one JSON object, like {\"state\": \"received\"}.");
+    }
+
+    /// A plain name for a plan node type. The empty name hides the node.
+    static std::string stepLabel(const std::string& type) {
+        static const std::pair<const char*, const char*> names[] = {
+            {"SingletonNode", ""}, {"EnumerateCollectionNode", "Full collection scan"}, {"IndexNode", "Index lookup"},
+            {"FilterNode", "Filter"}, {"CalculationNode", "Calculate"}, {"SortNode", "Sort"}, {"LimitNode", "Limit"},
+            {"ReturnNode", "Return"}, {"CollectNode", "Collect"}, {"EnumerateListNode", "Loop over a list"},
+            {"TraversalNode", "Graph traversal"}, {"ShortestPathNode", "Shortest path"}, {"EnumeratePathsNode", "Find paths"},
+            {"EnumerateViewNode", "Search a view"}, {"SubqueryStartNode", "Subquery"}, {"SubqueryEndNode", "End of subquery"},
+            {"JoinNode", "Join"}, {"MaterializeNode", "Fetch documents"}, {"NoResultsNode", "No results"}, {"WindowNode", "Window"}};
+        for (const auto& [key, label] : names) if (type == key) return label;
+        return type.size() > 4 && type.ends_with("Node") ? type.substr(0, type.size() - 4) : type;
+    }
+
+    /// Turns ArangoDB's plan nodes into readable steps. Subqueries are indented between their start and end.
+    static std::pair<std::vector<AqlStep>, std::vector<std::string>> planSteps(JsonArray* nodes) {
+        std::vector<AqlStep> steps;
+        std::vector<std::string> indexes;
+        int depth = 0;
+        for (guint i = 0; i < json_array_get_length(nodes); ++i) {
+            auto element = json_array_get_element(nodes, i);
+            if (!JSON_NODE_HOLDS_OBJECT(element)) continue;
+            auto node = json_node_get_object(element);
+            const auto type = string(node, "type");
+            if (type == "SubqueryEndNode") depth = std::max(0, depth - 1);
+            const auto label = stepLabel(type);
+            if (label.empty()) continue;
+            const auto collection = string(node, "collection");
+            auto detail = collection;
+            if (auto used = json_object_get_member(node, "indexes"); used && JSON_NODE_HOLDS_ARRAY(used)) {
+                std::string names;
+                auto list = json_node_get_array(used);
+                for (guint j = 0; j < json_array_get_length(list); ++j) {
+                    auto index = json_array_get_element(list, j);
+                    if (!JSON_NODE_HOLDS_OBJECT(index)) continue;
+                    const auto name = string(json_node_get_object(index), "name") + " (" + string(json_node_get_object(index), "type") + ")";
+                    const auto entry = collection.empty() ? name : collection + " · " + name;
+                    if (std::ranges::find(indexes, entry) == indexes.end()) indexes.push_back(entry);
+                    names += (names.empty() ? "" : ", ") + name;
+                }
+                detail = collection.empty() ? names : names.empty() ? collection : collection + " · " + names;
+            }
+            if (type == "EnumerateViewNode") detail = string(node, "view");
+            if (type == "TraversalNode") {
+                detail = string(node, "graph");
+                if (detail.empty()) for (const auto& edge : strings(node, "graph")) detail += (detail.empty() ? "" : ", ") + edge;
+            }
+            if (type == "LimitNode")
+                detail = "offset " + std::to_string(static_cast<int64_t>(number(node, "offset"))) + ", limit " +
+                    std::to_string(static_cast<int64_t>(number(node, "limit")));
+            steps.push_back({depth, label, detail, number(node, "estimatedNrItems"), number(node, "estimatedCost"),
+                type == "EnumerateCollectionNode"});
+            if (type == "SubqueryStartNode") ++depth;
+        }
+        return {steps, indexes};
+    }
+
+    /// Asks the server to parse the query and refuses one that would write.
+    AqlCheck checkAql(const std::string& query, GCancellable* cancel) const {
+        checkText(query);
+        Json payload(json_node_new(JSON_NODE_OBJECT), json_node_unref);
+        auto body = json_object_new();
+        json_node_take_object(payload.get(), body);
+        json_object_set_string_member(body, "query", query.c_str());
+        const auto response = request("_api/query", "POST", json(payload.get(), false), cancel);
+        auto parsed = object(response.get());
+        auto tree = json_object_get_member(parsed, "ast");
+        if (!tree || !JSON_NODE_HOLDS_ARRAY(tree)) throw std::runtime_error("ArangoDB did not return a parsed query.");
+        if (modifies(tree))
+            throw std::invalid_argument("This query changes data. DB Cowboy runs AQL read-only, so INSERT, UPDATE, REPLACE, REMOVE and UPSERT are refused.");
+        return {strings(parsed, "collections"), strings(parsed, "bindVars")};
+    }
+
+    AqlResult runAql(const std::string& query, const std::string& parameters, GCancellable* cancel) const {
+        const auto values = bindParameters(parameters);
+        const auto check = checkAql(query, cancel);
+        Json payload(json_node_new(JSON_NODE_OBJECT), json_node_unref);
+        auto body = json_object_new(), options = json_object_new();
+        json_node_take_object(payload.get(), body);
+        json_object_set_string_member(body, "query", query.c_str());
+        json_object_set_object_member(body, "bindVars", bind(check, values.get()));
+        json_object_set_int_member(body, "batchSize", aqlRowLimit + 1);
+        json_object_set_int_member(body, "ttl", 10);
+        json_object_set_int_member(body, "memoryLimit", 64 * 1024 * 1024);
+        json_object_set_int_member(options, "maxRuntime", 12);
+        json_object_set_object_member(body, "options", options);
+        const auto response = request("_api/cursor", "POST", json(payload.get(), false), cancel);
+        auto cursor = object(response.get());
+        AqlResult result;
+        result.more = json_object_has_member(cursor, "hasMore") && json_object_get_boolean_member(cursor, "hasMore");
+        if (result.more) {
+            const auto id = string(cursor, "id");
+            if (!id.empty()) { try { request("_api/cursor/" + quote(id), "DELETE", "", cancel); } catch (const std::exception&) {} }
+        }
+        auto records = array(cursor, "result");
+        const auto count = json_array_get_length(records);
+        result.more = result.more || count > static_cast<guint>(aqlRowLimit);
+        for (guint index = 0; index < std::min<guint>(count, aqlRowLimit); ++index) {
+            auto record = json_array_get_element(records, index);
+            result.rows.push_back({describe(record, index), json(record, true)});
+        }
+        if (auto extra = json_object_get_member(cursor, "extra"); extra && JSON_NODE_HOLDS_OBJECT(extra)) {
+            auto details = json_node_get_object(extra);
+            if (auto stats = json_object_get_member(details, "stats"); stats && JSON_NODE_HOLDS_OBJECT(stats)) {
+                auto numbers = json_node_get_object(stats);
+                result.seconds = number(numbers, "executionTime");
+                result.scannedFull = static_cast<int64_t>(number(numbers, "scannedFull"));
+                result.scannedIndex = static_cast<int64_t>(number(numbers, "scannedIndex"));
+            }
+            result.warnings = warnings(details);
+        }
+        return result;
+    }
+
+    AqlPlan explainAql(const std::string& query, const std::string& parameters, GCancellable* cancel) const {
+        const auto values = bindParameters(parameters);
+        const auto check = checkAql(query, cancel);
+        Json payload(json_node_new(JSON_NODE_OBJECT), json_node_unref);
+        auto body = json_object_new();
+        json_node_take_object(payload.get(), body);
+        json_object_set_string_member(body, "query", query.c_str());
+        json_object_set_object_member(body, "bindVars", bind(check, values.get()));
+        const auto response = request("_api/explain", "POST", json(payload.get(), false), cancel);
+        auto answer = object(response.get());
+        auto planNode = json_object_get_member(answer, "plan");
+        if (!planNode || !JSON_NODE_HOLDS_OBJECT(planNode)) throw std::runtime_error("ArangoDB did not return an execution plan.");
+        auto plan = json_node_get_object(planNode);
+        AqlPlan result;
+        auto [steps, indexes] = planSteps(array(plan, "nodes"));
+        result.steps = std::move(steps);
+        result.indexes = std::move(indexes);
+        result.rules = strings(plan, "rules");
+        result.cost = number(plan, "estimatedCost");
+        result.warnings = warnings(answer);
+        return result;
+    }
 
     // Saved connections (README, Saved connections): split with this class's own URI parser.
     static SplitAddress splitPassword(const std::string& address) {

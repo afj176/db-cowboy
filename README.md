@@ -28,7 +28,7 @@ or query in its own tab, and an inspector for the row or document you picked. Ne
 | **Redis** | Scan keys grouped by prefix and inspect hashes, lists, sets, sorted sets, streams and strings, with TTL and type. Standalone servers. |
 | **SQLite** | Open a local file, browse tables and views, run read-only SQL and query plans, and check file integrity. |
 | **MySQL and MariaDB** | Browse tables and views, run read-only SQL, view JSON query plans, indexes and foreign keys, MySQL statement digests and MariaDB row history. |
-| **ArangoDB** | Browse document and edge collections, filter by field, inspect named graphs and follow edges to their documents. |
+| **ArangoDB** | Browse document and edge collections, filter by field, inspect named graphs and follow edges to their documents. Write AQL with bind parameters and recent queries, and see each plan as readable steps that point out full collection scans. ArangoDB parses every query first, and one that would change data is refused. |
 | **Cassandra and ScyllaDB** | Browse keyspaces and tables with partition and clustering keys, TTL and indexes, and page through CQL `SELECT` results. |
 
 Across every database:

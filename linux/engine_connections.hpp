@@ -59,6 +59,23 @@ public:
 
     bool ready() const { return store && loadError.empty(); }
 
+    // Recent queries for one engine connection, newest first.
+    std::vector<EngineQuery> history(const std::string& engine, const std::string& identity) const {
+        std::vector<EngineQuery> result;
+        if (!store) return result;
+        try {
+            for (auto& item : store->engineHistory())
+                if (item.engine == engine && item.identity == identity) result.push_back(std::move(item));
+        } catch (const std::exception&) {}
+        return result;
+    }
+
+    // Records a query that ran; returns the connection's recent queries afterwards.
+    std::vector<EngineQuery> record(const EngineQuery& query) const {
+        if (store) { try { store->addEngineQuery(query); } catch (const std::exception&) {} }
+        return history(query.engine, query.identity);
+    }
+
     // Favorites first, then the most recently connected, then by name.
     std::vector<EngineConnection> forEngine(const std::string& engine) const {
         std::vector<EngineConnection> result;

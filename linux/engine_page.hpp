@@ -51,6 +51,8 @@ public:
     EnginePage& operator=(const EnginePage&) = delete;
 
 protected:
+    EngineConnectionLibrary* connectionLibrary() const { return library; }
+
     void announceConnected(const std::string& address, const std::string& identity) {
         connectedIdentity = identity;
         if (saved) saved->connected(address, identity);

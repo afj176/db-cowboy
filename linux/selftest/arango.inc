@@ -1,9 +1,44 @@
 // `dbcowboy --check-arango`. Included inside main.cpp's anonymous namespace.
 int runArangoCheck() {
         try {
+            auto require = [](bool condition, const char* error) { if (!condition) throw std::runtime_error(error); };
+            // AQL helpers that need no server: writes are found at any depth of the parsed tree.
+            auto tree = [](const char* text) {
+                std::unique_ptr<JsonParser, decltype(&g_object_unref)> parser(json_parser_new(), g_object_unref);
+                json_parser_load_from_data(parser.get(), text, -1, nullptr);
+                return std::unique_ptr<JsonNode, decltype(&json_node_unref)>(json_node_copy(json_parser_get_root(parser.get())), json_node_unref);
+            };
+            require(!ArangoWorkspace::modifies(tree(R"([{"type":"root","subNodes":[{"type":"for","subNodes":[{"type":"collection"}]},{"type":"return"}]}])").get()) &&
+                ArangoWorkspace::modifies(tree(R"([{"type":"root","subNodes":[{"type":"let","subNodes":[{"type":"subquery","subNodes":[{"type":"remove"}]}]}]}])").get()) &&
+                ArangoWorkspace::modifies(tree(R"([{"type":"root","subNodes":[{"type":"upsert"}]}])").get()),
+                "AQL writes were not found in the parsed query.");
+            require(json_object_get_size(json_node_get_object(ArangoWorkspace::bindParameters(" ").get())) == 0 &&
+                json_object_has_member(json_node_get_object(ArangoWorkspace::bindParameters(R"({"@coll":"shipments"})").get()), "@coll"),
+                "AQL bind parameters were not read.");
+            for (const auto* invalid : {"[1]", "\"text\"", "{"}) {
+                bool refused = false;
+                try { ArangoWorkspace::bindParameters(invalid); } catch (const std::invalid_argument&) { refused = true; }
+                require(refused, "Invalid AQL bind parameters were accepted.");
+            }
+            const auto plan = tree(R"([{"type":"SingletonNode","estimatedCost":1,"estimatedNrItems":1},
+                {"type":"EnumerateCollectionNode","collection":"shipments","estimatedCost":55,"estimatedNrItems":53},
+                {"type":"SubqueryStartNode","estimatedCost":56,"estimatedNrItems":53},
+                {"type":"IndexNode","collection":"routes","indexes":[{"name":"edge","type":"edge"}],"estimatedCost":90,"estimatedNrItems":60},
+                {"type":"SubqueryEndNode","estimatedCost":91,"estimatedNrItems":53},
+                {"type":"LimitNode","offset":0,"limit":20,"estimatedCost":92,"estimatedNrItems":20},
+                {"type":"ReturnNode","estimatedCost":112,"estimatedNrItems":20}])");
+            const auto [steps, used] = ArangoWorkspace::planSteps(json_node_get_array(plan.get()));
+            require(steps.size() == 6 && steps[0].label == "Full collection scan" && steps[0].fullScan && steps[0].detail == "shipments" &&
+                steps[2].label == "Index lookup" && steps[2].depth == 1 && steps[2].detail == "routes · edge (edge)" &&
+                steps[3].label == "End of subquery" && steps[3].depth == 0 && steps[4].detail == "offset 0, limit 20" &&
+                used == std::vector<std::string>{"routes · edge (edge)"}, "AQL plan steps were not read in order with subqueries indented.");
+            require(ArangoWorkspace::queryError(400, R"({"errorNum":1501,"errorMessage":"syntax error at position 1:5"})") ==
+                    std::optional<std::string>("ArangoDB: syntax error at position 1:5") &&
+                !ArangoWorkspace::queryError(500, R"({"errorNum":1501,"errorMessage":"x"})") &&
+                !ArangoWorkspace::queryError(404, R"({"errorNum":1228,"errorMessage":"database not found"})"),
+                "ArangoDB query errors were not reported with the server's message.");
             const auto address = g_getenv("DBCOWBOY_TEST_ARANGO_URI");
             if (!address) throw std::runtime_error("Set DBCOWBOY_TEST_ARANGO_URI to the disposable ArangoDB fixture.");
-            auto require = [](bool condition, const char* error) { if (!condition) throw std::runtime_error(error); };
             const ArangoWorkspace arango(address);
             const auto collections = arango.collections(nullptr);
             const auto shipments = std::ranges::find(collections, "shipments", &ArangoWorkspace::Collection::name);
@@ -41,7 +76,38 @@ int runArangoCheck() {
                 dangling.documents.front().to->collection == destination->name, "ArangoDB lost the missing vertex identifier.");
             const auto unavailable = arango.browse(*destination, 0, "_id", dangling.documents.front().to->filterValue(), nullptr);
             require(unavailable.documents.empty() && !unavailable.more, "A missing vertex matched another document.");
-            std::cout << "ArangoDB collection discovery, documents, typed filters and named graphs passed.\n";
+            // AQL against the server: its parser decides what writes, and nothing that writes is sent to run.
+            const auto parsed = arango.checkAql("FOR s IN shipments FILTER s.state == @state RETURN s", nullptr);
+            require(parsed.collections == std::vector<std::string>{"shipments"} && parsed.parameters == std::vector<std::string>{"state"},
+                "ArangoDB did not report the query's collections and parameters.");
+            for (const auto* write : {"FOR s IN shipments UPDATE s WITH { seen: true } IN shipments",
+                                      "LET gone = (FOR s IN shipments REMOVE s IN shipments RETURN 1) RETURN gone",
+                                      "/* RETURN 1 */ INSERT { _key: 'x' } INTO shipments"}) {
+                bool refused = false;
+                try { arango.runAql(write, "", nullptr); }
+                catch (const std::invalid_argument& error) { refused = std::string_view(error.what()).starts_with("This query changes data."); }
+                require(refused, "A writing AQL query was sent.");
+            }
+            bool syntax = false, missing = false;
+            try { arango.runAql("FOR s IN shipments RETRN s", "", nullptr); }
+            catch (const std::runtime_error& error) { syntax = std::string_view(error.what()).find("RETRN") != std::string_view::npos; }
+            try { arango.runAql("FOR s IN shipments FILTER s.state == @state RETURN s", "", nullptr); }
+            catch (const std::invalid_argument& error) { missing = std::string_view(error.what()).find("@state") != std::string_view::npos; }
+            require(syntax && missing, "An AQL syntax error or a missing bind parameter was not reported.");
+            const auto received = arango.runAql("FOR s IN shipments FILTER s.state == @state RETURN s._key",
+                R"({"state":"received","unused":1})", nullptr);
+            require(received.rows.size() == 1 && received.rows[0].title == "001" && !received.more && received.scannedFull == 53,
+                "An AQL query with a bind parameter returned the wrong rows or statistics.");
+            const auto bounded = arango.runAql("FOR i IN 1..250 RETURN { i }", "", nullptr);
+            require(bounded.rows.size() == ArangoWorkspace::aqlRowLimit && bounded.more, "AQL results were not limited to the first page.");
+            const auto scan = arango.explainAql("FOR s IN shipments FILTER s.state == 'received' RETURN s", "", nullptr);
+            const auto lookup = arango.explainAql("FOR s IN shipments FILTER s._key == @key RETURN s", R"({"key":"001"})", nullptr);
+            require(std::ranges::any_of(scan.steps, [](const auto& step) { return step.fullScan && step.detail == "shipments"; }) &&
+                !scan.steps.empty() && scan.steps.back().label == "Return" &&
+                std::ranges::none_of(lookup.steps, &ArangoWorkspace::AqlStep::fullScan) &&
+                std::ranges::any_of(lookup.indexes, [](const auto& index) { return index.find("primary") != std::string::npos; }),
+                "The AQL plan did not show the full scan or the primary index.");
+            std::cout << "ArangoDB collection discovery, documents, typed filters, named graphs and AQL passed.\n";
             return 0;
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';

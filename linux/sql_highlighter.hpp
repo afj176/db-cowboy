@@ -1,5 +1,6 @@
 #pragma once
 
+#include "aql_language.hpp"
 #include "sql_language.hpp"
 
 #include <gtk/gtk.h>
@@ -13,8 +14,9 @@ class SQLHighlighter {
     GtkTextBuffer* buffer;
     std::array<GtkTextTag*, names.size()> tags{};
     guint timer = 0;
+    bool aql = false;
 
-    explicit SQLHighlighter(GtkTextBuffer* buffer) : buffer(buffer) {
+    explicit SQLHighlighter(GtkTextBuffer* buffer, bool aql) : buffer(buffer), aql(aql) {
         for (size_t index = 0; index < names.size(); ++index)
             tags[index] = gtk_text_buffer_create_tag(buffer, names[index], nullptr);
     }
@@ -38,8 +40,9 @@ public:
         return static_cast<SQLHighlighter*>(g_object_get_data(G_OBJECT(buffer), dataKey));
     }
 
-    static void attach(GtkTextBuffer* buffer, bool dark, bool highContrast) {
-        auto highlighter = new SQLHighlighter(buffer);
+    // Colors SQL, or AQL when `aql` is set.
+    static void attach(GtkTextBuffer* buffer, bool dark, bool highContrast, bool aql = false) {
+        auto highlighter = new SQLHighlighter(buffer, aql);
         g_object_set_data_full(G_OBJECT(buffer), dataKey, highlighter, +[](gpointer data) {
             delete static_cast<SQLHighlighter*>(data);
         });
@@ -76,7 +79,7 @@ public:
             }
             return character;
         };
-        for (const auto& span : SQLLanguage::highlights(sql.get())) {
+        for (const auto& span : aql ? AqlLanguage::highlights(sql.get()) : SQLLanguage::highlights(sql.get())) {
             GtkTextIter first, last;
             gtk_text_buffer_get_iter_at_offset(buffer, &first, offset(span.start));
             gtk_text_buffer_get_iter_at_offset(buffer, &last, offset(span.end));
