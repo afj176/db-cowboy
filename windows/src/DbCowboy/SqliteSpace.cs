@@ -104,7 +104,7 @@ internal static class SqliteSpace
                 int cells = U16(page, header + 3);
                 long content = U16(page, header + 5) is var start && start == 0 ? 65536 : start;
                 long pointers = header + (interior ? 12 : 8);
-                unused += content - pointers - 2L * cells + page[header + 7] + reserved;
+                unused += content - pointers - 2L * cells + page[header + 7];
                 for (long free = U16(page, header + 1), guard = 0; free != 0 && guard < pageSize; guard++)
                 {
                     unused += U16(page, free + 2);
@@ -135,7 +135,7 @@ internal static class SqliteSpace
                         pages++;
                         long here = Math.Min(left, usable - 4);
                         left -= here;
-                        unused += usable - 4 - here + reserved;
+                        unused += usable - 4 - here;
                         next = U32(page, 0);
                     }
                 }
