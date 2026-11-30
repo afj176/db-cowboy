@@ -121,6 +121,34 @@ static inline mongoc_cursor_t *cowboy_mongo_read(mongoc_collection_t *collection
     return cursor;
 }
 
+// A random sample of documents for the schema map: aggregate [{$sample: {size}}], reading only.
+static inline mongoc_cursor_t *cowboy_mongo_sample(mongoc_collection_t *collection, int32_t size) {
+    bson_t pipeline = BSON_INITIALIZER, stages, stage, sample;
+    BSON_APPEND_ARRAY_BEGIN(&pipeline, "pipeline", &stages);
+    BSON_APPEND_DOCUMENT_BEGIN(&stages, "0", &stage);
+    BSON_APPEND_DOCUMENT_BEGIN(&stage, "$sample", &sample);
+    BSON_APPEND_INT32(&sample, "size", size);
+    bson_append_document_end(&stage, &sample);
+    bson_append_document_end(&stages, &stage);
+    bson_append_array_end(&pipeline, &stages);
+    bson_t options = BSON_INITIALIZER;
+    BSON_APPEND_INT32(&options, "maxTimeMS", 30000);
+    BSON_APPEND_INT32(&options, "batchSize", 200);
+    mongoc_cursor_t *cursor = mongoc_collection_aggregate(collection, MONGOC_QUERY_NONE, &pipeline, &options, NULL);
+    bson_destroy(&options);
+    bson_destroy(&pipeline);
+    return cursor;
+}
+
+// The collection's estimated document count from its metadata, or -1.
+static inline int64_t cowboy_mongo_estimated(mongoc_collection_t *collection) {
+    bson_t options = BSON_INITIALIZER;
+    BSON_APPEND_INT32(&options, "maxTimeMS", 10000);
+    int64_t count = mongoc_collection_estimated_document_count(collection, &options, NULL, NULL, NULL);
+    bson_destroy(&options);
+    return count;
+}
+
 static inline mongoc_cursor_t *cowboy_mongo_indexes(mongoc_collection_t *collection) {
     bson_t options = BSON_INITIALIZER;
     BSON_APPEND_INT32(&options, "maxTimeMS", 10000);

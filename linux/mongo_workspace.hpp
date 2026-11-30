@@ -390,6 +390,39 @@ public:
         return previewCursor(cursor.get(), false, offset, cancel);
     }
 
+    // A random sample of a collection's documents as canonical Extended JSON, for the schema map, and the estimated
+    // document count. $sample reads only; a view is sampled through its own pipeline.
+    std::pair<std::vector<std::string>, long long> sample(const std::string& name, int size, GCancellable* cancel = nullptr) {
+        if (name.empty() || name.find('\0') != std::string::npos) throw std::invalid_argument("Select a valid collection.");
+        std::unique_ptr<mongoc_collection_t, decltype(&mongoc_collection_destroy)> collection(
+            mongoc_database_get_collection(database.get(), name.c_str()), mongoc_collection_destroy);
+        bson_t countOptions = BSON_INITIALIZER;
+        BSON_APPEND_INT32(&countOptions, "maxTimeMS", 10000);
+        const auto estimated = mongoc_collection_estimated_document_count(collection.get(), &countOptions, nullptr, nullptr, nullptr);
+        bson_destroy(&countOptions);
+        const auto stages = "[{\"$sample\": {\"size\": " + std::to_string(size) + "}}]";
+        bson_error_t failure{};
+        std::unique_ptr<bson_t, decltype(&bson_destroy)> input(
+            bson_new_from_json(reinterpret_cast<const uint8_t*>(stages.c_str()), -1, &failure), bson_destroy);
+        bson_t options = BSON_INITIALIZER;
+        BSON_APPEND_INT32(&options, "maxTimeMS", 30000);
+        BSON_APPEND_INT32(&options, "batchSize", 200);
+        std::unique_ptr<mongoc_cursor_t, decltype(&mongoc_cursor_destroy)> cursor(
+            mongoc_collection_aggregate(collection.get(), MONGOC_QUERY_NONE, input.get(), &options, nullptr), mongoc_cursor_destroy);
+        bson_destroy(&options);
+        std::vector<std::string> documents;
+        size_t bytes = 0;
+        const bson_t* document = nullptr;
+        while (bytes <= 64U * 1024 * 1024 && nextDocument(cursor.get(), &document, cancel)) {
+            documents.push_back(canonical(document));
+            bytes += documents.back().size();
+        }
+        bson_error_t error{};
+        if (mongoc_cursor_error(cursor.get(), &error))
+            throw std::runtime_error("MongoDB declined the sample (code " + std::to_string(error.code) + ").");
+        return {std::move(documents), std::max<long long>(estimated, static_cast<long long>(documents.size()))};
+    }
+
     Preview indexes(const std::string& name, GCancellable* cancel = nullptr) {
         if (name.empty() || name.find('\0') != std::string::npos) throw std::invalid_argument("Select a valid collection.");
         std::unique_ptr<mongoc_collection_t, decltype(&mongoc_collection_destroy)> collection(

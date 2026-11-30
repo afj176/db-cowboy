@@ -250,6 +250,35 @@ struct MongoWorkspace: Sendable {
         }
     }
 
+    /// A random sample of a collection's documents as canonical Extended JSON, for the schema map, and the estimated
+    /// document count. $sample reads only; a view is sampled through its own pipeline.
+    func sample(collection: String, size: Int) throws -> (documents: [String], estimated: Int64) {
+        guard !collection.isEmpty, !collection.contains("\0") else { throw Failure("Select a valid collection.") }
+        return try withClient { client in
+            guard let handle = mongoc_client_get_collection(client, database, collection) else {
+                throw Failure("MongoDB could not open the collection.")
+            }
+            defer { mongoc_collection_destroy(handle) }
+            let estimated = cowboy_mongo_estimated(handle)
+            guard let cursor = cowboy_mongo_sample(handle, Int32(size)) else { throw Failure("MongoDB could not open a cursor.") }
+            defer { mongoc_cursor_destroy(cursor) }
+            var documents: [String] = []
+            var document: UnsafeRawPointer?
+            var bytes = 0
+            while bytes <= 64 * 1024 * 1024, cowboy_mongo_next(cursor, &document), let document {
+                try Task.checkCancellation()
+                guard let json = Self.consume(cowboy_bson_json(document)) else {
+                    throw Failure("MongoDB returned a document that could not be displayed.")
+                }
+                bytes += json.utf8.count
+                documents.append(json)
+            }
+            let code = cowboy_mongo_error_code(cursor)
+            guard code == 0 else { throw Failure("MongoDB declined the sample (code \(code)).") }
+            return (documents, max(estimated, Int64(documents.count)))
+        }
+    }
+
     private func validation(collection: String) throws -> Preview {
         try withClient { client in
             var code: UInt32 = 0
@@ -493,6 +522,32 @@ struct MongoWorkspace: Sendable {
         guard initial.limited, initial.documents.count == 50, input.documents.count == 1, output.documents.count == 1,
               input.documents[0].json.contains("\"details\""), !output.documents[0].json.contains("\"details\"") else {
             throw Failure("MongoDB stage previews returned the wrong input, output, or window size.")
+        }
+        // Schema map: a $sample of the whole shipments collection keeps every BSON type and nested path.
+        let sampled = try session.sample(collection: "shipments", size: 1000)
+        let shape = MongoSchema.analyze(sampled.documents)
+        func path(_ name: String) -> MongoSchema.Field? { shape.fields.first { $0.path == name } }
+        func only(_ name: String, _ type: String) -> Bool { path(name).map { Array($0.types.keys) == [type] } ?? false }
+        guard sampled.documents.count == 52, sampled.estimated == 52, shape.sampled == 52, shape.fields.first?.path == "_id",
+              path("_id")?.present == 52, only("_id", "objectId"), path("state")?.present == 52,
+              path("state")?.distinct == ["pending", "received"], only("cost", "decimal"), only("received", "date"),
+              path("received")?.examples == ["2025-01-15 00:00:00Z"], only("details", "object"), only("details.notes", "array"),
+              path("reference")?.present == 51, path("reference").map(MongoSchema.filterFor) == #"{ "reference": { "$exists": true } }"# else {
+            throw Failure("The MongoDB schema sample was wrong: " + shape.fields.map { "\($0.path):\($0.present):\(MongoSchema.typeMix($0, shape.sampled))" }.joined(separator: " / "))
+        }
+        let schemaReport = MongoSchema.report(collection: "shipments", analysis: shape, estimated: sampled.estimated)
+        guard schemaReport.figure?.marks.contains(where: { $0.key == "details.notes" }) == true,
+              schemaReport.sections.first?.table.rows.count == shape.fields.count, schemaReport.sections.last?.table.rows.isEmpty == true else {
+            throw Failure("The MongoDB schema report was incomplete.")
+        }
+        // Mixed types: the rarest type is what a click filters on; arrays of documents contribute their fields.
+        let mixed = MongoSchema.analyze([#"{"price":"12.50","tags":[{"name":"a"},{"name":{"$numberInt":"1"}}]}"#,
+                                         #"{"price":{"$numberDouble":"3.5"}}"#, #"{"price":{"$numberDouble":"4.0"}}"#, #"{"price":null}"#])
+        guard let price = mixed.fields.first(where: { $0.path == "price" }), price.present == 4,
+              price.types == ["double": 2, "string": 1, "null": 1], MongoSchema.filterFor(price) == #"{ "price": { "$type": "string" } }"#,
+              mixed.fields.first(where: { $0.path == "tags.name" })?.types.count == 2,
+              MongoSchema.report(collection: "mixed", analysis: mixed, estimated: 4).sections.last?.table.rows.count == 2 else {
+            throw Failure("MongoDB mixed-type analysis failed.")
         }
     }
 

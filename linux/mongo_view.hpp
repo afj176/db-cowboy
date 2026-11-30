@@ -4,6 +4,8 @@
 #include "workspace_shortcut.hpp"
 
 #include "mongo_workspace.hpp"
+#include "mongo_schema.hpp"
+#include "insight_window.hpp"
 #include "server_window.hpp"
 #include "rowdy_art.hpp"
 
@@ -766,6 +768,35 @@ public:
         g_signal_connect_swapped(serverButton, "clicked", G_CALLBACK(+[](MongoView* view) {
             if (!view->session) return;
             ServerWindow::open(GTK_WINDOW(view->window), "MongoDB", [address = view->sessionAddress, name = view->sessionDatabase](GCancellable* cancel) { return MongoWorkspace(address, name).serverStatus(cancel); });
+        }), this);
+        // Schema: field paths, presence and BSON types from a random sample (README, MongoDB schema).
+        auto schemaButton = gtk_button_new_with_label("Schema");
+        gtk_widget_add_css_class(schemaButton, "flat");
+        gtk_widget_set_tooltip_text(schemaButton, "Every field in a sample of documents: how often it appears, its BSON types, and examples");
+        gtk_box_append(GTK_BOX(explorer), schemaButton);
+        g_signal_connect_swapped(schemaButton, "clicked", G_CALLBACK(+[](MongoView* view) {
+            const auto selection = index(view->collections);
+            if (!view->session || selection < 0) return;
+            const auto collection = view->sources.at(selection).name;
+            auto shape = std::make_shared<MongoSchema::Analysis>();
+            InsightWindow::open(GTK_WINDOW(view->window), "MongoDB schema", collection + " · the shape of its documents",
+                [address = view->sessionAddress, name = view->sessionDatabase, collection, shape](GCancellable* cancel) {
+                    auto [documents, estimated] = MongoWorkspace(address, name).sample(collection, MongoSchema::sampleSize, cancel);
+                    auto analysis = MongoSchema::analyze(documents);
+                    auto report = MongoSchema::report(collection, analysis, estimated);
+                    *shape = std::move(analysis);
+                    return report;
+                },
+                [view, shape](const std::shared_ptr<InsightWindow::State>& state, const std::string& path) {
+                    // A field opens the documents that have it (or its rarest type).
+                    const auto field = std::ranges::find(shape->fields, path, &MongoSchema::Field::path);
+                    if (field == shape->fields.end() || view->operation) return;
+                    const auto filter = MongoSchema::filterFor(*field);
+                    gtk_window_destroy(GTK_WINDOW(state->window));
+                    gtk_drop_down_set_selected(GTK_DROP_DOWN(view->mode), 0);
+                    gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(view->query)), filter.c_str(), -1);
+                    view->readDocuments();
+                });
         }), this);
         sidebarRoot = explorer;
 

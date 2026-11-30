@@ -6,6 +6,8 @@ struct MongoView: View {
     @Environment(\.trail) private var theme
     @State private var address = ""
     @State private var editingConnection = false
+    /// The last schema sample, so a click on a field can open the documents that have it.
+    @State private var schemaShape = MongoSchema.Analysis()
     @Binding private var database: String
     @Binding private var session: MongoWorkspace?
     @Binding private var collections: [MongoWorkspace.Source]
@@ -272,6 +274,26 @@ struct MongoView: View {
             TrailObjectHeader(path: headerPath, title: selectedCollection ?? session.database, type: headerBadge,
                               meta: selectedCollection == nil ? nil : "\(preview.documents.count) in this read") {
                 EngineServerButton(title: "MongoDB", load: { [session] in try await Task.detached { try session.serverStatus() }.value })
+                if let collection = selectedCollection {
+                    InsightButton(label: "Schema", systemImage: "list.bullet.indent",
+                                  help: "Every field in a sample of documents: how often it appears, its BSON types, and examples",
+                                  title: "Show the shape of this collection's documents",
+                                  subtitle: "\(collection) · the shape of its documents",
+                                  load: { [session] in
+                                      let sampled = try await Task.detached { try session.sample(collection: collection, size: MongoSchema.sampleSize) }.value
+                                      let analysis = MongoSchema.analyze(sampled.documents)
+                                      await MainActor.run { schemaShape = analysis }
+                                      return MongoSchema.report(collection: collection, analysis: analysis, estimated: sampled.estimated)
+                                  },
+                                  picked: { path in
+                                      // A field opens the documents that have it (or its rarest type).
+                                      guard operation == nil, let field = schemaShape.fields.first(where: { $0.path == path }) else { return false }
+                                      mode = .find
+                                      filter = MongoSchema.filterFor(field)
+                                      run(session)
+                                      return true
+                                  })
+                }
                 EngineReadOnlyPill(engine: .mongodb)
             }
             TrailViewBar {

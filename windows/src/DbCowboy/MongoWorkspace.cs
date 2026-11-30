@@ -112,6 +112,34 @@ internal sealed class MongoWorkspace : IDisposable
 
     static string Shorten(string text) => text.Length > 300 ? text[..300] + "…" : text;
 
+    /// <summary>
+    /// A random sample of a collection's documents as canonical Extended JSON, for the schema map, and the estimated
+    /// document count. $sample reads only; a view is sampled through its own pipeline.
+    /// </summary>
+    public async Task<(IReadOnlyList<string> Documents, long Estimated)> Sample(string name, int size, CancellationToken token)
+    {
+        if (!collections.TryGetValue(name, out var source)) throw new ArgumentException("Select an available collection or view.");
+        var collection = database.GetCollection<BsonDocument>(name);
+        long estimated = 0;
+        if (!source.IsView)
+            try { estimated = await collection.EstimatedDocumentCountAsync(new EstimatedDocumentCountOptions { MaxTime = Timeout }, token); }
+            catch (MongoCommandException) { }
+        var pipeline = PipelineDefinition<BsonDocument, BsonDocument>.Create(new BsonDocument("$sample", new BsonDocument("size", size)));
+        using var cursor = await collection.AggregateAsync(pipeline, new AggregateOptions { MaxTime = TimeSpan.FromSeconds(30), BatchSize = 200 }, token);
+        var settings = new MongoDB.Bson.IO.JsonWriterSettings { OutputMode = MongoDB.Bson.IO.JsonOutputMode.CanonicalExtendedJson };
+        var documents = new List<string>();
+        long bytes = 0;
+        while (await cursor.MoveNextAsync(token))
+            foreach (var document in cursor.Current)
+            {
+                var text = document.ToJson(settings);
+                bytes += text.Length;
+                documents.Add(text);
+                if (bytes > 64L * 1024 * 1024) return (documents, Math.Max(estimated, documents.Count));
+            }
+        return (documents, Math.Max(estimated, documents.Count));
+    }
+
     public async Task<IReadOnlyList<Source>> RefreshCollections(CancellationToken token)
     {
         using var cursor = await database.ListCollectionNamesAsync(

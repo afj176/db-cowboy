@@ -111,7 +111,36 @@ int runMongoCheck() {
             if (!hasFact(status, "Version") || !hasFact(status, "Role") || status.note.empty() ||
                 std::ranges::none_of(status.facts, [](const auto& fact) { return fact.name == "Server status" && fact.value.find("clusterMonitor") != std::string::npos; }))
                 throw std::runtime_error("MongoDB server status failed.");
-            std::cout << "MongoDB discovery, BSON inspection, filtering, aggregation, indexes, validation and server status passed.\n";
+            // Schema map: a $sample of the whole shipments collection keeps every BSON type and nested path.
+            const auto [sampled, estimated] = mongo.sample("shipments", 1000);
+            const auto shape = MongoSchema::analyze(sampled);
+            auto path = [&](const char* name) -> const MongoSchema::Field& {
+                const auto found = std::ranges::find(shape.fields, std::string(name), &MongoSchema::Field::path);
+                if (found == shape.fields.end()) throw std::runtime_error(std::string("The MongoDB schema missed ") + name + ".");
+                return *found;
+            };
+            const auto onlyType = [](const MongoSchema::Field& field, const char* type) { return field.types.size() == 1 && field.types.contains(type); };
+            if (sampled.size() != 52 || estimated != 52 || shape.sampled != 52 || shape.fields.front().path != "_id" ||
+                path("_id").present != 52 || !onlyType(path("_id"), "objectId") || path("state").present != 52 ||
+                path("state").distinct != std::set<std::string>{"pending", "received"} || !onlyType(path("cost"), "decimal") ||
+                !onlyType(path("received"), "date") || path("received").examples != std::vector<std::string>{"2025-01-15 00:00:00Z"} ||
+                !onlyType(path("details"), "object") || !onlyType(path("details.notes"), "array") || path("reference").present != 51 ||
+                MongoSchema::filterFor(path("reference")) != R"({ "reference": { "$exists": true } })")
+                throw std::runtime_error("The MongoDB schema sample was wrong.");
+            const auto schemaReport = MongoSchema::report("shipments", shape, estimated);
+            if (!schemaReport.figure || std::ranges::none_of(schemaReport.figure->marks, [](const auto& mark) { return mark.key == "details.notes"; }) ||
+                schemaReport.sections.at(0).table.rows.size() != shape.fields.size() || !schemaReport.sections.at(1).table.rows.empty())
+                throw std::runtime_error("The MongoDB schema report was incomplete.");
+            // Mixed types: the rarest type is what a click filters on; arrays of documents contribute their fields.
+            const auto mixed = MongoSchema::analyze({R"({"price":"12.50","tags":[{"name":"a"},{"name":{"$numberInt":"1"}}]})",
+                R"({"price":{"$numberDouble":"3.5"}})", R"({"price":{"$numberDouble":"4.0"}})", R"({"price":null})"});
+            const auto price = std::ranges::find(mixed.fields, std::string("price"), &MongoSchema::Field::path);
+            const auto tags = std::ranges::find(mixed.fields, std::string("tags.name"), &MongoSchema::Field::path);
+            if (price == mixed.fields.end() || price->present != 4 || price->types.at("double") != 2 || price->types.at("string") != 1 ||
+                price->types.at("null") != 1 || MongoSchema::filterFor(*price) != R"({ "price": { "$type": "string" } })" ||
+                tags == mixed.fields.end() || tags->types.size() != 2 || MongoSchema::report("mixed", mixed, 4).sections.at(1).table.rows.size() != 2)
+                throw std::runtime_error("MongoDB mixed-type analysis failed.");
+            std::cout << "MongoDB discovery, BSON inspection, filtering, aggregation, indexes, validation, server status and schema sampling passed.\n";
             return 0;
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';
