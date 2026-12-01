@@ -10,3 +10,6 @@ TestResults/
 __pycache__/
 *.pyc
 crash.txt
+
+# Local database checks (dev/checks/run.sh)
+dev/checks/.out/
