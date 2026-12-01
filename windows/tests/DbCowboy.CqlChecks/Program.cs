@@ -99,6 +99,9 @@ Require(CqlCluster.HotSpots(new CqlCluster.Spots { Engine = "Cassandra", Keyspac
     CqlSchema.ShortClass("org.apache.cassandra.io.compress.LZ4Compressor") == "LZ4Compressor" && CqlSchema.Pairs(["a", "b"], ["int", "map<text, int>"]) == "a int, b map<text, int>",
     "CQL hot spot, cache or option helpers were wrong.");
 
+// Reviewed row edits: types, literals and statements (README, Cassandra and ScyllaDB row edits).
+CqlEditChecks.Offline();
+
 if (address is null)
 {
     Require(args.Contains("--parser-only"), "Set DBCOWBOY_TEST_CQL_URI or pass --parser-only.");
@@ -249,4 +252,6 @@ try { await extras.Query("SELECT name FROM depots WHERE region = 'west'", null, 
 catch (UnavailableException) { }
 Require(CqlSearch.Dimensions("vector<float, 768>") == 768 && CqlSearch.Dimensions("list<float>") == 0 && CqlSearch.ScoreFunction("DOT_PRODUCT") == "similarity_dot_product" &&
     CqlSearch.Literal([1, -0.5]) == "[1, -0.5]", "CQL vector helpers were wrong.");
-Console.WriteLine($"{session.Engine} keyspace, partition metadata, native paging, TTL, typed values, server status, data model, tracing, search, cluster, hot spots, node health, table options, schema objects, write times and read consistency passed.");
+// DBCOWBOY_TEST_EDITS=1: reviewed row edits on cowboy_edits (cql-edits.cql) as cowboy_writer, and refused as the reader.
+var editChecks = Environment.GetEnvironmentVariable("DBCOWBOY_TEST_EDITS") == "1" ? ", " + await CqlEditChecks.RunAll(address) : "";
+Console.WriteLine($"{session.Engine} keyspace, partition metadata, native paging, TTL, typed values, server status, data model, tracing, search, cluster, hot spots, node health, table options, schema objects, write times, read consistency{editChecks} passed.");

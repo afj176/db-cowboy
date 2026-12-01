@@ -80,15 +80,20 @@ struct EngineRowEditor: View {
 
     let request: EngineRowEditorRequest
     let engine: String
+    /// How typed values become column values, for an engine that says more than "Stage this change…" (Cassandra, ScyllaDB).
+    let note: String?
     /// Stages the change; returns why it couldn't be staged, or nil.
     let stage: (EngineChanges.Change) -> String?
     @Environment(\.dismiss) private var dismiss
     @State private var fields: [Field]
     @State private var error = ""
 
-    init(request: EngineRowEditorRequest, engine: String, stage: @escaping (EngineChanges.Change) -> String?) {
+    /// omitsOptional: an insert starts every nullable column at "Use default" (Cassandra and ScyllaDB leave it unset).
+    init(request: EngineRowEditorRequest, engine: String, note: String? = nil, omitsOptional: Bool = false,
+         stage: @escaping (EngineChanges.Change) -> String?) {
         self.request = request
         self.engine = engine
+        self.note = note
         self.stage = stage
         let insert = request.kind == .insert
         // An edit can't change the key that finds its row.
@@ -97,7 +102,7 @@ struct EngineRowEditor: View {
             let original = request.original.first { $0.name == column.name }?.value
             let text = original?.editText
             // A required column without a default needs a value to insert.
-            let mode: Mode = insert && !column.hasDefault ? .value : .omit
+            let mode: Mode = insert && !column.hasDefault && !(omitsOptional && column.nullable) ? .value : .omit
             return Field(column: column, original: text, mode: mode, text: text ?? "")
         })
     }
@@ -109,6 +114,9 @@ struct EngineRowEditor: View {
         return VStack(alignment: .leading, spacing: 12) {
             Text("\(insert ? "Insert" : "Edit") · \(request.table.name)").font(.title2.bold())
             Text("Stage this change for review before writing it to \(engine).").foregroundStyle(.secondary)
+            if let note {
+                Text(note).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             if !generated.isEmpty {
                 Text("Generated columns are computed by the database and can't be set: \(generated.joined(separator: ", ")).")
                     .font(.caption).foregroundStyle(.secondary)
@@ -187,6 +195,11 @@ struct EngineChangeReview: View {
     let engine: String
     let statements: (EngineChanges.Change, EngineChanges.Table) throws -> [EngineChanges.Statement]
     let apply: () -> Void
+    /// Engines that apply change by change (Cassandra, ScyllaDB): how applying is described, and each change's values and
+    /// original row as the engine writes them. nil keeps the one-transaction wording and the values as staged.
+    var guidance: String? = nil
+    var describeValues: ((EngineChanges.Change, EngineChanges.Table) -> String)? = nil
+    var describeOriginal: ((EngineChanges.Change, EngineChanges.Table) -> String)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var selected: UUID?
     @State private var confirmingDiscard = false
@@ -201,8 +214,7 @@ struct EngineChangeReview: View {
                 }
             }
             Text(session.summary).font(.callout.monospacedDigit())
-            Text(session.enabled ? "\(engine) applies this batch in one transaction. If any change doesn't match exactly one row, the entire batch is rolled back."
-                 : "You can inspect or remove staged changes. Close this review and turn on Enable row edits to apply them.")
+            Text(session.enabled ? applyText : "You can inspect or remove staged changes. Close this review and turn on Enable row edits to apply them.")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack(alignment: .top, spacing: 12) {
                 List(selection: $selected) {
@@ -248,11 +260,11 @@ struct EngineChangeReview: View {
                     Text(change.caption).font(.headline)
                     if change.kind != .delete {
                         Text(change.kind == .update ? "Old → new" : "Values").font(.subheadline.bold())
-                        Text(change.reviewValues).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                        Text(valuesText(change)).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
                     }
                     if !change.original.isEmpty {
                         DisclosureGroup(change.kind == .delete ? "Row to delete" : "Original row") {
-                            Text(change.reviewOriginal).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                            Text(originalText(change)).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
@@ -269,6 +281,20 @@ struct EngineChangeReview: View {
         } else {
             Text(session.isEmpty ? "No pending changes" : "Select a change to see its statements.").foregroundStyle(.secondary)
         }
+    }
+
+    private var applyText: String {
+        guidance ?? "\(engine) applies this batch in one transaction. If any change doesn't match exactly one row, the entire batch is rolled back."
+    }
+
+    private func valuesText(_ change: EngineChanges.Change) -> String {
+        guard let describeValues, let table = session.tables[change.table] else { return change.reviewValues }
+        return describeValues(change, table)
+    }
+
+    private func originalText(_ change: EngineChanges.Change) -> String {
+        guard let describeOriginal, let table = session.tables[change.table] else { return change.reviewOriginal }
+        return describeOriginal(change, table)
     }
 
     private func statementText(_ change: EngineChanges.Change) -> String {

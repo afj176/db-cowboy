@@ -336,4 +336,6 @@ if (profile is not { Rows: 1, More: false, ScannedFull: 53 } || profile.Seconds 
 try { await session.ProfileAql("FOR s IN shipments REMOVE s IN shipments", "", cancellation.Token); throw new InvalidOperationException("A writing AQL query was profiled."); }
 catch (ArgumentException error) when (error.Message.Contains("changes data")) { }
 Console.WriteLine("ArangoDB profile passed.");
-
+// Reviewed document edits (DBCOWBOY_TEST_EDITS=1) on cowboy_edits, through the writer and the read-only reader.
+if (uri is { Length: > 0 } && Environment.GetEnvironmentVariable("DBCOWBOY_TEST_EDITS") == "1")
+    Console.WriteLine(await ArangoEditChecks.RunAll(uri));

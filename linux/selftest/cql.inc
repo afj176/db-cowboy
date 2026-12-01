@@ -1,4 +1,6 @@
 // `dbcowboy --check-cql`. Included inside main.cpp's anonymous namespace.
+#include "cql_edits.inc"
+
 int runCqlCheck() {
         const auto lower = [](std::string text) { for (auto& c : text) c = static_cast<char>(g_ascii_tolower(c)); return text; };
         try {
@@ -78,6 +80,8 @@ int runCqlCheck() {
                 CqlSchema::shortClass("org.apache.cassandra.io.compress.LZ4Compressor") != "LZ4Compressor" ||
                 CqlSchema::pairs(CqlSchema::items("[a, b]"), CqlSchema::items("[int, map<text, int>]")) != "a int, b map<text, int>")
                 throw std::runtime_error("CQL hot spot, cache or option helpers were wrong.");
+            // Reviewed row edits: types, literals and statements (README, Cassandra and ScyllaDB row edits).
+            CqlEditChecks::checkCqlEditsOffline();
             const auto address = std::getenv("DBCOWBOY_TEST_CQL_URI");
             if (address) {
                 const CqlWorkspace cql(address);
@@ -277,7 +281,10 @@ int runCqlCheck() {
                     CqlSearch::options("{class_name: sai, similarity_function: COSINE, target: embedding}") !=
                         std::map<std::string, std::string>{{"class_name", "sai"}, {"similarity_function", "COSINE"}, {"target", "embedding"}})
                     throw std::runtime_error("CQL vector helpers were wrong.");
-                std::cout << cql.engine << " table discovery, key metadata, paging, typed values, server status, data model, tracing, search, cluster, hot spots, node health, table options, schema objects, write times and read consistency passed.\n";
+                // DBCOWBOY_TEST_EDITS=1: reviewed row edits on cowboy_edits (cql-edits.cql) as cowboy_writer, and refused as the reader.
+                const auto edits = std::getenv("DBCOWBOY_TEST_EDITS") && std::string(std::getenv("DBCOWBOY_TEST_EDITS")) == "1"
+                    ? ", " + CqlEditChecks::checkCqlEdits(address) : std::string();
+                std::cout << cql.engine << " table discovery, key metadata, paging, typed values, server status, data model, tracing, search, cluster, hot spots, node health, table options, schema objects, write times, read consistency" << edits << " passed.\n";
             } else std::cout << "CQL read-only statement guard passed.\n";
             return 0;
         } catch (const std::exception& error) {

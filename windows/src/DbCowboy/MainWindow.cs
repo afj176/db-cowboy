@@ -135,7 +135,7 @@ public sealed partial class MainWindow : Window
             if (arangoOperation is not null) { arangoOperation.Cancel(); e.Cancel = true; status.Text = "Stopping ArangoDB operation. Close again after it completes."; return; }
             if (cqlOperation is not null) { cqlOperation.Cancel(); e.Cancel = true; status.Text = "Stopping CQL operation. Close again after it completes."; return; }
             if (operation != null) { operation.Cancel(); e.Cancel = true; status.Text = "Cancelling operation. Close again after it completes."; return; }
-            if (pendingChanges.Count > 0 || EngineChangesPending) { e.Cancel = true; await Notice("Pending changes", "Apply or discard staged row changes before closing."); return; }
+            if (pendingChanges.Count > 0 || EngineChangesPending || DocumentChangesPending || RedisEditsPending) { e.Cancel = true; await Notice("Pending changes", "Apply or discard staged row changes before closing."); return; }
             SaveWorkspace();
             mongoSession?.Dispose();
             redisSession?.Dispose();

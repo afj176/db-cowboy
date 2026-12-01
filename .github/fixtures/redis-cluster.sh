@@ -22,3 +22,7 @@ client ACL SETUSER cowboy_reader reset on '>cowboy-redis-fixture' '~*' resetchan
 client SET '{cargo}:north' 'crate north' >/dev/null
 client SET '{cargo}:east' 'crate east' >/dev/null
 client SET depot 'Salt Lake City' >/dev/null
+# Reviewed edits: the writer, which may write only keys under edits:*. The edit checks add their keys and remove them.
+client ACL SETUSER cowboy_writer reset on '>cowboy-redis-writer' '~edits:*' resetchannels \
+  '+@read' '+@write' '+@transaction' '-@dangerous' '+ping' '+echo' '+info' '+client|setname' '+client|setinfo' \
+  '+cluster|info' '+cluster|shards' '+cluster|nodes' '+cluster|myid' '+cluster|keyslot' >/dev/null

@@ -17,3 +17,22 @@ static inline bool harness_write(const char *uri, const char *database, const ch
     mongoc_client_destroy(client);
     return ok;
 }
+
+// Test-harness commands for the document edit checks (not app code): runs one database command given as Extended JSON
+// (delete, insert or update) through the writer and returns whether the server accepted it without write errors.
+static inline bool harness_command(const char *uri, const char *database, const char *json) {
+    mongoc_client_t *client = mongoc_client_new(uri);
+    if (!client) return false;
+    bson_t *command = bson_new_from_json((const uint8_t *)json, -1, NULL);
+    bson_t reply;
+    bson_error_t error;
+    bool ok = command && mongoc_client_command_simple(client, database, command, NULL, &reply, &error);
+    if (command) {
+        bson_iter_t iter;
+        if (ok && bson_iter_init_find(&iter, &reply, "writeErrors")) ok = false;
+        bson_destroy(&reply);
+        bson_destroy(command);
+    }
+    mongoc_client_destroy(client);
+    return ok;
+}

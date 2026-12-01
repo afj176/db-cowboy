@@ -8,6 +8,7 @@
 #include "cql_cluster.hpp"
 #include "cql_schema.hpp"
 #include "cql_cells.hpp"
+#include "cql_edits.hpp"
 #include "system_ca.hpp"
 
 #include "database.hpp"
@@ -15,6 +16,7 @@
 #include <cassandra.h>
 #include <fstream>
 #include <functional>
+#include <mutex>
 
 class CqlWorkspace {
     template<class T, void (*Release)(T*)>
@@ -658,7 +660,276 @@ public:
     }
     Page browse(const std::string& table, const std::string& token, GCancellable* cancel, const std::string& level = "LOCAL_ONE") const {
         const auto session = connect(cancel);
-        return execute(session.get(), "SELECT * FROM " + identifier(keyspace) + "." + identifier(table), {}, token, cancel, consistency(level));
+        // Row edits find a browsed row again by its primary key, so the key is read too, exactly, with toJson() after the
+        // table's own columns (in SELECT *'s order) and kept in the result's snapshots instead of the grid.
+        const auto shape = editShape(session.get(), table, cancel);
+        if (!shape) return execute(session.get(), "SELECT * FROM " + identifier(keyspace) + "." + identifier(table), {}, token, cancel, consistency(level));
+        const auto key = shape->primaryKey();
+        std::string select;
+        for (const auto& c : shape->columns) select += (select.empty() ? "" : ", ") + identifier(c.name);
+        for (const auto& c : key) select += ", toJson(" + identifier(c.name) + ")";
+        auto page = execute(session.get(), "SELECT " + select + " FROM " + identifier(keyspace) + "." + identifier(table), {}, token, cancel, consistency(level));
+        const auto shown = shape->columns.size();
+        page.rows.columns.resize(shown);
+        for (size_t r = 0; r < page.rows.rows.size(); ++r) {
+            auto& row = page.rows.rows[r];
+            std::vector<EngineChanges::Cell> cells;
+            try {
+                for (size_t i = 0; i < key.size(); ++i) {
+                    const auto json = page.rows.isNull(r, shown + i) ? std::nullopt : std::optional(row[shown + i]);
+                    cells.push_back(CqlEdits::cell(CqlEdits::editForm(CqlEdits::fromJson(json, key[i].type, shape->types), key[i].type), key[i].type));
+                }
+                page.rows.snapshots.push_back(EngineChanges::Cell::encode(cells));
+            } catch (const std::exception&) {
+                page.rows.snapshots.push_back("");
+            }
+            row.resize(shown);
+            if (r < page.rows.nullColumns.size()) page.rows.nullColumns[r].resize(shown);
+        }
+        return page;
+    }
+
+    // ---- Reviewed row edits (README, Cassandra and ScyllaDB row edits) ----
+    // Browsing stays read-only; only apply writes, one change at a time, each as a lightweight transaction, stopping at
+    // the first conflict or error. Values are exact CQL literals (cql_edits.hpp).
+
+private:
+    // Each table's columns, kinds and types as row edits last read them, for planning statements on the main thread.
+    mutable std::mutex shapesLock;
+    mutable std::map<std::string, CqlEdits::Shape> shapes;
+
+    // A table's columns in SELECT *'s order with their kinds and types, and the keyspace's types; nullopt when it has none.
+    std::optional<CqlEdits::Shape> editShape(CassSession* session, const std::string& table, GCancellable* cancel) const {
+        std::vector<CqlEdits::Shape::Raw> raw;
+        eachRow(session, "SELECT column_name, kind, position, type FROM system_schema.columns WHERE keyspace_name = ? AND table_name = ?",
+            {keyspace, table}, cancel, [&](const CassRow* row) {
+                const auto position = cass_row_get_column_by_name(row, "position");
+                cass_int32_t value = -1;
+                if (position && !cass_value_is_null(position)) cass_value_get_int32(position, &value);
+                raw.push_back({cell(row, "column_name"), cell(row, "kind"), value, cell(row, "type")});
+            });
+        if (raw.empty()) return std::nullopt;
+        CqlEdits::UserTypes types;
+        eachRow(session, "SELECT type_name, field_names, field_types FROM system_schema.types WHERE keyspace_name = ?", {keyspace}, cancel,
+            [&](const CassRow* row) {
+                const auto list = [&](const char* column) {
+                    std::vector<std::string> items;
+                    const auto value = cass_row_get_column_by_name(row, column);
+                    if (!value || cass_value_is_null(value)) return items;
+                    Handle<CassIterator, cass_iterator_free> each(cass_iterator_from_collection(value), cass_iterator_free);
+                    while (each && cass_iterator_next(each.get())) {
+                        const char* chars{};
+                        size_t length{};
+                        if (cass_value_get_string(cass_iterator_get_value(each.get()), &chars, &length) == CASS_OK) items.emplace_back(chars, length);
+                    }
+                    return items;
+                };
+                const auto names = list("field_names"), fieldTypes = list("field_types");
+                try {
+                    std::vector<CqlEdits::Field> fields;
+                    for (size_t i = 0; i < std::min(names.size(), fieldTypes.size()); ++i) fields.push_back({names[i], CqlEdits::parseType(fieldTypes[i])});
+                    types[cell(row, "type_name")] = std::move(fields);
+                } catch (const CqlEdits::Problem&) {}
+            });
+        try { return CqlEdits::Shape{table, CqlEdits::Shape::ordered(std::move(raw)), std::move(types)}; }
+        catch (const CqlEdits::Problem&) { return std::nullopt; }
+    }
+
+    std::pair<EngineChanges::Table, std::optional<CqlEdits::Shape>> inspect(CassSession* session, const std::string& name, GCancellable* cancel) const {
+        EngineChanges::Table table;
+        table.name = name;
+        const auto shape = editShape(session, name, cancel);
+        if (!shape) {
+            table.readOnly = name + " is no longer in " + keyspace + ", or its column types can't be read. Refresh the schema.";
+            return {table, std::nullopt};
+        }
+        std::string keyNames;
+        for (const auto& c : shape->columns) {
+            EngineChanges::Column column;
+            column.name = c.name;
+            column.type = c.typeName;
+            column.nullable = !c.key();
+            column.key = c.key();
+            table.columns.push_back(column);
+            if (c.key()) {
+                table.key.push_back(c.name);
+                keyNames += (keyNames.empty() ? "" : ", ") + c.name;
+            }
+        }
+        table.keyDescription = "the primary key (" + keyNames + ")";
+        if (keyspace.starts_with("system")) table.readOnly = keyspace + " is a system keyspace, so its tables are read-only here.";
+        else if (std::ranges::any_of(shape->columns, [](const auto& c) { return c.type.name == "counter"; }))
+            table.readOnly = name + " is a counter table. Counters can't be edited this way: they only change by increments (UPDATE … SET c = c + 1), which can't be shown as before → after or checked for conflicts.";
+        else
+            for (const auto& c : shape->columns)
+                if (const auto why = CqlEdits::unsupported(c.type, shape->types); !why.empty()) {
+                    table.readOnly = name + "'s column " + c.name + " uses " + why + ", so the table is read-only here.";
+                    break;
+                }
+        {
+            std::lock_guard guard(shapesLock);
+            shapes[name] = *shape;
+        }
+        return {table, shape};
+    }
+
+    CqlEdits::Shape knownShape(const std::string& table) const {
+        std::lock_guard guard(shapesLock);
+        const auto found = shapes.find(table);
+        if (found == shapes.end()) throw std::runtime_error("Turn row edits on for " + table + " again to see its statements.");
+        return found->second;
+    }
+
+public:
+    EngineChanges::Table describe(const std::string& table, GCancellable* cancel) const {
+        const auto session = connect(cancel);
+        return inspect(session.get(), table, cancel).first;
+    }
+
+    // The row with this key as it is now, every column as an exact literal (text columns as their text).
+    EngineChanges::Change capture(const std::string& table, EngineChanges::Kind kind, const std::vector<EngineChanges::Cell>& key, GCancellable* cancel) const {
+        const auto session = connect(cancel);
+        const auto shape = editShape(session.get(), table, cancel);
+        if (!shape) throw std::runtime_error(table + " is no longer in " + keyspace + ".");
+        const auto primary = shape->primaryKey();
+        if (key.size() != primary.size()) throw std::runtime_error("Show the table's rows again before editing them.");
+        EngineChanges::Change change;
+        change.kind = kind;
+        change.table = table;
+        std::string where;
+        for (size_t i = 0; i < primary.size(); ++i) {
+            if (key[i].type == EngineChanges::Cell::Type::null)
+                throw std::runtime_error("This row has no clustering value: it holds only its partition's static columns, so it can't be staged as a row.");
+            try { where += (where.empty() ? "" : " AND ") + identifier(primary[i].name) + " = " + CqlEdits::literal(CqlEdits::edited(&key[i]), primary[i].type, shape->types); }
+            catch (const CqlEdits::Problem&) { throw std::runtime_error("Show the table's rows again before editing them."); }
+            change.key.emplace_back(primary[i].name, key[i]);
+        }
+        std::string select;
+        for (const auto& c : shape->columns) select += (select.empty() ? "" : ", ") + std::string("toJson(") + identifier(c.name) + ")";
+        const auto found = execute(session.get(), "SELECT " + select + " FROM " + identifier(keyspace) + "." + identifier(table) + " WHERE " + where, {}, {}, cancel);
+        if (found.rows.rows.empty()) throw std::runtime_error("This row is no longer in the table. Read the table again.");
+        for (size_t i = 0; i < shape->columns.size(); ++i) {
+            const auto& c = shape->columns[i];
+            try {
+                const auto json = found.rows.isNull(0, i) ? std::nullopt : std::optional(found.rows.rows[0][i]);
+                change.original.emplace_back(c.name, CqlEdits::cell(CqlEdits::editForm(CqlEdits::fromJson(json, c.type, shape->types), c.type), c.type));
+            } catch (const CqlEdits::Problem& error) {
+                throw std::runtime_error(c.name + "'s value couldn't be read back exactly (" + error.what() + "), so this row can't be staged.");
+            }
+        }
+        {
+            std::lock_guard guard(shapesLock);
+            shapes[table] = *shape;
+        }
+        return change;
+    }
+
+    std::vector<EngineChanges::Statement> statements(const EngineChanges::Table& table, const EngineChanges::Change& change) const {
+        return {{CqlEdits::statement(keyspace, knownShape(table.name), change), {}}};
+    }
+
+    std::string reviewValues(const EngineChanges::Table& table, const EngineChanges::Change& change) const {
+        try { return CqlEdits::reviewValues(engine, knownShape(table.name), change); }
+        catch (const std::exception&) { return change.reviewValues(); }
+    }
+
+    // Writes the changes in order, each one lightweight transaction at the read consistency with SERIAL (or LOCAL_SERIAL
+    // for a LOCAL_ level) for its condition. The first conflict or error stops the batch with EngineChanges::PartialApply,
+    // which says how many were written. A statement already sent is never abandoned: cancelling stops before the next one.
+    void apply(const std::vector<EngineChanges::Change>& changes, GCancellable* cancel, const std::string& level = "LOCAL_ONE") const {
+        using EngineChanges::PartialApply;
+        if (changes.empty()) return;
+        if (changes.size() > EngineChanges::batchLimit) throw PartialApply("Apply at most 1,000 changes in one batch. Nothing was written.", 0);
+        size_t applied = 0;
+        try {
+            const auto session = connect(cancel);
+            // The tables as they are now: one whose columns, kinds or types changed since staging stops the batch first.
+            std::map<std::string, CqlEdits::Shape> now;
+            for (const auto& change : changes) {
+                if (now.contains(change.table)) continue;
+                std::optional<CqlEdits::Shape> before;
+                {
+                    std::lock_guard guard(shapesLock);
+                    if (const auto found = shapes.find(change.table); found != shapes.end()) before = found->second;
+                }
+                auto [table, shape] = inspect(session.get(), change.table, cancel);
+                if (!table.readOnly.empty() || !shape) throw PartialApply(table.readOnly + " Nothing was written.", 0);
+                const auto same = before && before->columns.size() == shape->columns.size() &&
+                    std::ranges::equal(before->columns, shape->columns, [](const auto& a, const auto& b) { return a.name == b.name && a.kind == b.kind && a.typeName == b.typeName; });
+                if (!same) throw PartialApply(change.table + " changed after the batch was staged. Discard the staged changes and read the table again. Nothing was written.", 0);
+                now.emplace(change.table, *shape);
+            }
+            std::vector<std::string> statements;
+            for (const auto& change : changes) {
+                try { statements.push_back(CqlEdits::statement(keyspace, now.at(change.table), change)); }
+                catch (const std::runtime_error& error) { throw PartialApply(std::string(error.what()) + " Nothing was written.", 0); }
+            }
+            const auto serial = level.starts_with("LOCAL_") ? CASS_CONSISTENCY_LOCAL_SERIAL : CASS_CONSISTENCY_SERIAL;
+            for (size_t i = 0; i < changes.size(); ++i) {
+                const auto& change = changes[i];
+                const auto& shape = now.at(change.table);
+                if (cancel && g_cancellable_is_cancelled(cancel)) throw PartialApply(CqlEdits::stopped(applied, changes.size()), applied);
+                Handle<CassStatement, cass_statement_free> statement(cass_statement_new_n(statements[i].data(), statements[i].size(), 0), cass_statement_free);
+                verify(cass_statement_set_consistency(statement.get(), consistency(level)));
+                verify(cass_statement_set_serial_consistency(statement.get(), serial));
+                Handle<CassRetryPolicy, cass_retry_policy_free> fallthrough(cass_retry_policy_fallthrough_new(), cass_retry_policy_free);
+                verify(cass_statement_set_retry_policy(statement.get(), fallthrough.get()));
+                Handle<CassFuture, cass_future_free> future(cass_session_execute(session.get(), statement.get()), cass_future_free);
+                // Never abandoned once sent: the request timeout bounds the wait.
+                cass_future_wait(future.get());
+                if (const auto code = cass_future_error_code(future.get()); code != CASS_OK) {
+                    const char* chars{};
+                    size_t length{};
+                    cass_future_error_message(future.get(), &chars, &length);
+                    std::string detail = boundedText(chars, length);
+                    while (!detail.empty() && detail.back() == '.') detail.pop_back();
+                    if (code == CASS_ERROR_SERVER_UNAUTHORIZED) throw PartialApply(CqlEdits::denied(shape, change, i, changes.size(), detail), applied);
+                    if (code == CASS_ERROR_SERVER_WRITE_TIMEOUT || code == CASS_ERROR_SERVER_READ_TIMEOUT || code == CASS_ERROR_LIB_REQUEST_TIMED_OUT)
+                        throw PartialApply(CqlEdits::failed(shape, change, i, changes.size(),
+                            "timed out waiting for the replicas, so it may or may not have been written: read the table before you apply it again (if it was written, its condition will refuse it)"), applied);
+                    if (code == CASS_ERROR_SERVER_UNAVAILABLE)
+                        throw PartialApply(CqlEdits::failed(shape, change, i, changes.size(),
+                            "was not written: not enough replicas are up for " + level + "; choose a lower read consistency"), applied);
+                    throw PartialApply(CqlEdits::failed(shape, change, i, changes.size(), "was refused by " + engine + ": " + detail), applied);
+                }
+                Handle<const CassResult, cass_result_free> result(cass_future_get_result(future.get()), cass_result_free);
+                const auto row = result ? cass_result_first_row(result.get()) : nullptr;
+                if (row) {
+                    std::optional<size_t> appliedColumn;
+                    std::vector<std::string> names;
+                    for (size_t c = 0; c < cass_result_column_count(result.get()); ++c) {
+                        const char* chars{};
+                        size_t length{};
+                        cass_result_column_name(result.get(), c, &chars, &length);
+                        names.emplace_back(chars, length);
+                        if (names.back() == "[applied]") appliedColumn = c;
+                    }
+                    cass_bool_t ok = cass_true;
+                    if (appliedColumn) cass_value_get_bool(cass_row_get_column(row, *appliedColumn), &ok);
+                    if (!ok) {
+                        // What the checked columns hold now, as the server returned them with the refusal.
+                        std::string current;
+                        for (size_t c = 0; c < names.size(); ++c) {
+                            const auto column = shape.find(names[c]);
+                            if (c == *appliedColumn || !column || column->key()) continue;
+                            current += (current.empty() ? "" : ", ") + names[c] + " = " + display(cass_row_get_column(row, c));
+                        }
+                        throw PartialApply(CqlEdits::conflict(shape, change, i, changes.size(), current), applied);
+                    }
+                }
+                ++applied;
+            }
+        } catch (const PartialApply&) {
+            throw;
+        } catch (const DriverFailure& error) {
+            throw PartialApply(std::string(error.code == CASS_ERROR_LIB_NO_HOSTS_AVAILABLE ? "Could not connect to " + engine : error.what()) + ". " +
+                CqlEdits::written(applied) + " " + CqlEdits::kept(applied, changes.size()), applied);
+        } catch (const std::exception& error) {
+            std::string what = error.what();
+            if (cancel && g_cancellable_is_cancelled(cancel)) throw PartialApply(CqlEdits::stopped(applied, changes.size()), applied);
+            while (!what.empty() && what.back() == '.') what.pop_back();
+            throw PartialApply(what + ". " + CqlEdits::written(applied) + " " + CqlEdits::kept(applied, changes.size()), applied);
+        }
     }
     // The table's keys, columns and indexed columns from system_schema, for the data model card.
     // The keyspace's indexes and vector columns, with each table's key for labels (README, Cassandra search).

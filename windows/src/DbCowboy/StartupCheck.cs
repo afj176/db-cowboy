@@ -742,6 +742,7 @@ public sealed partial class MainWindow
         if (query.Text != initialFilter) throw new InvalidOperationException("The initial MongoDB connection cleared the prewritten filter.");
         collections.SelectedItem = collections.Items.OfType<MongoWorkspace.Source>().Single(source => source.Name == "shipments");
         await AwaitStartupFixture(() => mongoOperation is null && documents.Items.Count > 0, "MongoDB initial document preview");
+        await VerifyDocumentEditsToggle(MongoRoute, "shipments", () => mongoOperation is null);
         mode.SelectedIndex = 1;
         order.SelectedIndex = 1;
         preview.SelectedIndex = 2;
@@ -832,6 +833,7 @@ public sealed partial class MainWindow
         keys.SelectedNode = selected;
         await AwaitStartupFixture(() => redisOperation is null &&
             FindControl<ListView>(RedisRoute, control => AutomationProperties.GetName(control) == "Key entries")?.Items.Count == 4, "Redis hash preview");
+        await VerifyRedisEditsToggle(notice);
         var fieldPattern = RequireControl<TextBox>(RedisRoute, control => Equals(control.Header, "Hash field pattern"));
         var entries = RequireControl<ListView>(RedisRoute, control => AutomationProperties.GetName(control) == "Key entries");
         var previousFields = RequireControl<TextBlock>(RedisRoute, control => control.Name == "RedisPreviousFields");
@@ -1046,6 +1048,24 @@ public sealed partial class MainWindow
         toggle.IsChecked = false;
         if (StagingShown(insert) || EngineChangesPending)
             throw new InvalidOperationException($"{route} row edits did not turn off.");
+    }
+
+    /// <summary>
+    /// Reviewed Redis edits, read-only: off when the fixture hash opened, turned on it shows the hash's edit buttons, and
+    /// off again it hides them having staged nothing.
+    /// </summary>
+    async Task VerifyRedisEditsToggle(TextBlock notice)
+    {
+        var toggle = RequireControl<CheckBox>(RedisRoute, control => Equals(control.Content, "Enable edits"), "Enable edits");
+        var setField = RequireControl<Button>(RedisRoute, control => Equals(control.Content, "Set field…"), "Set field…");
+        if (toggle.IsChecked != false || !toggle.IsEnabled || setField.Visibility == Visibility.Visible || RedisEditsPending)
+            throw new InvalidOperationException("Redis edits were not off and read-only when shipment:2048 opened.");
+        toggle.IsChecked = true;
+        await AwaitStartupFixture(() => redisOperation is null && setField.Visibility == Visibility.Visible && setField.IsEnabled &&
+            notice.Text.StartsWith("Edits on for shipment:2048", StringComparison.Ordinal), "Redis edits toggle");
+        toggle.IsChecked = false;
+        if (setField.Visibility == Visibility.Visible || RedisEditsPending)
+            throw new InvalidOperationException("Redis edits did not turn off.");
     }
 
     /// <summary>Whether the staging buttons' row is shown (it is collapsed while row edits are off).</summary>
@@ -1286,6 +1306,7 @@ public sealed partial class MainWindow
         var indexes = RequireControl<Button>(CqlRoute, control => Equals(control.Content, "Indexes"));
         tables.SelectedItem = tables.Items.OfType<CqlWorkspace.Table>().Single(table => table.Name == "shipments");
         await AwaitStartupFixture(() => indexes.IsEnabled && output.Table?.Rows.Count == 100, "CQL browse before index inspection");
+        await VerifyEngineRowEditsToggle(CqlRoute, "shipments", () => cqlOperation is null, notice);
         Invoke(indexes);
         await AwaitStartupFixture(() => copy.IsEnabled && !next.IsEnabled && !previous.IsEnabled && output.Table is { Rows.Count: 1 } result &&
             result.Columns.Contains("Index") && Equals(result.Rows[0]["Index"], "shipment_note_idx") &&
@@ -1353,6 +1374,7 @@ public sealed partial class MainWindow
         var previousRead = RequireControl<TextBlock>(ArangoRoute, control => control.Name == "ArangoPreviousRead");
         collections.SelectedItem = collections.Items.OfType<ArangoWorkspace.Collection>().Single(item => item.Name == "shipments");
         await Until(() => next.IsEnabled && documents.Items.Count == 50, "first shipments page");
+        await VerifyDocumentEditsToggle(ArangoRoute, "shipments", () => arangoOperation is null);
         Invoke(next);
         await Until(() => previous.IsEnabled && documents.Items.OfType<string>().SequenceEqual(["051", "052", "053"]), "second shipments page");
         field.Text = "state";

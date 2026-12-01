@@ -12,6 +12,8 @@
 #include "insight_window.hpp"
 #include "search_window.hpp"
 #include "sql_highlighter.hpp"
+#include "arango_document_edits.hpp"
+#include "document_edits_view.hpp"
 
 #include <adwaita.h>
 #include <gtk/gtk.h>
@@ -40,6 +42,9 @@ class ArangoView : public EnginePage {
     GtkWidget *aqlSummary{}, *aqlRows{}, *aqlJson{}, *aqlCopy{}, *resultSplit{}, *planScroll{}, *planList{};
     bool aqlMode = false;
     ArangoWorkspace::AqlResult aqlResult;
+    // Reviewed document edits (README, ArangoDB): staged on the browsed documents of a collection.
+    std::unique_ptr<StagedDocumentEdits> edits;
+    std::shared_ptr<ArangoDocumentEdits> documentEditor;
 
     static GtkWidget* caption(const std::string& text) {
         auto widget = gtk_label_new(text.c_str());
@@ -104,6 +109,44 @@ class ArangoView : public EnginePage {
         if (queries) queries->setSensitive(idle && live);
         gtk_widget_set_sensitive(aqlCopy, idle && selected(aqlRows) >= 0);
         gtk_widget_set_sensitive(views, live);
+        if (edits) edits->refresh();
+    }
+
+    // The engine for staged document edits, bound to the session open now.
+    std::optional<StagedDocumentEdits::Engine> editEngine() const {
+        if (!session || !documentEditor) return std::nullopt;
+        StagedDocumentEdits::Engine engine;
+        const auto editor = documentEditor;
+        engine.name = "ArangoDB";
+        engine.inspect = [editor](const std::string& name, GCancellable* cancel) { return editor->inspect(name, cancel); };
+        engine.snapshot = [editor](const DocumentEdits::Collection& collection, DocumentEdits::Kind kind, const std::string& key, GCancellable* cancel) {
+            return editor->snapshot(collection, kind, key, cancel);
+        };
+        engine.newDocument = [](const DocumentEdits::Collection& collection) { return ArangoDocumentEdits::newDocument(collection); };
+        engine.check = [editor](const DocumentEdits::Collection& collection, const std::optional<DocumentEdits::Change>& original, const std::string& text) {
+            return editor->check(collection, original, text);
+        };
+        engine.plan = [editor](const DocumentEdits::Change& change) { return editor->plan(change); };
+        engine.nonAtomic = [](GCancellable* cancel) { return ArangoDocumentEdits::nonAtomic(cancel); };
+        engine.apply = [editor](const std::vector<DocumentEdits::Change>& batch, GCancellable* cancel) { editor->applyAll(batch, cancel); };
+        return engine;
+    }
+
+    bool productionConnection() const {
+        if (!saved || !connectionLibrary() || saved->activeConnection().empty()) return false;
+        const auto item = connectionLibrary()->find(saved->activeConnection());
+        return item && item->production;
+    }
+
+    // Runs once the view's operation (if any) has finished.
+    void afterOperation(std::function<void()> next) {
+        struct Pending { ArangoView* view; std::function<void()> next; };
+        g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, +[](gpointer data) -> gboolean {
+            auto pending = static_cast<Pending*>(data);
+            if (pending->view->operation) return G_SOURCE_CONTINUE;
+            pending->next();
+            return G_SOURCE_REMOVE;
+        }, new Pending{this, std::move(next)}, +[](gpointer data) { delete static_cast<Pending*>(data); });
     }
 
     std::string aqlText() const {
@@ -124,6 +167,7 @@ class ArangoView : public EnginePage {
     }
 
     void setMode(bool query) {
+        if (query && edits) edits->reset();
         aqlMode = query;
         selectSegment(views, query ? 1 : 0);
         if (query) announceAql();
@@ -299,6 +343,7 @@ class ArangoView : public EnginePage {
     }
 
     void open() {
+        if (operation || (edits && edits->blocksSwitch())) return;
         struct Connected { std::shared_ptr<const ArangoWorkspace> session; std::vector<ArangoWorkspace::Collection> entries; };
         auto result = std::make_shared<Connected>();
         const auto endpoint = text(address);
@@ -307,6 +352,8 @@ class ArangoView : public EnginePage {
             result->entries = result->session->collections(cancel);
         }, [this, result, endpoint] {
             session = std::move(result->session);
+            documentEditor = std::make_shared<ArangoDocumentEdits>(session);
+            if (edits) edits->reset();
             gtk_editable_set_text(GTK_EDITABLE(address), "");
             set(identity, session->name());
             clear(graphs);
@@ -355,6 +402,7 @@ class ArangoView : public EnginePage {
     }
 
     void selectCollection(GtkListBoxRow* row, const char* attribute, const std::string& value) {
+        if (edits && gtk_list_box_get_selected_row(GTK_LIST_BOX(collections)) != row) edits->reset();
         changing = true;
         gtk_list_box_unselect_all(GTK_LIST_BOX(graphs));
         gtk_list_box_select_row(GTK_LIST_BOX(collections), row);
@@ -367,6 +415,7 @@ class ArangoView : public EnginePage {
         if (changing || operation) return;
         if (row && aqlMode) setMode(false);
         if (!row) {
+            if (edits) edits->reset();
             clearPreview();
             controls();
             return;
@@ -662,6 +711,11 @@ public:
         };
         gtk_list_box_select_row(GTK_LIST_BOX(collections), collectionRow("shipments"));
         if (!wait() || preview.documents.size() != 50 || !click(next) || page != 1) return false;
+        // Document edits: off on the open collection, on and off again without staging anything (README, ArangoDB).
+        if (!edits->verifyToggle(wait, "shipments", [this] { return std::string(gtk_label_get_text(GTK_LABEL(notice))); })) {
+            g_printerr("ArangoDB document edit toggle regression.\n");
+            return false;
+        }
         const auto secondPage = [this] {
             return preview.documents.size() == 3 && preview.documents.front().name == "051" && preview.documents.back().name == "053";
         };
@@ -730,7 +784,10 @@ public:
         connect = button(connection, "Connect", G_CALLBACK(+[](ArangoView* view) { view->open(); }));
         gtk_widget_add_css_class(connect, "suggested-action");
         disconnect = button(connection, "Disconnect", G_CALLBACK(+[](ArangoView* view) {
+            if (view->edits && view->edits->blocksSwitch()) return;
             view->session.reset();
+            view->documentEditor.reset();
+            if (view->edits) view->edits->reset();
             gtk_editable_set_text(GTK_EDITABLE(view->address), "");
             clear(view->graphs);
             view->graphEntries.clear();
@@ -887,6 +944,37 @@ public:
         gtk_widget_add_css_class(heading, "fact-caption");
         gtk_box_append(GTK_BOX(details), heading);
         documentPanel = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+        StagedDocumentEdits::Host editHost;
+        editHost.window = window;
+        editHost.work = [this](const char* caption, std::function<void(GCancellable*)> background, std::function<void()> done) {
+            work(caption, std::move(background), std::move(done));
+        };
+        editHost.idle = [this] { return !operation && session != nullptr; };
+        editHost.say = [this](const std::string& message) { set(notice, message); };
+        editHost.engine = [this] { return editEngine(); };
+        editHost.connection = [this] { return session ? "ArangoDB · " + session->name() : std::string(); };
+        editHost.production = [this] { return productionConnection(); };
+        editHost.collection = [this]() -> std::optional<std::string> {
+            if (!collections || !graphs) return std::nullopt;
+            const auto index = selected(collections);
+            if (aqlMode || !session || selected(graphs) >= 0 || index < 0 || static_cast<size_t>(index) >= collectionEntries.size()) return std::nullopt;
+            return collectionEntries[index].name;
+        };
+        editHost.selectedKey = [this]() -> std::optional<std::string> {
+            if (!documents) return std::nullopt;
+            const auto index = selected(documents);
+            if (index < 0 || static_cast<size_t>(index) >= preview.documents.size()) return std::nullopt;
+            return ArangoDocumentEdits::keyOf(preview.documents[index].json);
+        };
+        editHost.reload = [this](const std::string& message) {
+            // After the apply's operation has finished: read the page again, then say what happened.
+            afterOperation([this, message] {
+                if (selected(collections) >= 0) read(page);
+                afterOperation([this, message] { set(notice, message); });
+            });
+        };
+        edits = std::make_unique<StagedDocumentEdits>(std::move(editHost));
+        gtk_box_append(GTK_BOX(documentPanel), edits->widget());
         auto tools = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         field = gtk_entry_new();
         filter = gtk_entry_new();
@@ -1028,7 +1116,10 @@ public:
         auto layout = details;
         for (auto entry : {address, field, filter})
             g_signal_connect_swapped(entry, "changed", G_CALLBACK(+[](ArangoView* view) { view->controls(); }), this);
-        g_signal_connect_swapped(graphs, "row-selected", G_CALLBACK(+[](ArangoView* view) { view->graph(); }), this);
+        g_signal_connect_swapped(graphs, "row-selected", G_CALLBACK(+[](ArangoView* view) {
+            if (view->edits && selected(view->graphs) >= 0) view->edits->reset();
+            view->graph();
+        }), this);
         g_signal_connect_swapped(documents, "row-selected", G_CALLBACK(+[](ArangoView* view) {
             view->showSelectedDocument();
         }), this);

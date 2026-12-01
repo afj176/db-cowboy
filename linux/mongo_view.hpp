@@ -6,6 +6,8 @@
 #include "mongo_workspace.hpp"
 #include "mongo_schema.hpp"
 #include "mongo_extras_view.hpp"
+#include "mongo_document_edits.hpp"
+#include "document_edits_view.hpp"
 #include "insight_window.hpp"
 #include "search_window.hpp"
 #include "server_window.hpp"
@@ -56,6 +58,9 @@ class MongoView : public EnginePage {
     MongoWorkspace::Preview preview;
     std::unique_ptr<GCancellable, decltype(&g_object_unref)> operation{nullptr, g_object_unref};
     bool repopulating = false;
+    // Reviewed document edits (README, MongoDB): staged on the browsed documents of a collection.
+    std::unique_ptr<StagedDocumentEdits> edits;
+    std::shared_ptr<MongoDocumentEdits> documentEditor;
     static constexpr const char* operationChoices[] = {"Documents", "Aggregation", "Indexes", "Validation", nullptr};
 
     static void clear(GtkWidget* box) {
@@ -135,6 +140,44 @@ class MongoView : public EnginePage {
             pageStarts.back() <= G_MAXINT32 - static_cast<int32_t>(preview.documents.size()));
         gtk_widget_set_visible(cancel, operation != nullptr);
         gtk_widget_set_sensitive(cancel, operation && !g_cancellable_is_cancelled(operation.get()));
+        if (edits) edits->refresh();
+    }
+
+    // The engine for staged document edits, bound to the session open now.
+    std::optional<StagedDocumentEdits::Engine> editEngine() const {
+        if (!session || !documentEditor) return std::nullopt;
+        StagedDocumentEdits::Engine engine;
+        const auto editor = documentEditor;
+        engine.name = "MongoDB";
+        engine.inspect = [editor](const std::string& name, GCancellable* cancel) { return editor->inspect(name, cancel); };
+        engine.snapshot = [editor](const DocumentEdits::Collection& collection, DocumentEdits::Kind kind, const std::string& key, GCancellable* cancel) {
+            return editor->snapshot(collection, kind, key, cancel);
+        };
+        engine.newDocument = [](const DocumentEdits::Collection& collection) { return MongoDocumentEdits::newDocument(collection); };
+        engine.check = [editor](const DocumentEdits::Collection& collection, const std::optional<DocumentEdits::Change>& original, const std::string& text) {
+            return editor->check(collection, original, text);
+        };
+        engine.plan = [editor](const DocumentEdits::Change& change) { return editor->plan(change); };
+        engine.nonAtomic = [editor](GCancellable* cancel) { return editor->nonAtomic(cancel); };
+        engine.apply = [editor](const std::vector<DocumentEdits::Change>& batch, GCancellable* cancel) { editor->applyAll(batch, cancel); };
+        return engine;
+    }
+
+    bool productionConnection() const {
+        if (!saved || !connectionLibrary() || saved->activeConnection().empty()) return false;
+        const auto item = connectionLibrary()->find(saved->activeConnection());
+        return item && item->production;
+    }
+
+    // Runs once the view's operation (if any) has finished.
+    void afterOperation(std::function<void()> next) {
+        struct Pending { MongoView* view; std::function<void()> next; };
+        g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, +[](gpointer data) -> gboolean {
+            auto pending = static_cast<Pending*>(data);
+            if (pending->view->operation) return G_SOURCE_CONTINUE;
+            pending->next();
+            return G_SOURCE_REMOVE;
+        }, new Pending{this, std::move(next)}, +[](gpointer data) { delete static_cast<Pending*>(data); });
     }
 
     void run(const char* message, std::function<void(GCancellable*)> work, std::function<void()> complete) {
@@ -234,6 +277,7 @@ class MongoView : public EnginePage {
     }
 
     void connectToMongo() {
+        if (operation || (edits && edits->blocksSwitch())) return;
         struct Connection { std::shared_ptr<MongoWorkspace> session; std::vector<MongoWorkspace::Source> sources; };
         auto result = std::make_shared<Connection>();
         std::string address = gtk_editable_get_text(GTK_EDITABLE(endpoint));
@@ -244,6 +288,8 @@ class MongoView : public EnginePage {
         }, [this, result, address, name] {
             const bool switching = session != nullptr;
             session = result->session;
+            documentEditor = std::make_shared<MongoDocumentEdits>(session);
+            if (edits) edits->reset();
             sessionAddress = address;
             sessionDatabase = name;
             gtk_editable_set_text(GTK_EDITABLE(endpoint), "");
@@ -635,6 +681,11 @@ public:
         gtk_list_box_select_row(GTK_LIST_BOX(collections),
             gtk_list_box_get_row_at_index(GTK_LIST_BOX(collections), std::distance(sources.begin(), source)));
         if (!wait() || preview.documents.empty()) return false;
+        // Document edits: off on the open collection, on and off again without staging anything (README, MongoDB).
+        if (!edits->verifyToggle(wait, "shipments", [this] { return std::string(gtk_label_get_text(GTK_LABEL(notice))); })) {
+            g_printerr("MongoDB document edit toggle regression.\n");
+            return false;
+        }
         gtk_drop_down_set_selected(GTK_DROP_DOWN(mode), 1);
         gtk_drop_down_set_selected(GTK_DROP_DOWN(documentOrder), 1);
         gtk_drop_down_set_selected(GTK_DROP_DOWN(scope), 2);
@@ -705,7 +756,10 @@ public:
         gtk_box_append(GTK_BOX(connection), database);
         connect = button(connection, "Connect", G_CALLBACK(+[](MongoView* view) { view->connectToMongo(); }), this);
         disconnect = button(connection, "Disconnect", G_CALLBACK(+[](MongoView* view) {
+            if (view->edits && view->edits->blocksSwitch()) return;
             view->session.reset();
+            view->documentEditor.reset();
+            if (view->edits) view->edits->reset();
             gtk_editable_set_text(GTK_EDITABLE(view->endpoint), "");
             gtk_editable_set_text(GTK_EDITABLE(view->database), "");
             view->showCollections({});
@@ -842,6 +896,38 @@ public:
         mode = gtk_drop_down_new_from_strings(operationChoices);
         gtk_accessible_update_property(GTK_ACCESSIBLE(mode), GTK_ACCESSIBLE_PROPERTY_LABEL, "Collection view", -1);
         gtk_box_append(GTK_BOX(desk), toolbarRow(dropDownTabs(mode), {mode}));
+        StagedDocumentEdits::Host editHost;
+        editHost.window = window;
+        editHost.work = [this](const char* caption, std::function<void(GCancellable*)> background, std::function<void()> done) {
+            run(caption, std::move(background), std::move(done));
+        };
+        editHost.idle = [this] { return !operation && session != nullptr; };
+        editHost.say = [this](const std::string& message) { gtk_label_set_text(GTK_LABEL(notice), message.c_str()); };
+        editHost.engine = [this] { return editEngine(); };
+        editHost.connection = [this] { return documentEditor ? "MongoDB · " + documentEditor->target() : std::string(); };
+        editHost.production = [this] { return productionConnection(); };
+        editHost.collection = [this]() -> std::optional<std::string> {
+            if (!collections) return std::nullopt;
+            const auto selected = index(collections);
+            if (queryMode != 0 || !session || selected < 0 || static_cast<size_t>(selected) >= sources.size()) return std::nullopt;
+            return sources[selected].name;
+        };
+        editHost.selectedKey = [this]() -> std::optional<std::string> {
+            if (!documents) return std::nullopt;
+            const auto selected = index(documents);
+            if (queryMode != 0 || selected < 0 || static_cast<size_t>(selected) >= preview.documents.size()) return std::nullopt;
+            return MongoDocumentEdits::keyOf(preview.documents[selected].json);
+        };
+        editHost.reload = [this](const std::string& message) {
+            // After the apply's operation has finished: read the page again, then say what happened.
+            afterOperation([this, message] {
+                if (queryMode == 0 && index(collections) >= 0)
+                    readDocuments(pageStarts.empty() ? std::nullopt : std::optional(pageStarts));
+                afterOperation([this, message] { gtk_label_set_text(GTK_LABEL(notice), message.c_str()); });
+            });
+        };
+        edits = std::make_unique<StagedDocumentEdits>(std::move(editHost));
+        gtk_box_append(GTK_BOX(desk), edits->widget());
         stageControls = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         const char* scopes[] = {"Full pipeline", "Stage input", "Stage output", nullptr};
         scope = gtk_drop_down_new_from_strings(scopes);
@@ -958,6 +1044,7 @@ public:
             if (view->queryMode == 0) view->filterDraft = view->queryText();
             if (view->queryMode == 1) view->pipelineDraft = view->queryText();
             view->queryMode = gtk_drop_down_get_selected(GTK_DROP_DOWN(view->mode));
+            if (view->edits) view->edits->reset();
             const bool aggregate = view->queryMode == 1;
             const bool indexes = view->queryMode == 2;
             const bool validation = view->queryMode == 3;
@@ -992,6 +1079,7 @@ public:
         g_signal_connect(collections, "row-selected", G_CALLBACK(+[](GtkListBox*, GtkListBoxRow* row, gpointer data) {
             auto view = static_cast<MongoView*>(data);
             if (view->repopulating) return;
+            if (view->edits) view->edits->reset();
             view->syncQueryModes();
             view->clearDocuments();
             view->controls();

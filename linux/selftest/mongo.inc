@@ -1,4 +1,236 @@
 // `dbcowboy --check-mongo`. Included inside main.cpp's anonymous namespace.
+// Reviewed document edits on cowboy_edits (.github/fixtures/mongo-edits.js), run when DBCOWBOY_TEST_EDITS=1. The
+// writer's address is the reader's with cowboy_writer / cowboy-mongo-writer and database cowboy_edits. On a replica
+// set (Atlas local) a batch is one transaction; on a standalone server it applies one by one and stops at a conflict.
+std::string mongoDocumentEditChecks(const std::string& readerUri, bool refusalChecked) {
+    using DocumentEdits::Kind;
+    using DocumentEdits::Change;
+    const auto require = [](bool condition, const std::string& detail) { if (!condition) throw std::runtime_error("Document edits: " + detail); };
+    // The reader's URI with another account and database, keeping its options.
+    const auto derive = [&](const std::string& user, const std::string& password, const std::string& database) {
+        const auto start = readerUri.find("://") + 3;
+        const auto slash = readerUri.find('/', start);
+        const auto at = readerUri.rfind('@', slash);
+        const auto query = readerUri.find('?', slash);
+        const auto hosts = readerUri.substr(at == std::string::npos || at < start ? start : at + 1,
+            slash - (at == std::string::npos || at < start ? start : at + 1));
+        return readerUri.substr(0, start) + user + ":" + password + "@" + hosts + "/" + database +
+            (query == std::string::npos ? "" : readerUri.substr(query));
+    };
+    const auto writerUri = derive("cowboy_writer", "cowboy-mongo-writer", "cowboy_edits");
+    using Bson = std::unique_ptr<bson_t, decltype(&bson_destroy)>;
+    const auto bsonOf = [](const std::string& json) {
+        bson_error_t error{};
+        Bson value(bson_new_from_json(reinterpret_cast<const uint8_t*>(json.c_str()), -1, &error), bson_destroy);
+        if (!value) throw std::runtime_error(std::string("Document edits: bad fixture JSON: ") + error.message);
+        return value;
+    };
+    std::unique_ptr<mongoc_client_t, decltype(&mongoc_client_destroy)> raw(mongoc_client_new(writerUri.c_str()), mongoc_client_destroy);
+    require(raw != nullptr, "The writer's client could not be made.");
+    using Collection = std::unique_ptr<mongoc_collection_t, decltype(&mongoc_collection_destroy)>;
+    const auto collection = [&](const char* name) { return Collection(mongoc_client_get_collection(raw.get(), "cowboy_edits", name), mongoc_collection_destroy); };
+    const auto write = [&](bool ok, const bson_error_t& error) { if (!ok) throw std::runtime_error(std::string("Document edits: the writer failed: ") + error.message); };
+    const auto reset = [&] {
+        bson_error_t error{};
+        auto items = collection("items"), notes = collection("notes");
+        write(mongoc_collection_delete_many(items.get(), bsonOf("{}").get(), nullptr, nullptr, &error), error);
+        write(mongoc_collection_delete_many(notes.get(), bsonOf("{}").get(), nullptr, nullptr, &error), error);
+        for (const auto* document : {
+                 R"({"_id":{"$oid":"650000000000000000000001"},"name":"Saddle","price":{"$numberDecimal":"19.99"},"count":{"$numberInt":"3"},"serial":{"$numberLong":"9007199254740993"},"weight":{"$numberDouble":"2.5"},"shipped":{"$date":{"$numberLong":"1709288130125"}},"tags":["leather","brown"],"dims":{"w":{"$numberDouble":"40"},"h":{"$numberDouble":"30"},"unit":"cm"},"tag":{"$binary":{"base64":"AP8Q","subType":"00"}},"active":true,"note":null})",
+                 R"({"_id":{"$oid":"650000000000000000000002"},"name":"Lasso","price":{"$numberDecimal":"5.00"},"count":{"$numberInt":"1"},"serial":{"$numberLong":"12"},"weight":{"$numberDouble":"0.1"},"shipped":{"$date":{"$numberLong":"1709366400000"}},"tags":[],"dims":{"length":{"$numberDouble":"12"}},"active":false})",
+                 R"({"_id":"spurs","name":"Spurs","count":{"$numberInt":"2"}})",
+                 R"({"_id":{"$numberInt":"7"},"name":"Hat","sizes":[{"$numberInt":"6"},{"$numberInt":"7"}]})"})
+            write(mongoc_collection_insert_one(items.get(), bsonOf(document).get(), nullptr, nullptr, &error), error);
+        write(mongoc_collection_insert_one(notes.get(), bsonOf(R"({"_id":"welcome","body":"Howdy","at":{"$date":"2024-01-01T00:00:00Z"}})").get(),
+            nullptr, nullptr, &error), error);
+    };
+    const auto count = [&](const char* name, const std::string& filter) {
+        bson_error_t error{};
+        auto target = collection(name);
+        const auto found = mongoc_collection_count_documents(target.get(), bsonOf(filter).get(), nullptr, nullptr, nullptr, &error);
+        if (found < 0) throw std::runtime_error(std::string("Document edits: count failed: ") + error.message);
+        return found;
+    };
+    const auto findOne = [&](const char* name, const std::string& filter) {
+        auto target = collection(name);
+        std::unique_ptr<mongoc_cursor_t, decltype(&mongoc_cursor_destroy)> cursor(
+            mongoc_collection_find_with_opts(target.get(), bsonOf(filter).get(), nullptr, nullptr), mongoc_cursor_destroy);
+        const bson_t* document = nullptr;
+        if (!mongoc_cursor_next(cursor.get(), &document)) throw std::runtime_error("Document edits: a document was missing: " + filter);
+        return Bson(bson_copy(document), bson_destroy);
+    };
+    const auto typeOf = [](const bson_t* document, const char* path) {
+        bson_iter_t iter, found;
+        return bson_iter_init(&iter, document) && bson_iter_find_descendant(&iter, path, &found) ? bson_iter_type(&found) : BSON_TYPE_EOD;
+    };
+    const auto refused = [&](const std::function<void()>& action, const std::string& expected, const std::string& what) {
+        try { action(); }
+        catch (const std::invalid_argument& error) {
+            require(std::string_view(error.what()).find(expected) != std::string_view::npos, what + " was refused with the wrong message: " + error.what());
+            return;
+        }
+        throw std::runtime_error("Document edits: " + what + " was not refused.");
+    };
+    const auto fails = [&](const std::function<void()>& apply, const std::string& what) -> DocumentEdits::ApplyError {
+        try { apply(); }
+        catch (const DocumentEdits::ApplyError& error) { return error; }
+        throw std::runtime_error("Document edits: " + what + " was applied.");
+    };
+    const auto lines = [](const Change& change) {
+        std::vector<std::string> out;
+        for (const auto& line : change.diff()) out.push_back(line.text());
+        return out;
+    };
+    const auto join = [](const std::vector<std::string>& parts) { std::string out; for (const auto& p : parts) out += (out.empty() ? "" : " / ") + p; return out; };
+    // Edit a document's shown JSON through json-glib, as a user editing the text would.
+    const auto edit = [&](const MongoDocumentEdits& editor, const DocumentEdits::Collection& target, const std::string& key,
+                          const std::function<void(JsonObject*)>& change) {
+        const auto snapshot = editor.snapshot(target, Kind::edit, key, nullptr);
+        auto document = DocumentEdits::parse(*snapshot.originalShown);
+        change(json_node_get_object(document.get()));
+        return editor.check(target, snapshot, DocumentEdits::text(document.get(), true));
+    };
+    const auto keyOf = [](const std::string& idJson) { return MongoDocumentEdits::keyOf("{\"_id\": " + idJson + "}").value(); };
+
+    reset();
+    auto session = std::make_shared<MongoWorkspace>(writerUri, "cowboy_edits");
+    const auto sources = session->refreshCollections();
+    for (const auto* name : {"item_names", "items", "notes"})
+        require(std::ranges::find(sources, name, &MongoWorkspace::Source::name) != sources.end(), "cowboy_edits is not the fixture's database.");
+    MongoDocumentEdits editor(session);
+    const bool atomic = !editor.nonAtomic(nullptr).has_value();
+
+    // What can be edited, and why not.
+    const auto items = editor.inspect("items", nullptr), notes = editor.inspect("notes", nullptr);
+    const auto view = editor.inspect("item_names", nullptr), system = editor.inspect("system.views", nullptr);
+    require(items.editable() && notes.editable(), "items or notes was not editable.");
+    require(!view.editable() && view.readOnly.find("is a view") != std::string::npos, "The view was not refused: " + view.readOnly);
+    require(!system.editable() && system.readOnly.find("system collection") != std::string::npos, "A system collection was not refused: " + system.readOnly);
+
+    // An edit: the field diff, BSON types kept for untouched fields, and the exact operation.
+    const auto saddle = keyOf(R"({"$oid":"650000000000000000000001"})");
+    const auto changed = edit(editor, items, saddle, [](JsonObject* document) {
+        json_object_set_string_member(document, "name", "Saddle II");
+        json_object_set_int_member(document, "count", 4);
+        json_object_remove_member(document, "note");
+        json_object_set_string_member(document, "color", "brown");
+        json_object_set_double_member(json_object_get_object_member(document, "dims"), "w", 41.0);
+        json_object_set_int_member(document, "serial", 5);
+    });
+    const auto diff = lines(changed);
+    require(diff == std::vector<std::string>{"~ name: \"Saddle\" → \"Saddle II\"", "~ count: 3 → 4", "~ serial: 9007199254740993 → 5",
+        "~ dims.w: 40.0 → 41.0", "− note: null", "+ color: \"brown\""}, "The field diff was wrong: " + join(diff));
+    const auto replacement = bsonOf(*changed.edited);
+    require(typeOf(replacement.get(), "count") == BSON_TYPE_INT32 && typeOf(replacement.get(), "serial") == BSON_TYPE_INT64 &&
+        typeOf(replacement.get(), "price") == BSON_TYPE_DECIMAL128 && typeOf(replacement.get(), "weight") == BSON_TYPE_DOUBLE &&
+        typeOf(replacement.get(), "shipped") == BSON_TYPE_DATE_TIME && typeOf(replacement.get(), "tag") == BSON_TYPE_BINARY &&
+        typeOf(replacement.get(), "dims.w") == BSON_TYPE_DOUBLE && typeOf(replacement.get(), "_id") == BSON_TYPE_OID,
+        "The replacement lost a BSON type: " + *changed.edited);
+    const auto plan = editor.plan(changed).at(0);
+    require(plan.starts_with("db.getCollection(\"items\").replaceOne(") && plan.find("\"$$ROOT\"") != std::string::npos &&
+        plan.find("\"$literal\"") != std::string::npos && plan.find("\"Saddle II\"") != std::string::npos &&
+        plan.ends_with("Expect 1 matched; 0 matched is a conflict."), "The replaceOne was not shown exactly: " + plan);
+
+    // Refusals before staging.
+    refused([&] {
+        auto moved = *changed.originalShown;
+        moved.replace(moved.find("650000000000000000000001"), 24, "650000000000000000000009");
+        editor.check(items, changed, moved);
+    }, "_id can't change", "Changing the _id");
+    refused([&] { editor.check(items, std::nullopt, R"({"$set":{"a":1}})"); }, "can't start with $", "An update operator");
+    refused([&] { editor.check(items, std::nullopt, R"({"a":)"); }, "relaxed Extended JSON", "Broken JSON");
+    refused([&] { editor.check(items, std::nullopt, "[1]"); }, "one JSON object", "An array");
+    refused([&] { editor.check(items, changed, *changed.originalShown); }, "No changed values", "An unchanged document");
+    refused([&] { editor.check(view, std::nullopt, "{}"); }, "is a view", "Inserting into a view");
+
+    // A batch of an edit, two inserts and a delete.
+    const auto generated = editor.check(items, std::nullopt, R"({"name":"Boots","price":{"$numberDecimal":"42.50"},"when":{"$date":"2025-05-01T00:00:00Z"}})");
+    const auto named = editor.check(items, std::nullopt, R"({"_id":"poncho","name":"Poncho","sizes":[1,2]})");
+    const auto spurs = editor.snapshot(items, Kind::remove, keyOf(R"("spurs")"), nullptr);
+    const auto inserted = lines(generated);
+    require(inserted.size() == 3 && inserted[0] == "+ name: \"Boots\"" && inserted[1] == "+ price: {\"$numberDecimal\":\"42.50\"}" &&
+        inserted[2].starts_with("+ when: {\"$date\":\"2025-05-01T00:00:00"), "The insert diff was wrong: " + join(inserted));
+    const auto removed = spurs.diff();
+    require(removed.size() == 3 && std::ranges::all_of(removed, [](const auto& l) { return l.kind == DocumentEdits::DiffKind::removed; }),
+        "The delete diff was wrong.");
+    require(editor.plan(generated).at(0).ends_with("The driver adds a new ObjectId as _id.") &&
+        editor.plan(spurs).at(0).find(".deleteOne(") != std::string::npos, "The insert or delete operation was not shown.");
+    std::vector<Change> batch;
+    for (const auto& change : {changed, generated, named, spurs}) require(!DocumentEdits::add(batch, change), "A change was not staged.");
+    const auto twice = DocumentEdits::add(batch, editor.snapshot(items, Kind::remove, saddle, nullptr));
+    require(twice && twice->find("already has a pending") != std::string::npos, "A document was staged twice.");
+    require(DocumentEdits::summary(batch) == "4 pending changes · 2 inserts · 1 edit · 1 delete · nothing has been written yet",
+        "The summary was wrong: " + DocumentEdits::summary(batch));
+    editor.applyAll(batch, nullptr);
+    const auto stored = findOne("items", R"({"_id":{"$oid":"650000000000000000000001"}})");
+    bson_iter_t field;
+    require(bson_iter_init_find(&field, stored.get(), "name") && std::string(bson_iter_utf8(&field, nullptr)) == "Saddle II" &&
+        typeOf(stored.get(), "count") == BSON_TYPE_INT32 && typeOf(stored.get(), "serial") == BSON_TYPE_INT64 &&
+        bson_iter_init_find(&field, stored.get(), "serial") && bson_iter_int64(&field) == 5 && typeOf(stored.get(), "note") == BSON_TYPE_EOD &&
+        typeOf(stored.get(), "color") == BSON_TYPE_UTF8 && typeOf(stored.get(), "price") == BSON_TYPE_DECIMAL128 &&
+        typeOf(stored.get(), "tag") == BSON_TYPE_BINARY, "The edit was written wrongly.");
+    require(count("items", R"({"name":"Boots"})") == 1 && typeOf(findOne("items", R"({"name":"Boots"})").get(), "_id") == BSON_TYPE_OID &&
+        count("items", R"({"_id":"poncho"})") == 1 && count("items", R"({"_id":"spurs"})") == 0, "The inserts or the delete were not written.");
+
+    // A conflict: someone else changes a staged document. Atomic: nothing is written; standalone: the changes before
+    // it are written, it and the rest are not.
+    reset();
+    const auto first = editor.check(items, std::nullopt, R"({"_id":"first","name":"First"})");
+    const auto hat = edit(editor, items, keyOf("7"), [](JsonObject* document) { json_object_set_string_member(document, "name", "Stetson"); });
+    auto welcome = editor.snapshot(notes, Kind::remove, keyOf(R"("welcome")"), nullptr);
+    {
+        bson_error_t error{};
+        auto target = collection("items");
+        write(mongoc_collection_update_one(target.get(), bsonOf(R"({"_id":7})").get(), bsonOf(R"({"$set":{"name":"Bowler"}})").get(),
+            nullptr, nullptr, &error), error);
+    }
+    const auto conflict = fails([&] { editor.applyAll({first, hat, welcome}, nullptr); }, "A batch with a conflict");
+    const std::string message = conflict.what();
+    const auto firstCount = count("items", R"({"_id":"first"})"), welcomeCount = count("notes", R"({"_id":"welcome"})");
+    if (atomic)
+        require(conflict.written == 0 && message.starts_with("Change 2 (Edit · items · 7) conflicted") &&
+            message.find("rolled back; nothing was written") != std::string::npos && firstCount == 0 && welcomeCount == 1,
+            "The transaction did not roll back: " + message);
+    else
+        require(conflict.written == 1 && message.starts_with("Change 2 (Edit · items · 7) conflicted") &&
+            message.ends_with("Change 1 was written; changes 2–3 were not.") && firstCount == 1 && welcomeCount == 1,
+            "The standalone batch did not stop at the conflict: " + message);
+
+    // A delete conflicts when the document gained a field; an insert when its _id is taken.
+    reset();
+    welcome = editor.snapshot(notes, Kind::remove, keyOf(R"("welcome")"), nullptr);
+    {
+        bson_error_t error{};
+        auto target = collection("notes");
+        write(mongoc_collection_update_one(target.get(), bsonOf(R"({"_id":"welcome"})").get(), bsonOf(R"({"$set":{"seen":true}})").get(),
+            nullptr, nullptr, &error), error);
+    }
+    const auto gone = fails([&] { editor.applyAll({welcome}, nullptr); }, "A delete of a changed document");
+    require(std::string_view(gone.what()).find("changed or was already deleted") != std::string_view::npos, std::string("The delete conflict was unclear: ") + gone.what());
+    const auto again = editor.check(items, std::nullopt, R"({"_id":"spurs","name":"Again"})");
+    const auto taken = fails([&] { editor.applyAll({again}, nullptr); }, "A duplicate _id");
+    require(std::string_view(taken.what()).find("a document with this _id is already in items") != std::string_view::npos,
+        std::string("The duplicate _id was unclear: ") + taken.what());
+
+    // The read-only reader is refused (Atlas local runs without access control, so only the standalone server checks it).
+    if (refusalChecked) {
+        reset();
+        auto readerSession = std::make_shared<MongoWorkspace>(readerUri, "cowboy_edits");
+        readerSession->refreshCollections();
+        MongoDocumentEdits reader(readerSession);
+        const auto readerEdit = edit(reader, reader.inspect("items", nullptr), keyOf("7"),
+            [](JsonObject* document) { json_object_set_string_member(document, "name", "Nope"); });
+        const auto denied = fails([&] { reader.applyAll({readerEdit}, nullptr); }, "The reader's edit");
+        require(std::string_view(denied.what()).starts_with("This account can't write to cowboy_edits.items.") && denied.written == 0,
+            std::string("The reader's refusal was unclear: ") + denied.what());
+        const auto hatNow = findOne("items", R"({"_id":7})");
+        require(bson_iter_init_find(&field, hatNow.get(), "name") && std::string(bson_iter_utf8(&field, nullptr)) == "Hat", "The reader wrote.");
+    }
+    reset();
+    return std::string("MongoDB document edits (") + (atomic ? "one transaction" : "standalone, one by one") +
+        (refusalChecked ? ", reader refused" : "") + ") passed.";
+}
+
 int runMongoCheck() {
         try {
             auto address = g_getenv("DBCOWBOY_TEST_MONGO_URI");
@@ -343,6 +575,12 @@ int runMongoCheck() {
                 std::cout << "MongoDB change stream checks passed.\n";
             }
             std::cout << "MongoDB discovery, BSON inspection, filtering, aggregation, indexes, validation, server status, schema sampling and search passed.\n";
+            // Reviewed document edits (DBCOWBOY_TEST_EDITS=1): on the standalone server (one by one, and the reader
+            // refused) and on Atlas local (one transaction).
+            if (g_strcmp0(g_getenv("DBCOWBOY_TEST_EDITS"), "1") == 0) {
+                std::cout << mongoDocumentEditChecks(address, true) << "\n";
+                if (const auto atlas = g_getenv("DBCOWBOY_MONGO_SEARCH_URI"); atlas && *atlas) std::cout << mongoDocumentEditChecks(atlas, false) << "\n";
+            }
             return 0;
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';

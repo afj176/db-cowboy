@@ -59,7 +59,10 @@ public sealed partial class MainWindow
         browser.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
         browser.Children.Add(documentList);
         Grid.SetColumn(detailScroll, 1); browser.Children.Add(detailScroll);
-        var documentsPanel = EnginePage(filterRow, previousRead, Surface(browser, 0, 12));
+        // Reviewed document edits (README, ArangoDB): the bar sits above the filter, on the documents view only.
+        var editSlot = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
+        DocumentEditBar? edits = null;
+        var documentsPanel = EnginePage(editSlot, filterRow, previousRead, Surface(browser, 0, 12));
         var graphPanel = Stack();
         var graphSection = new ContentControl { Content = graphPanel, HorizontalContentAlignment = HorizontalAlignment.Stretch };
         // ---- AQL view: editor, bind parameters, results or plan ----
@@ -153,6 +156,7 @@ public sealed partial class MainWindow
             aql.IsEnabled = bindParameters.IsEnabled = idle && connected;
             if (server is not null) server.Open.IsEnabled = idle && connected;
             copyResult.IsEnabled = idle && results.SelectedIndex >= 0;
+            edits?.Refresh();
             var chosen = collections.SelectedItem as ArangoWorkspace.Collection;
             var chosenGraph = graphs.SelectedItem as ArangoWorkspace.Graph;
             if (aqlMode)
@@ -193,10 +197,10 @@ public sealed partial class MainWindow
             ShowDocuments([]);
         }
 
-        async Task Work(string message, Func<CancellationToken, Task> action)
+        async Task Work(string message, Func<CancellationToken, Task> action, int seconds = 18)
         {
             if (arangoOperation is not null) return;
-            using var token = new CancellationTokenSource(TimeSpan.FromSeconds(18));
+            using var token = new CancellationTokenSource(TimeSpan.FromSeconds(seconds));
             arangoOperation = token;
             statusLine.Text = message;
             UpdateControls();
@@ -237,6 +241,7 @@ public sealed partial class MainWindow
 
         void SelectCollection(ArangoWorkspace.Collection target, string fieldName, string value)
         {
+            if (!Equals(collections.SelectedItem, target)) edits?.Reset();
             changing = true;
             graphs.SelectedIndex = -1;
             collections.SelectedItem = target;
@@ -338,6 +343,7 @@ public sealed partial class MainWindow
 
         void ShowMode(bool query)
         {
+            if (query) edits?.Reset();
             server?.Hide();
             hideExplorer?.Invoke();
             hideServices?.Invoke();
@@ -462,13 +468,19 @@ public sealed partial class MainWindow
             return arangoSession is not null && !ReferenceEquals(before, arangoSession);
         }, ArangoWorkspace.SplitPassword, () => arangoSession?.Identity);
         connect.Click += async (_, _) => await ConnectArango();
-        Task ConnectArango() => Work("Opening ArangoDB…", async token =>
+        async Task ConnectArango()
+        {
+            if (edits is not null && await edits.BlocksSwitch()) return;
+            await OpenArango();
+        }
+        Task OpenArango() => Work("Opening ArangoDB…", async token =>
         {
             var full = address.Password.Trim();
             var session = new ArangoWorkspace(full);
             var items = await session.Collections(token);
             token.ThrowIfCancellationRequested();
             arangoSession = session;
+            edits?.Reset();
             address.Password = "";
             identity.Text = session.Identity;
             graphs.ItemsSource = null;
@@ -480,9 +492,11 @@ public sealed partial class MainWindow
             saved.Connected(full);
             RefreshShell();
         });
-        disconnect.Click += (_, _) =>
+        disconnect.Click += async (_, _) =>
         {
+            if (edits is not null && await edits.BlocksSwitch()) return;
             arangoSession = null;
+            edits?.Reset();
             server.Hide();
             address.Password = "";
             SetCollections([]);
@@ -516,6 +530,7 @@ public sealed partial class MainWindow
         collections.SelectionChanged += async (_, _) =>
         {
             if (changing) return;
+            edits?.Reset();
             if (collections.SelectedItem is not null && aqlMode) ShowMode(false);
             if (collections.SelectedItem is ArangoWorkspace.Collection target) await OpenCollection(target);
             else
@@ -528,6 +543,7 @@ public sealed partial class MainWindow
         {
             if (graphs.SelectedItem is ArangoWorkspace.Graph)
             {
+                edits?.Reset();
                 if (aqlMode) ShowMode(false);
                 changing = true;
                 collections.SelectedIndex = -1;
@@ -557,6 +573,18 @@ public sealed partial class MainWindow
             statusLine.Text = "Document copied.";
         };
         runArangoBrowse = async () => { if (run.IsEnabled) await Browse(0); };
+        edits = BuildDocumentEdits(new DocumentEditHost(
+            () => arangoSession,
+            () => !aqlMode && arangoSession is not null && graphs.SelectedItem is null && collections.SelectedItem is ArangoWorkspace.Collection shown ? shown.Name : null,
+            () => documents.SelectedIndex is var index && index >= 0 && index < visible.Count && visible[index].ValueKind == JsonValueKind.Object &&
+                visible[index].TryGetProperty("_key", out var key) && key.ValueKind == JsonValueKind.String ? key.GetString() : null,
+            () => arangoOperation is not null,
+            (message, seconds, operation) => Work(message, operation, seconds),
+            text => statusLine.Text = text,
+            () => Browse(page),
+            () => activeEngineConnections.TryGetValue("arango", out var active) && active.Production,
+            UpdateControls));
+        editSlot.Content = edits.View;
 
         // ---- Sidebar and tabs ----
         engineExplorers[ArangoRoute] = EngineExplorer(null, Row(refresh, loadGraphs), SidebarGroup("Collections", first: true), SidebarList(collections), SidebarGroup("Graphs"), SidebarList(graphs));

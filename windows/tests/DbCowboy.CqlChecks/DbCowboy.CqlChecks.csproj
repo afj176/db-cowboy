@@ -19,5 +19,9 @@
     <Compile Include="../../src/DbCowboy/SearchHits.cs" Link="SearchHits.cs" />
     <Compile Include="../../src/DbCowboy/Figures.cs" Link="Figures.cs" />
     <Compile Include="../../src/DbCowboy/EngineAddress.cs" Link="EngineAddress.cs" />
+    <Compile Include="../../src/DbCowboy/EngineChanges.cs" Link="EngineChanges.cs" />
+    <Compile Include="../../src/DbCowboy/EngineChangesStepwise.cs" Link="EngineChangesStepwise.cs" />
+    <Compile Include="../../src/DbCowboy/CqlEdits.cs" Link="CqlEdits.cs" />
+    <Compile Include="../../src/DbCowboy/CqlWorkspace.Edits.cs" Link="CqlWorkspace.Edits.cs" />
   </ItemGroup>
 </Project>

@@ -1,5 +1,6 @@
 module CMongo [system] {
     header "shim.h"
+    header "documents.h"
     link "mongoc-1.0"
     link "bson-1.0"
     export *

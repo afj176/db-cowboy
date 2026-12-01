@@ -161,6 +161,7 @@ public sealed partial class MainWindow
             else commandPreview.Text = "";
             // The full read-only command preview, including the paging reads, is the hint's tooltip.
             ToolTipService.SetToolTip(commandHint, commandPreview.Text.Length > 0 ? commandPreview.Text : null);
+            redisEdits?.Refresh();
         }
 
         void ClearInspection()
@@ -287,7 +288,13 @@ public sealed partial class MainWindow
             return redisSession is not null && !ReferenceEquals(before, redisSession);
         }, RedisWorkspace.SplitPassword, () => redisSession?.Target.Identity);
         connectRedis.Click += async (_, _) => await ConnectRedis();
-        Task ConnectRedis() => Work("Opening Redis…", async token =>
+        async Task ConnectRedis()
+        {
+            // Staged edits belong to this connection: they are applied or discarded before it changes.
+            if (redisEdits is not null && await redisEdits.BlocksSwitch()) return;
+            await OpenRedis();
+        }
+        Task OpenRedis() => Work("Opening Redis…", async token =>
         {
             var full = address.Password.Trim();
             var next = await RedisWorkspace.Connect(full, token);
@@ -303,6 +310,7 @@ public sealed partial class MainWindow
                 keyStarts = ["0"];
                 identity.Text = next.Target.Identity;
                 address.Password = "";
+                redisEdits?.Reset();
                 ShowKeys(page);
                 saved.Connected(full);
                 RefreshShell();
@@ -312,8 +320,10 @@ public sealed partial class MainWindow
                 if (!ReferenceEquals(redisSession, next)) next.Dispose();
             }
         });
-        disconnectRedis.Click += (_, _) =>
+        disconnectRedis.Click += async (_, _) =>
         {
+            if (redisEdits is not null && await redisEdits.BlocksSwitch()) return;
+            redisEdits?.Reset();
             hidePanes?.Invoke();
             redisSession?.Dispose();
             redisSession = null;
@@ -364,6 +374,8 @@ public sealed partial class MainWindow
             if (changedList) return;
             // A chosen key shows in the inspector, so the Server or Memory view steps aside.
             if (keyList.SelectedItem is not null) hidePanes?.Invoke();
+            // Edits are off whenever another key is chosen; a batch staged on another key stays for review.
+            redisEdits?.Reset();
             ClearInspection();
             fieldPattern.Text = "*";
             UpdateControls();
@@ -512,7 +524,16 @@ public sealed partial class MainWindow
         var hintRow = Row(server.Open, memory.Open, modules.Open, search.Open, commandHint);
         Grid.SetColumn(hintRow, 1); viewRow.Children.Add(hintRow);
         details.Visibility = Visibility.Collapsed;
-        var page = EnginePage(strip, header.Root, viewRow, extras.Buttons, notice, extras.Root);
+        // Reviewed typed edits on the selected key (README, Redis). The console stays read-only.
+        redisEdits = new RedisEditBar(this, new RedisEditHost(
+            () => redisSession, SelectedKey, () => inspectedType, SelectedEntry, () => lastTtl,
+            () => redisOperation is not null,
+            (message, action, seconds) => Work(message, action, seconds),
+            text => notice.Text = text,
+            async rescan => { if (rescan) await Search(RedisPageMove.First); else await Inspect(RedisPageMove.First); },
+            () => activeEngineConnections.TryGetValue("redis", out var active) && active.Production,
+            UpdateControls));
+        var page = EnginePage(strip, header.Root, viewRow, redisEdits.View, extras.Buttons, notice, extras.Root);
         RenderRedisInspector();
         UpdateControls();
         return page;

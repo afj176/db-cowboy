@@ -8,6 +8,7 @@
 #include "insight_window.hpp"
 #include "search_window.hpp"
 #include "redis_windows.hpp"
+#include "redis_edits_view.hpp"
 
 #include <gtk/gtk.h>
 
@@ -42,6 +43,9 @@ class RedisView : public EnginePage {
     std::string activeKeyPattern, activeFieldPattern;
     bool replacingKeys = false;
     GtkListBox* selectedKeyGroup{};
+    // Reviewed edits (README, Redis); followUp is said after the next scan or read, as "Committed 3 changes".
+    std::unique_ptr<RedisEditBar> edits;
+    std::string followUp;
 
     static GtkWidget* label(std::string_view text = {}) {
         auto result = gtk_label_new(std::string(text).c_str());
@@ -128,6 +132,36 @@ class RedisView : public EnginePage {
                 preview += "\nNext entries\n" + RedisWorkspace::hashCommandPreview(key, pattern, inspection.cursor);
             set(commandText, preview);
         } else set(commandText, "");
+        if (edits) edits->refresh();
+    }
+
+    const RedisWorkspace::Entry* selectedEntry() const { return entries ? entryFor(gtk_list_box_get_selected_row(GTK_LIST_BOX(entries))) : nullptr; }
+
+    void sayFollowUp() {
+        if (followUp.empty()) return;
+        set(notice, followUp);
+        followUp.clear();
+    }
+
+    bool productionConnection() const {
+        if (!saved || !connectionLibrary() || saved->activeConnection().empty()) return false;
+        const auto item = connectionLibrary()->find(saved->activeConnection());
+        return item && item->production;
+    }
+
+    // After a commit, once the apply's operation has finished: read the keys or the key again, then say the message.
+    void reloadAfterEdits(bool rescan, const std::string& message) {
+        struct Reload { RedisView* view; bool rescan; std::string message; };
+        g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, +[](gpointer data) -> gboolean {
+            auto reload = static_cast<Reload*>(data);
+            auto view = reload->view;
+            if (view->operation) return G_SOURCE_CONTINUE;
+            view->followUp = reload->message;
+            if (reload->rescan) view->scanKeys(PageMove::first);
+            else if (view->selectedKey() >= 0) view->inspectKey(PageMove::first);
+            else view->sayFollowUp();
+            return G_SOURCE_REMOVE;
+        }, new Reload{this, rescan, message}, +[](gpointer data) { delete static_cast<Reload*>(data); });
     }
 
     void run(const char* progress, std::function<void(GCancellable*)> work, std::function<void()> show) {
@@ -208,6 +242,7 @@ class RedisView : public EnginePage {
         if (list != selectedKeyGroup) return;
         if (!row) selectedKeyGroup = nullptr;
         clearInspection();
+        if (edits) edits->keyChanged();
         gtk_editable_set_text(GTK_EDITABLE(fieldPattern), "*");
         controls();
         if (row) inspectKey(PageMove::first);
@@ -288,6 +323,7 @@ class RedisView : public EnginePage {
 
     void open() {
         struct Connection { std::shared_ptr<const RedisWorkspace> session; RedisWorkspace::KeyPage page; };
+        if (edits && edits->pending()) { set(notice, RedisEditBar::switchBlocked); return; }
         auto result = std::make_shared<Connection>();
         auto endpoint = text(address), pattern = text(keyPattern);
         run("Opening Redis…", [result, endpoint, pattern](GCancellable* cancel) {
@@ -298,6 +334,7 @@ class RedisView : public EnginePage {
             gtk_editable_set_text(GTK_EDITABLE(address), "");
             set(identity, session->identity());
             activeKeyPattern = pattern;
+            if (edits) edits->connectionChanged();
             showKeys(std::move(result->page));
             announceConnected(endpoint, session->identity());
         });
@@ -329,6 +366,7 @@ class RedisView : public EnginePage {
         }, [this, result, pattern, starts = *starts] {
             activeKeyPattern = pattern;
             showKeys(std::move(*result), starts);
+            sayFollowUp();
         });
     }
 
@@ -353,6 +391,7 @@ class RedisView : public EnginePage {
             set(notice, std::to_string(inspection.entries.size()) + " entries displayed" +
                 (inspection.cursor != "0" ? " · More entries available" : "") +
                 (inspection.limited ? " · Preview limited" : ""));
+            sayFollowUp();
         });
     }
 
@@ -493,6 +532,11 @@ public:
         const auto list = GTK_LIST_BOX(gtk_expander_get_child(GTK_EXPANDER(group)));
         gtk_list_box_select_row(list, gtk_list_box_get_row_at_index(list, 0));
         if (!wait() || inspection.type != "hash" || inspection.entries.size() != 4) return false;
+        // Reviewed edits only flip on and off here: nothing is staged or applied.
+        if (!edits || !edits->verifyToggle(wait, "shipment:2048", [this] { return std::string(gtk_label_get_text(GTK_LABEL(notice))); })) {
+            g_printerr("Redis edits toggle regression.\n");
+            return false;
+        }
         gtk_editable_set_text(GTK_EDITABLE(fieldPattern), "dest*");
         if (!gtk_widget_get_visible(previousFields)) return false;
         gtk_editable_set_text(GTK_EDITABLE(fieldPattern), "");
@@ -558,7 +602,9 @@ public:
         connect = button(connection, "Connect", G_CALLBACK(+[](RedisView* view) { view->open(); }));
         gtk_widget_add_css_class(connect, "suggested-action");
         disconnect = button(connection, "Disconnect", G_CALLBACK(+[](RedisView* view) {
+            if (view->edits && view->edits->pending()) { set(view->notice, RedisEditBar::switchBlocked); return; }
             view->session.reset();
+            if (view->edits) view->edits->connectionChanged();
             gtk_editable_set_text(GTK_EDITABLE(view->address), "");
             view->showKeys({{}, "0", false});
             set(view->identity, "Disconnected");
@@ -697,6 +743,27 @@ public:
         // Content: Fields / Key details / TTL as a segmented control, then the selected view.
         auto root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
         gtk_widget_add_css_class(root, "engine-content");
+        // Reviewed edits: the toggle, the edit buttons for the selected key and the pending line (README, Redis).
+        RedisEditBar::Host editHost;
+        editHost.window = window;
+        editHost.work = [this](const char* caption, std::function<void(GCancellable*)> background, std::function<void()> done) {
+            run(caption, std::move(background), std::move(done));
+        };
+        editHost.idle = [this] { return !operation && session != nullptr; };
+        editHost.say = [this](const std::string& message) { set(notice, message); };
+        editHost.session = [this] { return session; };
+        editHost.connection = [this] { return session ? "Redis · " + session->identity() : std::string(); };
+        editHost.production = [this] { return productionConnection(); };
+        editHost.key = [this]() -> std::optional<std::string> {
+            const auto index = selectedKey();
+            if (index < 0 || static_cast<size_t>(index) >= page.keys.size()) return std::nullopt;
+            return page.keys[static_cast<size_t>(index)];
+        };
+        editHost.type = [this] { return selectedKey() >= 0 ? inspection.type : std::string(); };
+        editHost.entry = [this] { return selectedEntry(); };
+        editHost.reload = [this](bool rescan, const std::string& message) { reloadAfterEdits(rescan, message); };
+        edits = std::make_unique<RedisEditBar>(std::move(editHost));
+        gtk_box_append(GTK_BOX(root), edits->widget());
         emptyState = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
         gtk_widget_add_css_class(emptyState, "empty-state");
         gtk_widget_set_valign(emptyState, GTK_ALIGN_CENTER);
@@ -804,7 +871,9 @@ public:
         gtk_widget_set_visible(valuePreview, false);
         gtk_box_append(GTK_BOX(preview), valuePreview);
         g_signal_connect(entries, "row-selected", G_CALLBACK(+[](GtkListBox*, GtkListBoxRow* row, gpointer data) {
-            static_cast<RedisView*>(data)->showValuePreview(row);
+            const auto view = static_cast<RedisView*>(data);
+            view->showValuePreview(row);
+            if (view->edits) view->edits->refresh();
         }), this);
         entriesPage = gtk_stack_add_titled(GTK_STACK(inspectorStack), preview, "entries", "Entries");
         auto metadata = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);

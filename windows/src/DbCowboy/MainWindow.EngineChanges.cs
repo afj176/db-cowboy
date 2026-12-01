@@ -170,7 +170,9 @@ public sealed partial class MainWindow
             if (!await RowDialog(editor, edits, "Insert into " + edits.Table, fields, "Stage insert")) return;
             var values = fields.Where(f => f.Assigned).ToDictionary(f => f.Column.Name, f => f.Assignment);
             if (await Invalid(editor, edits, values)) return;
-            if (Batch.Add(new EngineChange(EngineChangeKind.Insert, edits, values, [])) is { } refused) { await window.Notice("Change not staged", refused); return; }
+            var change = new EngineChange(EngineChangeKind.Insert, edits, values, []);
+            if (editor is IEngineStepwiseEditor stepwise && stepwise.CheckChange(change) is { } whole) { await window.Notice("Change not staged", whole); return; }
+            if (Batch.Add(change) is { } refused) { await window.Notice("Change not staged", refused); return; }
             Staged();
         }
 
@@ -232,12 +234,24 @@ public sealed partial class MainWindow
             var batch = Batch.Changes.ToArray();
             string? failure = null;
             bool applied = false;
+            // A stepwise engine (Cassandra, ScyllaDB) may stop part way: what it wrote leaves the batch, the rest stays.
+            EnginePartialApplyException? partial = null;
             await host.Work($"Applying {batch.Length:N0} {(batch.Length == 1 ? "change" : "changes")}…", 180, async token =>
             {
                 try { await editor.ApplyChanges(batch, token); applied = true; }
+                catch (EnginePartialApplyException error) { partial = error; failure = error.Message; }
                 catch (OperationCanceledException) { failure = "Apply cancelled; the entire batch was rolled back. The staged changes are kept."; }
                 catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException) { failure = error.Message; }
             });
+            if (partial is not null)
+            {
+                foreach (var written in batch.Take(partial.Applied)) Batch.Remove(written);
+                Changed();
+                if (partial.Applied > 0) { await host.Reload(); Changed(); }
+                host.Say(partial.Message);
+                await window.Notice("Changes not applied", partial.Message + "\n\nFix or remove the unapplied changes and apply again, or discard them.");
+                return;
+            }
             if (!applied)
             {
                 failure ??= "The batch was not applied; the entire batch was rolled back.";
@@ -260,7 +274,8 @@ public sealed partial class MainWindow
             var casting = editor.EngineName == "SQLite"
                 ? "SQLite stores each value using its column's affinity"
                 : $"Values are cast to each column's type by {editor.EngineName}";
-            panel.Children.Add(Muted($"This stages the change locally. Nothing is written until you review and apply. {casting}; omitted insert fields use their database defaults.", 13));
+            var valueNote = editor is IEngineStepwiseEditor stepwise ? stepwise.ValueNote : $"{casting}; omitted insert fields use their database defaults.";
+            panel.Children.Add(Muted($"This stages the change locally. Nothing is written until you review and apply. {valueNote}", 13));
             if (edits.GeneratedColumns.Any())
                 panel.Children.Add(Muted($"{Names(edits.GeneratedColumns)} {(edits.GeneratedColumns.Count() == 1 ? "is a generated column" : "are generated columns")} and can't be assigned.", 13));
             foreach (var field in fields) panel.Children.Add(field.View);
@@ -332,7 +347,7 @@ public sealed partial class MainWindow
             {
                 var change = (changes.SelectedItem as ReviewEntry)?.Change;
                 title.Text = change is null ? "" : $"{change.Kind} · {change.Table.Table}";
-                values.Text = change?.ReviewValues(editor.EngineName) ?? "";
+                values.Text = change is null ? "" : editor is IEngineStepwiseEditor stepwise ? stepwise.ReviewValues(change) : change.ReviewValues(editor.EngineName);
                 try { statement.Text = change is null ? "" : string.Join("\n\n", editor.Plan(change).Select(s => s.Review())); }
                 catch (InvalidOperationException error) { statement.Text = error.Message; }
                 statementHeading.Visibility = change is null ? Visibility.Collapsed : Visibility.Visible;
@@ -344,7 +359,7 @@ public sealed partial class MainWindow
                 count.Text = entries.Count == 0 ? "No staged changes remain" : $"{entries.Count:N0} staged {(entries.Count == 1 ? "change" : "changes")}";
                 bool canApply = entries.Count > 0 && Toggle.IsChecked == true;
                 guidance.Text = entries.Count == 0 ? ""
-                    : canApply ? $"{editor.EngineName} applies the remaining changes in one transaction. A conflict rolls back the batch."
+                    : canApply ? (editor as IEngineStepwiseEditor)?.ApplyGuidance ?? $"{editor.EngineName} applies the remaining changes in one transaction. A conflict rolls back the batch."
                     : "You can inspect or remove staged changes. Close this review and enable row edits to apply them.";
                 dialog.PrimaryButtonText = canApply ? $"Apply {entries.Count:N0} {(entries.Count == 1 ? "change" : "changes")}" : "";
                 dialog.IsPrimaryButtonEnabled = canApply;

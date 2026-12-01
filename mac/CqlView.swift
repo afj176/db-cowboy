@@ -24,6 +24,12 @@ struct CqlView: View {
     @Binding private var previousStarts: [Data?]
     @Binding private var status: String
     @Binding private var operation: Task<Void, Never>?
+    /// Staged row edits (README, Cassandra and ScyllaDB row edits): the toggle and batch, and the open table's columns and key.
+    @Binding private var edits: EngineChanges.Session
+    @Binding private var editTable: EngineChanges.Table?
+    @State private var selectedRows: Set<Int> = []
+    @State private var editorRequest: EngineRowEditorRequest?
+    @State private var reviewing = false
 
     struct WorkspaceState {
         var session: CqlWorkspace?
@@ -39,6 +45,8 @@ struct CqlView: View {
         var previousStarts: [Data?] = []
         var status = "Enter a CQL connection URI, including its keyspace."
         var operation: Task<Void, Never>?
+        var edits = EngineChanges.Session()
+        var editTable: EngineChanges.Table?
     }
 
     init(state: Binding<WorkspaceState>, startup: EngineStartupProbe? = nil) {
@@ -57,6 +65,8 @@ struct CqlView: View {
         _previousStarts = state.previousStarts
         _status = state.status
         _operation = state.operation
+        _edits = state.edits
+        _editTable = state.editTable
     }
 
     var body: some View {
@@ -72,11 +82,19 @@ struct CqlView: View {
             if let session, let table = selectedTable { inspector(table, session: session) }
         }
         .frame(minWidth: 810, minHeight: 560)
+            .sheet(item: $editorRequest) { request in
+                EngineRowEditor(request: request, engine: productName, note: CqlEdits.valueNote, omitsOptional: true, stage: stageEdit)
+            }
+            .sheet(isPresented: $reviewing) { reviewSheet }
             .onDisappear { operation?.cancel() }
             .task { @MainActor in
                 if let startup { await startup.run { try await verifyStartup(startup) } }
             }
             .onChange(of: selection) { _ in
+                // Row edits are off whenever a table opens; a batch staged on another table stays for review.
+                edits.enabled = false
+                editTable = nil
+                selectedRows = []
                 if activeMode != .query && !activeSource.isEmpty {
                     resetResults()
                     status = "Choose Rows or Structure."
@@ -121,6 +139,8 @@ struct CqlView: View {
 
     private func disconnect() {
         session = nil
+        edits.reset()
+        editTable = nil
         address = ""
         editingConnection = false
         tables = []
@@ -248,7 +268,7 @@ struct CqlView: View {
                                   title: "Run the query with tracing and show each step on a timeline", subtitle: "How the query travelled",
                                   load: { [session, query] in CqlTrace.report(try await Task.detached { try session.trace(query) }.value) })
                 }
-                EngineReadOnlyPill(engine: .cql)
+                EngineReadOnlyPill(engine: .cql, rowEdits: edits.enabled, editingNote: CqlEdits.editingNote)
             }
             TrailViewBar {
                 if selection != nil {
@@ -296,7 +316,8 @@ struct CqlView: View {
                                    catalog: tables.map { .init(label: $0.name, insertion: $0.name, kind: "Table") })
                 }
                 if !activeSource.isEmpty { TrailCaps(resultTitle) }
-                SqlResultTable(output: result.rows, options: $gridOptions)
+                if selection != nil && (currentMode == .rows || !edits.isEmpty) { editsBar(session) }
+                SqlResultTable(output: result.rows, options: $gridOptions, selection: $selectedRows)
                     .padding(8)
                     .trailPanel()
             }
@@ -322,6 +343,8 @@ struct CqlView: View {
             return (workspace, try workspace.discover())
         } show: { opened in
             session = opened.0
+            edits.reset()
+            editTable = nil
             EngineConnectionLibrary.shared.recordConnected(.cql, address: source)
             address = ""
             editingConnection = false
@@ -331,6 +354,7 @@ struct CqlView: View {
         }
     }
     private func resetResults() {
+        selectedRows = []
         activeSource = ""
         result = CqlWorkspace.Page()
         page = 0
@@ -433,6 +457,22 @@ struct CqlView: View {
               index[0] == "shipment_note_idx", index[2].contains("target: note") else {
             throw EngineStartupProbe.Failure("The CQL index inspector did not replace the query with index metadata.")
         }
+
+        // Row edits: off on the open table, on and off again without staging anything (README, Cassandra row edits).
+        fetch(session, .rows)
+        await operation?.value
+        guard showingTableRows, !edits.enabled, !canInsertRow, !result.rows.rows.isEmpty, result.rows.rowKeys.count == result.rows.rows.count else {
+            throw EngineStartupProbe.Failure("The CQL table opened with row edits on, or without its row keys.")
+        }
+        setRowEdits(true, session: session)
+        await operation?.value
+        guard edits.enabled, canInsertRow, status.hasPrefix("Row edits on for shipments") else {
+            throw EngineStartupProbe.Failure("Turning on CQL row edits did not read the table's columns and key.")
+        }
+        setRowEdits(false, session: session)
+        guard !edits.enabled, !canInsertRow, edits.isEmpty else {
+            throw EngineStartupProbe.Failure("CQL row edits did not turn off.")
+        }
     }
 
     private var resultTitle: String {
@@ -498,7 +538,8 @@ struct CqlView: View {
         }
     }
 
-    private func work<T: Sendable>(_ message: String, run: @escaping @Sendable () throws -> T, show: @escaping (T) -> Void) {
+    /// always: show runs even when the operation was cancelled (an apply says what it wrote before it stopped).
+    private func work<T: Sendable>(_ message: String, run: @escaping @Sendable () throws -> T, always: Bool = false, show: @escaping (T) -> Void) {
         guard operation == nil else { return }
         status = message
         operation = Task { @MainActor in
@@ -506,11 +547,156 @@ struct CqlView: View {
             let worker = Task.detached(priority: .userInitiated, operation: run)
             do {
                 let result = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
-                try Task.checkCancellation()
+                if !always { try Task.checkCancellation() }
                 show(result)
             } catch {
                 status = Task.isCancelled || error is CancellationError ? "CQL request cancelled." : error.localizedDescription
             }
+        }
+    }
+}
+
+// MARK: Row edits (README, Cassandra and ScyllaDB row edits)
+
+extension CqlView {
+    /// The open table's columns and key, once read for row edits.
+    private var currentEditTable: EngineChanges.Table? {
+        guard let editTable, editTable.name == selection else { return nil }
+        return editTable
+    }
+
+    /// The grid shows the open table's rows (not a query, its structure or its indexes).
+    private var showingTableRows: Bool { activeMode == .rows && !activeSource.isEmpty && activeSource == selection }
+    private var pageHasKeys: Bool { showingTableRows && !result.rows.rows.isEmpty && result.rows.rowKeys.count == result.rows.rows.count }
+    private var canInsertRow: Bool { edits.enabled && showingTableRows && currentEditTable?.canInsert == true }
+    private var canEditRow: Bool { edits.enabled && currentEditTable?.canChangeRows == true && pageHasKeys && selectedRows.count == 1 }
+    private var canDeleteRows: Bool { edits.enabled && currentEditTable?.canChangeRows == true && pageHasKeys && !selectedRows.isEmpty }
+
+    /// Why a staging button is off, in plain words.
+    private var editNote: String? {
+        guard edits.enabled else { return showingTableRows ? "Turn on Enable row edits to stage inserts, edits and deletes." : nil }
+        guard showingTableRows else { return "Open the table's rows to stage more changes." }
+        guard let table = currentEditTable else { return "Reading the table's columns and key…" }
+        if let reason = table.readOnly { return reason }
+        if let reason = table.keyNote { return reason }
+        if !result.rows.rows.isEmpty && !pageHasKeys { return "This page was read without row keys. Reload it to edit or delete rows." }
+        if selectedRows.isEmpty { return "Select a row to edit it, or rows to delete them. \(table.keyLabel) finds each row." }
+        if selectedRows.count > 1 { return "Select one row to edit it." }
+        return nil
+    }
+
+    private func editsBar(_ session: CqlWorkspace) -> some View {
+        EngineChangesBar(enabled: Binding(get: { edits.enabled }, set: { setRowEdits($0, session: session) }),
+                         summary: edits.summary, note: editNote, pending: edits.changes.count,
+                         canInsert: canInsertRow, canEdit: canEditRow, canDelete: canDeleteRows, busy: operation != nil,
+                         insert: beginInsert, edit: { beginEdit(session) }, delete: { beginDelete(session) },
+                         discard: {
+                             edits.discard()
+                             status = "Changes discarded"
+                         },
+                         review: { reviewing = true })
+    }
+
+    private func setRowEdits(_ on: Bool, session: CqlWorkspace) {
+        edits.enabled = on
+        guard on, let name = selection else { return }
+        if let table = currentEditTable {
+            status = EngineChanges.enabledStatus(table)
+            return
+        }
+        work("Reading the table's columns and key…", run: { try session.editTable(name) }) { table in
+            editTable = table
+            status = EngineChanges.enabledStatus(table)
+        }
+    }
+
+    private func beginInsert() {
+        guard canInsertRow, let table = currentEditTable else { return }
+        editorRequest = EngineRowEditorRequest(table: table, kind: .insert)
+    }
+
+    private func beginEdit(_ session: CqlWorkspace) {
+        guard canEditRow, let table = currentEditTable, let row = selectedRows.first, result.rows.rowKeys.indices.contains(row) else { return }
+        let key = result.rows.rowKeys[row]
+        work("Reading the row…", run: { try session.originalRow(table, key: key) }) { found in
+            if edits.isPending(table: table.name, key: found.key) {
+                status = "This row already has a pending change."
+                return
+            }
+            editorRequest = EngineRowEditorRequest(table: table, kind: .update, original: found.fields, key: found.key)
+            status = "Review the column values before staging."
+        }
+    }
+
+    private func beginDelete(_ session: CqlWorkspace) {
+        guard canDeleteRows, let table = currentEditTable else { return }
+        let keys = selectedRows.sorted().filter { result.rows.rowKeys.indices.contains($0) }.map { result.rows.rowKeys[$0] }
+        work("Reading the rows…", run: { try keys.map { try session.originalRow(table, key: $0) } }) { rows in
+            var staged = 0, skipped = 0
+            var problem: String?
+            for row in rows {
+                if edits.isPending(table: table.name, key: row.key) {
+                    skipped += 1
+                    continue
+                }
+                do {
+                    try edits.stage(EngineChanges.Change(table: table.name, kind: .delete, original: row.fields, key: row.key), in: table)
+                    staged += 1
+                } catch {
+                    problem = error.localizedDescription
+                    break
+                }
+            }
+            selectedRows = []
+            let skippedNote = skipped == 0 ? "" : " · \(skipped) already had pending changes"
+            status = problem ?? ((staged == 1 ? "One deletion staged for review" : "\(staged) deletions staged for review") + skippedNote)
+        }
+    }
+
+    private func stageEdit(_ change: EngineChanges.Change) -> String? {
+        guard let table = currentEditTable, table.name == change.table else { return "The table changed. Close this and open it again." }
+        if let session, let problem = session.checkChange(change, table: table) { return problem }
+        do { try edits.stage(change, in: table) } catch { return error.localizedDescription }
+        status = "Changes staged locally · review and apply to commit"
+        return nil
+    }
+
+    @ViewBuilder private var reviewSheet: some View {
+        if let session {
+            EngineChangeReview(session: $edits, connection: session.identity, production: EngineConnectionLibrary.shared.isProduction(.cql),
+                               engine: productName, statements: { try session.statements($0, table: $1) },
+                               apply: { applyEdits(session) }, guidance: CqlEdits.guidance(productName),
+                               describeValues: { session.reviewValues($0, table: $1) },
+                               describeOriginal: { session.reviewOriginal($0, table: $1) })
+        }
+    }
+
+    /// Applies the batch change by change; the changes it wrote leave the batch, the rest stay staged, and the rows are read again.
+    private func applyEdits(_ session: CqlWorkspace) {
+        let batch = edits
+        if let note = batch.applyNote {
+            status = note
+            return
+        }
+        let changes = batch.changes
+        let reread: String? = showingTableRows ? selection : nil
+        work("Applying \(changes.count) changes…", run: { () -> (CqlEdits.Outcome, CqlWorkspace.Page?) in
+            let outcome = session.apply(changes)
+            guard outcome.applied > 0, let reread else { return (outcome, nil) }
+            return (outcome, try? session.read(.rows, source: reread))
+        }, always: true) { done in
+            let outcome = done.0
+            for change in changes.prefix(outcome.applied) { edits.remove(change.id) }
+            selectedRows = []
+            if let reread, let reloaded = done.1 {
+                result = reloaded
+                activeMode = .rows
+                activeSource = reread
+                page = 1
+                pageStart = nil
+                previousStarts.removeAll()
+            }
+            status = outcome.failure ?? EngineChanges.Session.committed(outcome.applied)
         }
     }
 }

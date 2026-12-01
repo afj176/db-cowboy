@@ -31,4 +31,11 @@ struct QueryResult: Sendable { let presentationID = UUID(); var columns: [String
       guard !stopped.watching, stopped.report.facts.contains(where: { $0.name == "Status" && $0.value == "Stopped" }) else { throw DatabaseError(message: "Stop did not stop.") }
       print("mac MongoDB change stream checks passed")
     }
+    // Reviewed document edits (DBCOWBOY_TEST_EDITS=1): on the standalone server (one by one, the reader refused) and on
+    // Atlas local (one transaction).
+    let environment = ProcessInfo.processInfo.environment
+    if environment["DBCOWBOY_TEST_EDITS"] == "1", let uri = environment["DBCOWBOY_TEST_MONGO_URI"] {
+      print(try await MongoEditChecks.run(uri, refusal: true))
+      if let atlas = environment["DBCOWBOY_MONGO_SEARCH_URI"], !atlas.isEmpty { print(try await MongoEditChecks.run(atlas, refusal: false)) }
+    }
   } catch { print("FAILED: \(error.localizedDescription)"); exit(1) } } }
