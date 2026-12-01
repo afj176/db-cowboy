@@ -70,7 +70,14 @@ struct CqlWorkspace: Sendable {
     }
 
     private static func wait(_ pending: OpaquePointer, statement: Bool = false) throws {
-        while cass_future_wait_timed(pending, 50_000) == cass_false { try Task.checkCancellation() }
+        while cass_future_wait_timed(pending, 50_000) == cass_false {
+            if Task.isCancelled {
+                // Freeing a session while its connect or request is still in flight can block for good inside the driver,
+                // so a cancelled read lets the call finish first; the connect and request timeouts (5 s, 10 s) bound it.
+                cass_future_wait(pending)
+                break
+            }
+        }
         try Task.checkCancellation()
         let code = cass_future_error_code(pending)
         if statement, code == CASS_ERROR_SERVER_INVALID_QUERY || code == CASS_ERROR_SERVER_SYNTAX_ERROR || code == CASS_ERROR_SERVER_UNAVAILABLE {

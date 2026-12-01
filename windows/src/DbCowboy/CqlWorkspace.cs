@@ -73,7 +73,7 @@ internal sealed class CqlWorkspace
             builder.WithSSL(new SSLOptions(SslProtocols.Tls12 | SslProtocols.Tls13, true,
                 (_, _, _, error) => error == SslPolicyErrors.None).SetHostNameResolver(_ => endpoint.Host));
         using var cluster = builder.Build();
-        using var session = await cluster.ConnectAsync().WaitAsync(token).ConfigureAwait(false);
+        using var session = await cluster.ConnectAsync().Observed(token).ConfigureAwait(false);
         return await operation(session).ConfigureAwait(false);
     }
 
@@ -87,14 +87,14 @@ internal sealed class CqlWorkspace
     {
         var local = (await session.ExecuteAsync(new SimpleStatement(
             "SELECT cluster_name, release_version, data_center, rack, partitioner, cql_version FROM system.local WHERE key = 'local'")
-            .SetConsistencyLevel(ConsistencyLevel.LocalOne)).WaitAsync(token).ConfigureAwait(false)).FirstOrDefault();
+            .SetConsistencyLevel(ConsistencyLevel.LocalOne)).Observed(token).ConfigureAwait(false)).FirstOrDefault();
         int peers = 0;
         foreach (var table in new[] { "system.peers_v2", "system.peers" })
         {
             try
             {
                 peers = (await session.ExecuteAsync(new SimpleStatement($"SELECT peer FROM {table}").SetConsistencyLevel(ConsistencyLevel.LocalOne))
-                    .WaitAsync(token).ConfigureAwait(false)).Count();
+                    .Observed(token).ConfigureAwait(false)).Count();
                 break;
             }
             catch (InvalidQueryException) { }
@@ -121,7 +121,7 @@ internal sealed class CqlWorkspace
             try
             {
                 foreach (var row in (await session.ExecuteAsync(new SimpleStatement($"SELECT {columns} FROM {table}").SetConsistencyLevel(ConsistencyLevel.LocalOne))
-                    .WaitAsync(token).ConfigureAwait(false)).Take(200))
+                    .Observed(token).ConfigureAwait(false)).Take(200))
                 {
                     string Field(string name) => row.GetColumn(name) is null ? "" : Convert.ToString(row.GetValue<object>(name), System.Globalization.CultureInfo.InvariantCulture) ?? "";
                     activity.Rows.Add($"{Field("address")}:{Field("port")}", Field("username"),
@@ -517,7 +517,7 @@ internal sealed class CqlWorkspace
     }
 
     static Task<RowSet> Execute(ISession session, SimpleStatement statement, CancellationToken token, ConsistencyLevel level = ConsistencyLevel.LocalOne) =>
-        session.ExecuteAsync(statement.SetConsistencyLevel(level)).WaitAsync(token);
+        session.ExecuteAsync(statement.SetConsistencyLevel(level)).Observed(token);
 
     static Page Materialize(RowSet rows)
     {
@@ -626,5 +626,21 @@ internal sealed class CqlWorkspace
             index++;
         }
         if (!started) throw new ArgumentException(message);
+    }
+}
+
+internal static class DriverTasks
+{
+    /// <summary>
+    /// Waits for a driver task until the token is cancelled. A cancelled wait leaves the task running against a cluster
+    /// that is about to be disposed, and its later failure ("Control Connection has been disposed") would otherwise
+    /// reach the finalizer unobserved, so it is observed here.
+    /// </summary>
+    public static Task<T> Observed<T>(this Task<T> task, CancellationToken token)
+    {
+        if (!task.IsCompleted)
+            _ = task.ContinueWith(static done => _ = done.Exception, CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        return task.WaitAsync(token);
     }
 }
