@@ -38,7 +38,7 @@ swiftc -swift-version 5 -O -parse-as-library \
     "$root/mac/RedisWorkspace.swift" "$root/mac/RedisNetwork.swift" "$root/mac/RedisView.swift" \
     "$root/mac/RedisReply.swift" "$root/mac/RedisFigures.swift" "$root/mac/RedisLatency.swift" "$root/mac/RedisStreams.swift" "$root/mac/RedisPubSub.swift" "$root/mac/RedisTypes.swift" "$root/mac/RedisConsole.swift" "$root/mac/RedisCluster.swift" "$root/mac/RedisLive.swift" "$root/mac/RedisExtras.swift" "$root/mac/RedisExtrasChecks.swift" "$root/mac/RedisExtrasView.swift" \
     "$root/mac/SqlResultTable.swift" "$root/mac/SqliteWorkspace.swift" "$root/mac/SqliteView.swift" \
-    "$root/mac/MySqlWorkspace.swift" "$root/mac/MySqlView.swift" \
+    "$root/mac/MySqlWorkspace.swift" "$root/mac/MySqlExtras.swift" "$root/mac/MySqlExtrasView.swift" "$root/mac/MySqlView.swift" \
     "$root/mac/ArangoWorkspace.swift" "$root/mac/ArangoView.swift" \
     "$root/mac/CqlWorkspace.swift" "$root/mac/CqlView.swift" "$root/mac/CqlCluster.swift" "$root/mac/CqlSchema.swift" "$root/mac/CqlCells.swift" \
     "$root/mac/ExtensionWorkbench.swift" "$root/mac/ExtensionDiagnosticsView.swift" "$root/mac/SshConfiguration.swift" "$root/mac/EngineConnectionModel.swift" "$root/mac/EngineConnections.swift" "$root/mac/EngineChrome.swift" "$root/mac/NewConnection.swift" "$root/mac/DBCowboy.swift" \

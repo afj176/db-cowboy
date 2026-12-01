@@ -67,6 +67,7 @@ public sealed partial class MainWindow
         Action? hidePlugins = null, hideSearch = null;
         Func<Grid>? pluginsOver = null;
         Action? hideHealth = null;
+        MySqlExtraPanes? extraPanes = null;
 
         void ShowResult(DataTable table)
         {
@@ -74,6 +75,7 @@ public sealed partial class MainWindow
             hideHealth?.Invoke();
             hidePlugins?.Invoke();
             hideSearch?.Invoke();
+            extraPanes?.Hide();
             historySnapshot = null;
             comparisonPanel.Visibility = Visibility.Collapsed;
             versionPair.ItemsSource = null;
@@ -104,6 +106,7 @@ public sealed partial class MainWindow
             if (healthOpen is not null) healthOpen.IsEnabled = idle && connected;
             if (pluginsOpen is not null) pluginsOpen.IsEnabled = idle && connected;
             if (searchOpen is not null) searchOpen.IsEnabled = idle && connected;
+            foreach (var open in extraPanes?.Opens ?? []) open.IsEnabled = idle && connected;
             editor.IsEnabled = idle && connected;
             browse.IsEnabled = columns.IsEnabled = idle && selected;
             indexes.IsEnabled = foreignKeys.IsEnabled = idle && connected && schema.SelectedItem is MySqlWorkspace.Relation { HasTableMetadata: true };
@@ -229,6 +232,7 @@ public sealed partial class MainWindow
             if (mySqlSession is not { } current) return;
             var overview = await current.ServerStatus(token);
             token.ThrowIfCancellationRequested();
+            extraPanes?.Hide();
             server.Show(overview);
             notice.Text = $"MySQL server · {overview.Activity.Rows.Count:N0} active";
         });
@@ -249,6 +253,7 @@ public sealed partial class MainWindow
             var reading = await current.Health(token);
             token.ThrowIfCancellationRequested();
             healthReading = reading;
+            extraPanes?.Hide();
             health.Show(MySqlHealth.Report(reading));
             notice.Text = reading.PerformanceSchema ? $"{reading.Digests?.Count ?? 0:N0} statement digests read" : "performance_schema is off on this server";
         });
@@ -263,6 +268,7 @@ public sealed partial class MainWindow
             if (mySqlSession is not { } current) return;
             var reading = await current.Plugins(token);
             token.ThrowIfCancellationRequested();
+            extraPanes?.Hide();
             plugins.Show(MySqlPlugins.Report(reading));
             notice.Text = $"{reading.Plugins.Count:N0} plugins listed";
         });
@@ -297,6 +303,7 @@ public sealed partial class MainWindow
                     found = await current.SearchVector(reading, column, searchText.Text, SearchHits.DefaultLimit, token);
             }
             token.ThrowIfCancellationRequested();
+            extraPanes?.Hide();
             search.Show(MySqlSearch.Report(reading, found, ""));
             notice.Text = found is null ? $"{reading.FullTexts.Count:N0} full-text indexes · {reading.Vectors.Count:N0} vector columns" : $"{found.Hits.Count:N0} results from {found.Target}";
         });
@@ -304,7 +311,9 @@ public sealed partial class MainWindow
         search.RefreshRequested += async () => await RunSearch(!string.IsNullOrWhiteSpace(searchText.Text));
         runSearch.Click += async (_, _) => await RunSearch(true);
         searchText.KeyDown += async (_, e) => { if (e.Key == Windows.System.VirtualKey.Enter) { e.Handled = true; await RunSearch(true); } };
-        pluginsOver = search.Over;
+        // Histograms, time travel, replication, schema objects and activity (README, MySQL and MariaDB extras).
+        extraPanes = BuildMySqlExtras(search.Over(), () => mySqlSession, () => mySqlOperation is not null, Work, notice);
+        pluginsOver = () => extraPanes.Over;
         health.RefreshRequested += async () => await ReadHealth();
         health.Figure.Picked += key =>
         {
@@ -377,6 +386,7 @@ public sealed partial class MainWindow
             health.Hide();
             hidePlugins?.Invoke();
             hideSearch?.Invoke();
+            extraPanes?.Hide();
             endpoint.Password = "";
             schema.ItemsSource = null;
             editor.Text = "";
@@ -437,7 +447,7 @@ public sealed partial class MainWindow
         engineConnectionStrips[MySqlRoute] = strip;
         var views = SegmentedButtons(0, browse, columns, indexes, foreignKeys, history);
         var modeRow = CommandRow([views], [chartToggle, previous, next, copyCsv, export]);
-        var queryCard = Surface(Stack(editor.Editor, CommandRow([run, plan, digests, server.Open, health.Open, pluginsOpen!, searchOpen!, cancel], [editor.Library])), 14);
+        var queryCard = Surface(Stack(editor.Editor, CommandRow([run, plan, digests, server.Open, health.Open, pluginsOpen!, searchOpen!, .. extraPanes!.Opens, cancel], [editor.Library])), 14);
         heading.Visibility = Visibility.Collapsed;
         var layout = EnginePage(strip, header.Root, modeRow, queryCard, notice, pluginsOver!());
         Controls();

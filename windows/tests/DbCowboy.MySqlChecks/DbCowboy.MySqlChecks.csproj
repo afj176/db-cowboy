@@ -13,6 +13,8 @@
     <Compile Include="../../src/DbCowboy/MySqlHealth.cs" Link="MySqlHealth.cs" />
     <Compile Include="../../src/DbCowboy/MySqlPlugins.cs" Link="MySqlPlugins.cs" />
     <Compile Include="../../src/DbCowboy/MySqlSearch.cs" Link="MySqlSearch.cs" />
+    <Compile Include="../../src/DbCowboy/MySqlExtras.cs" Link="MySqlExtras.cs" />
+    <Compile Include="../../src/DbCowboy/MySqlWorkspace.Extras.cs" Link="MySqlWorkspace.Extras.cs" />
     <Compile Include="../../src/DbCowboy/SearchHits.cs" Link="SearchHits.cs" />
     <Compile Include="../../src/DbCowboy/Figures.cs" Link="Figures.cs" />
     <Compile Include="../../src/DbCowboy/PlanSteps.cs" Link="PlanSteps.cs" />

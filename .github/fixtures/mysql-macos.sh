@@ -49,15 +49,19 @@ check_server() {
   "$prefix/bin/$client" --no-defaults --protocol=socket --socket="$socket" -uroot <"$root/.github/fixtures/mysql.sql"
   # The FULLTEXT search fixture; Homebrew's MariaDB 11.4 has no vectors, so the check expects the note about 11.7.
   "$prefix/bin/$client" --no-defaults --protocol=socket --socket="$socket" -uroot <"$root/.github/fixtures/mysql-search.sql"
+  # The extras fixture (histograms, routines, a trigger, an event, an ignored index, generated and JSON columns).
+  "$prefix/bin/$client" --no-defaults --protocol=socket --socket="$socket" -uroot <"$root/.github/fixtures/mysql-extras.sql"
   local reader="$scheme://cowboy_reader:cowboy-mysql-fixture@127.0.0.1:$port/cowboy_fixture"
   if [[ "$scheme" == mysql ]]; then
     "$prefix/bin/$client" --no-defaults --protocol=socket --socket="$socket" -uroot <"$root/.github/fixtures/mysql-digests.sql"
     local digest_reader="mysql://cowboy_digest_reader:cowboy-mysql-fixture@127.0.0.1:$port/cowboy_fixture"
-    DBCOWBOY_TEST_MYSQL_URI="$reader" DBCOWBOY_TEST_MYSQL_DIGEST_URI="$digest_reader" "$app" --check-mysql
+    DBCOWBOY_TEST_MYSQL_URI="$reader" DBCOWBOY_TEST_MYSQL_DIGEST_URI="$digest_reader" DBCOWBOY_TEST_MYSQL_EXTRAS=1 "$app" --check-mysql
     check_startup "$digest_reader"
   else
     "$prefix/bin/$client" --no-defaults --protocol=socket --socket="$socket" -uroot <"$root/.github/fixtures/mariadb-history.sql"
-    DBCOWBOY_TEST_MYSQL_URI="$reader" DBCOWBOY_TEST_MYSQL_DIGEST_DISABLED=1 DBCOWBOY_TEST_MARIADB_HISTORY=1 \
+    # A sequence and a system-versioned table with history at fixed moments, for the MariaDB extras.
+    "$prefix/bin/$client" --no-defaults --protocol=socket --socket="$socket" -uroot <"$root/.github/fixtures/mariadb-extras.sql"
+    DBCOWBOY_TEST_MYSQL_URI="$reader" DBCOWBOY_TEST_MYSQL_DIGEST_DISABLED=1 DBCOWBOY_TEST_MARIADB_HISTORY=1 DBCOWBOY_TEST_MYSQL_EXTRAS=1 \
       DBCOWBOY_TEST_MARIADB_HISTORY_LIMITED_URI="mariadb://cowboy_history_limited:cowboy-mysql-fixture@127.0.0.1:$port/cowboy_history_visibility" \
       "$app" --check-mysql
     check_startup "$reader"

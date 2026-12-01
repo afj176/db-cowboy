@@ -181,7 +181,9 @@ int runMySqlCheck() {
             auto hasFact = [](const ServerOverview& overview, const char* name) { return std::ranges::any_of(overview.facts, [&](const auto& fact) { return fact.name == name && !fact.value.empty(); }); };
             const auto status = mysql.serverStatus(nullptr);
             require(hasFact(status, "Version") && hasFact(status, "Connections") && !status.activity.rows.empty() &&
-                std::ranges::find(status.activity.columns, "Statement") != status.activity.columns.end(), "MySQL or MariaDB server status failed.");
+                std::ranges::find(status.activity.columns, "Statement") != status.activity.columns.end() &&
+                std::ranges::none_of(status.activity.rows, [](const auto& row) { return row[4] == "Sleep" || row[4] == "Daemon"; }) &&
+                status.note.find("Activity lists every connection") != std::string::npos, "MySQL or MariaDB server status failed.");
             // Search: the cowboy_search database (mysql-search.sql) has a FULLTEXT index; MariaDB 11.7+ also has vector tables
             // (mariadb-vectors.sql), and anything older says what vectors need.
             {
@@ -232,7 +234,187 @@ int runMySqlCheck() {
                     MySqlSearch::vectorSupport("11.4.5-MariaDB", true).find("11.7") != std::string::npos &&
                     MySqlSearch::vectorSupport("9.1.0", false).find("HeatWave") != std::string::npos, "MySQL vector metadata was read wrongly.");
             }
-            std::cout << expected << " schema browsing, paging, generated columns, read-only SQL, query plans, server status, health, plugins and search passed.\n";
+            // Extras (README, MySQL and MariaDB extras) that need no server: histogram formats, replication column names,
+            // routine signatures, event schedules and the time travel slider.
+            {
+                const auto binary = MySqlExtras::parseMariaDb("t", "c", "SINGLE_PREC_HB", "4080C0", "0", "100", 0, "");
+                const auto doubled = MySqlExtras::parseMariaDb("t", "c", "DOUBLE_PREC_HB", "FF7F", "a", "z", .5, "");
+                require(binary.buckets.size() == 4 && binary.buckets[0].from == "0" && binary.buckets[0].share == .25 && binary.buckets[0].to.starts_with("25.09") &&
+                    binary.buckets[3].to == "100" && doubled.buckets.size() == 2 && doubled.buckets[0].share == .25 && doubled.buckets[0].to.ends_with("of the range"),
+                    "MariaDB binary histograms were read wrongly.");
+                const auto histogram = MySqlExtras::parseMySql("t", "c", R"({"buckets": [[1, 4, 0.25, 4], [5, 9, 0.75, 5], [10, 12, 0.9, 3]], "null-values": 0.1, "last-updated": "2026-01-02 03:04:05.000000", "sampling-rate": 0.5, "histogram-type": "equi-height", "number-of-buckets-specified": 4, "data-type": "int"})");
+                const auto singleton = MySqlExtras::parseMySql("t", "c", R"({"buckets": [["base64:type254:ZWFzdA==", 0.5], ["base64:type254:d2VzdA==", 1.0]], "histogram-type": "singleton"})");
+                require(histogram.type == "equi-height" && histogram.sampling == "50% of rows" && histogram.requested == 4 && histogram.nulls == .1 &&
+                    histogram.buckets.size() == 3 && std::abs(histogram.buckets[1].share - .5) < 1e-9 && histogram.buckets[2].from == "10" &&
+                    histogram.buckets[2].to == "12" && histogram.buckets[2].distinct == 3 && singleton.buckets.size() == 2 && singleton.buckets[0].from == "east" &&
+                    singleton.buckets[1].to == "west" &&
+                    MySqlExtras::createHistogram(false, "a`b", "c") == "ANALYZE TABLE `a``b` UPDATE HISTOGRAM ON `c` WITH 32 BUCKETS;" &&
+                    MySqlExtras::createHistogram(true, "t", "c") == "ANALYZE TABLE `t` PERSISTENT FOR COLUMNS (`c`) INDEXES ();" &&
+                    !MySqlExtras::histogrammable(false, "json") && MySqlExtras::histogrammable(true, "longtext") &&
+                    std::ranges::count(MySqlExtras::histogramColumns(histogram.buckets, 100).marks, std::string("Rect"), &FigureMark::kind) == 3,
+                    "MySQL histograms were read or drawn wrongly.");
+                auto status = Figures::table({"Connection_name", "Master_Host", "Master_Port", "Slave_IO_Running", "Slave_SQL_Running", "Seconds_Behind_Master",
+                    "Gtid_IO_Pos", "Gtid_Slave_Pos", "Last_IO_Errno", "Last_IO_Error", "Last_SQL_Errno", "Last_SQL_Error", "Slave_SQL_Running_State"});
+                Figures::addRow(status, {"east", "db1", "3307", "Connecting", "Yes", "NULL", "0-1-5", "0-1-4", "2003", "Can't connect", "0", "", ""});
+                status.nullColumns[0][5] = true;
+                const auto channel = MySqlExtras::channels(status).at(0);
+                require(channel.name == "east" && channel.source == "db1:3307" && channel.io == "Connecting" && channel.lag.empty() &&
+                    channel.ioError == "2003: Can't connect" && channel.sqlError.empty() && channel.gtid == "received 0-1-5 · applied 0-1-4" &&
+                    !MySqlExtras::healthy(channel), "Replication channels were read wrongly.");
+                require(MySqlExtras::signature("f", "FUNCTION", "int", {{"f", 1, "IN", "a", "int"}}) == "FUNCTION `f`(`a` int) RETURNS int" &&
+                    MySqlExtras::signature("p", "PROCEDURE", "", {{"p", 2, "OUT", "b", "int"}, {"p", 1, "IN", "a", "int"}}) == "PROCEDURE `p`(IN `a` int, OUT `b` int)" &&
+                    MySqlExtras::schedule("RECURRING", "", "1", "DAY", "2030-01-01 00:00:00", "") == "EVERY 1 DAY STARTS '2030-01-01 00:00:00'" &&
+                    MySqlExtras::schedule("RECURRING", "", "1 2", "DAY_HOUR", "", "2031-01-01 00:00:00") == "EVERY '1 2' DAY_HOUR ENDS '2031-01-01 00:00:00'" &&
+                    MySqlExtras::schedule("ONE TIME", "2030-01-01 00:00:00", "", "", "", "") == "AT '2030-01-01 00:00:00'" &&
+                    MySqlExtras::offset(.5, 1000) == 500 && MySqlExtras::offset(2, 1000) == 1000 && MySqlExtras::offset(std::nan(""), 10) == 10 &&
+                    MySqlExtras::isMoment("2024-06-01 00:00:00.000000") && !MySqlExtras::isMoment("2024-06-01' OR 1") &&
+                    MySqlExtras::percent(1) == "100%" && MySqlExtras::percent(.125) == "12.5%" && MySqlExtras::percent(.0025) == "0.25%",
+                    "Routine signatures, event schedules or the time travel slider were wrong.");
+            }
+            // Extras on the cowboy_extras database (mysql-extras.sql, and mariadb-extras.sql on MariaDB).
+            std::string extras;
+            if (g_strcmp0(g_getenv("DBCOWBOY_TEST_MYSQL_EXTRAS"), "1") == 0) {
+                std::string extrasAddress = address;
+                extrasAddress.replace(extrasAddress.rfind("/cowboy_fixture"), std::string("/cowboy_fixture").size(), "/cowboy_extras");
+                const MySqlWorkspace extrasSession(extrasAddress);
+                // Histograms: equi-height and singleton on MySQL, JSON_HB on MariaDB; every other column says how to build one.
+                const auto histograms = extrasSession.histograms("parcels.zone", nullptr);
+                const auto find = [&](const char* name) -> const MySqlExtras::Histogram* {
+                    for (const auto& h : histograms.histograms) if (h.name() == name) return &h;
+                    return nullptr;
+                };
+                const auto weight = find("parcels.weight"), zone = find("parcels.zone");
+                require(histograms.note.empty() && weight && zone, ("Histograms were missing: " + histograms.note).c_str());
+                double total = 0;
+                for (const auto& b : weight->buckets) total += b.share;
+                std::vector<std::string> zones;
+                for (const auto& b : zone->buckets) zones.push_back(b.from);
+                const auto histogramReport = MySqlExtras::histogramReport(histograms);
+                require(weight->buckets.size() == 8 && weight->buckets.front().from == "0" && weight->buckets.back().to == "100" && std::abs(total - 1) < .02 &&
+                    std::ranges::all_of(weight->buckets, [](const auto& b) { return b.distinct > 0; }) && !weight->updated.empty() &&
+                    zones == std::vector<std::string>{"east", "north", "south", "west"} &&
+                    std::ranges::all_of(zone->buckets, [](const auto& b) { return std::abs(b.share - .25) < 1e-6; }) &&
+                    (maria ? weight->type == "JSON_HB" && weight->sampling.find("100") != std::string::npos
+                           : weight->type == "equi-height" && weight->sampling == "100% of rows" && zone->type == "singleton") &&
+                    std::ranges::any_of(histograms.without, [](const auto& c) { return c[0] == "parcels" && c[1] == "id"; }) &&
+                    std::ranges::none_of(histograms.without, [](const auto& c) { return c[1] == "weight"; }) &&
+                    std::ranges::any_of(histograms.without, [](const auto& c) { return c[1] == "details"; }) == maria &&
+                    std::ranges::any_of(histogramReport.facts, [](const auto& f) { return f.name == "Column" && f.value == "parcels.zone"; }) &&
+                    std::ranges::count(histogramReport.figure->marks, std::string("series:0"), &FigureMark::role) == 4 &&
+                    std::ranges::any_of(histogramReport.sections.at(2).table.rows, [&](const auto& r) { return r[3] == MySqlExtras::createHistogram(maria, "parcels", "id"); }),
+                    "Histograms were read wrongly.");
+                // Time travel: MariaDB's prices table at each recorded change; MySQL says it has no system versioning.
+                const auto travel = extrasSession.timeTravel("", 1, "", nullptr);
+                if (maria) {
+                    std::vector<std::string> days;
+                    for (const auto& c : travel.changes) days.push_back(c.moment.substr(0, 10));
+                    require(travel.tables == std::vector<std::string>{"prices"} && days == std::vector<std::string>{"2024-01-01", "2024-06-01", "2025-01-01"} &&
+                        travel.changes[0].offset == 0 && travel.count == 2 && travel.currentCount == 2 && travel.moment == travel.now && travel.fraction == 1,
+                        ("MariaDB time travel read the range wrongly: " + travel.note).c_str());
+                    const auto middle = extrasSession.timeTravel("prices", 0, travel.changes[1].moment, nullptr);
+                    const auto earliest = extrasSession.timeTravel("prices", 0, "", nullptr);
+                    const auto halfway = extrasSession.timeTravel("prices", .5, "", nullptr);
+                    const auto travelReport = MySqlExtras::timeTravelReport(middle);
+                    std::vector<std::string> prices, firstPrices;
+                    for (const auto& row : middle.rows->rows) prices.push_back(row[0] + ":" + row[2]);
+                    for (const auto& row : earliest.rows->rows) firstPrices.push_back(row[2]);
+                    require(middle.count == 3 && prices == std::vector<std::string>{"1:5.50", "2:6.00", "3:7.00"} &&
+                        std::abs(middle.fraction - static_cast<double>(travel.changes[1].offset) / static_cast<double>(middle.span)) < 1e-3 &&
+                        earliest.moment == earliest.earliest && earliest.count == 2 && firstPrices == std::vector<std::string>{"5.00", "6.00"} &&
+                        halfway.fraction > .49 && halfway.fraction < .51 && halfway.moment > travel.changes[2].moment && halfway.count == 2 &&
+                        std::ranges::count_if(travelReport.figure->marks, [](const auto& m) { return m.key.starts_with("change:"); }) == 3 &&
+                        travelReport.sections.at(0).table.rows.size() == 3, "MariaDB time travel showed the wrong rows.");
+                } else require(!travel.rows && travel.note.find("MariaDB") != std::string::npos && !MySqlExtras::timeTravelReport(travel).figure,
+                    "MySQL time travel didn't say it needs MariaDB.");
+                // Replication on a server that isn't a replica, for an account without the monitoring privileges.
+                const auto replication = extrasSession.replication(nullptr);
+                const auto replicationReport = MySqlExtras::replicationReport(replication);
+                require(!replication.channels && replication.channelNote.find(maria ? "SLAVE MONITOR" : "REPLICATION CLIENT") != std::string::npos &&
+                    !replication.replicas && replication.replicaNote.find(maria ? "REPLICATION MASTER ADMIN" : "REPLICATION SLAVE") != std::string::npos &&
+                    !replication.binaryLog && replication.binaryLogNote.find(maria ? "log_bin is off" : "REPLICATION CLIENT") != std::string::npos &&
+                    MySqlExtras::role(replication).starts_with(maria ? "Not a source" : "Writes a binary log") && !replication.galera() &&
+                    replicationReport.sections.size() == 3 && replicationReport.figure && replicationReport.caption.find("privilege") != std::string::npos,
+                    ("Replication without privileges was reported wrongly: " + MySqlExtras::role(replication)).c_str());
+                // Schema objects with their definitions.
+                const auto objects = extrasSession.objects(nullptr);
+                const auto objectReport = MySqlExtras::objectReport(objects);
+                auto cell = [](const std::optional<Result>& table, const char* column, size_t row = 0) -> std::string {
+                    if (!table || row >= table->rows.size()) return "";
+                    const auto at = std::ranges::find(table->columns, column);
+                    return at == table->columns.end() ? "" : table->rows[row][static_cast<size_t>(at - table->columns.begin())];
+                };
+                std::vector<std::string> generated;
+                if (objects.generated) for (size_t i = 0; i < objects.generated->rows.size(); ++i) generated.push_back(cell(objects.generated, "Column", i) + ":" + cell(objects.generated, "Kind", i));
+                require(objects.routines && objects.routines->rows.size() == 2 && cell(objects.routines, "Signature").starts_with("FUNCTION `is_heavy`(`weight` int") &&
+                    cell(objects.routines, "Definition").ends_with("RETURN weight > 50") &&
+                    cell(objects.routines, "Signature", 1).starts_with("PROCEDURE `parcels_in_zone`(IN `wanted` varchar(10), OUT `total` int") &&
+                    objects.triggers && objects.triggers->rows.size() == 1 && cell(objects.triggers, "Definition").find("BEFORE INSERT ON `parcels` FOR EACH ROW\nSET NEW.weight") != std::string::npos &&
+                    objects.events && objects.events->rows.size() == 1 && cell(objects.events, "Schedule") == "EVERY 1 DAY STARTS '2030-01-01 00:00:00'" && cell(objects.events, "Status") == "DISABLED" &&
+                    objects.invisible && objects.invisible->rows.size() == 1 && cell(objects.invisible, "Index") == "parcels_weight" && cell(objects.invisible, "Columns") == "`weight`" &&
+                    cell(objects.invisible, "To use it again").ends_with(maria ? "NOT IGNORED;" : "VISIBLE;") &&
+                    generated == std::vector<std::string>{"label:Virtual", "heavy:Stored"} &&
+                    objects.json && objects.json->rows.size() == 1 && cell(objects.json, "Column") == "details" &&
+                    (maria ? objects.sequences && objects.sequences->rows.size() == 1 && cell(objects.sequences, "Next value not cached") == "1000" &&
+                             cell(objects.sequences, "Increment") == "10" && cell(objects.sequences, "Definition").find("increment by 10") != std::string::npos
+                           : !objects.sequences) &&
+                    objectReport.sections.size() == (maria ? 7u : 6u) && objectReport.figure && !objects.scheduler.empty(),
+                    ("Schema objects were read wrongly: " + objects.routineNote + objects.triggerNote + objects.eventNote + objects.sequenceNote + objects.invisibleNote + objects.jsonNote).c_str());
+                // Activity: an idle connection sleeps while the view reads; hiding sleeping connections leaves it out.
+                std::unique_ptr<MYSQL, decltype(&mysql_close)> idle(mysql_init(nullptr), mysql_close);
+                const unsigned disabledTls = SSL_MODE_DISABLED;
+                const bool getKey = true;
+                mysql_options(idle.get(), MYSQL_OPT_SSL_MODE, &disabledTls);
+                mysql_options(idle.get(), MYSQL_OPT_GET_SERVER_PUBLIC_KEY, &getKey);
+                std::unique_ptr<GUri, decltype(&g_uri_unref)> parsed(g_uri_parse(extrasAddress.c_str(), G_URI_FLAGS_HAS_PASSWORD, nullptr), g_uri_unref);
+                require(parsed && mysql_real_connect(idle.get(), "127.0.0.1", "cowboy_reader", "cowboy-mysql-fixture", "cowboy_extras",
+                    static_cast<unsigned>(g_uri_get_port(parsed.get())), nullptr, 0), "The idle MySQL connection could not open.");
+                const auto idleId = static_cast<long long>(mysql_thread_id(idle.get()));
+                auto activity = extrasSession.activity(false, nullptr);
+                const auto sleeper = std::ranges::find(activity.connections, idleId, &MySqlExtras::Connection::id);
+                const auto shownAll = MySqlExtras::activityReport(activity).sections.at(0).table.rows.size();
+                activity.hideSleeping = true;
+                const auto hidden = MySqlExtras::activityReport(activity);
+                require(sleeper != activity.connections.end() && sleeper->command == "Sleep" && sleeper->user == "cowboy_reader" && sleeper->database == "cowboy_extras" &&
+                    std::ranges::any_of(activity.connections, [&](const auto& c) { return c.id == activity.self && c.command == "Query"; }) &&
+                    activity.source == (maria ? "information_schema.PROCESSLIST" : "performance_schema.threads") &&
+                    (maria ? activity.note.find("performance_schema is off") != std::string::npos : activity.note.find("PROCESSLIST") == std::string::npos) &&
+                    std::ranges::none_of(hidden.sections.at(0).table.rows, [](const auto& r) { return r[4] == "Sleep"; }) &&
+                    hidden.sections.at(0).table.rows.size() < shownAll &&
+                    std::ranges::any_of(hidden.facts, [](const auto& f) { return f.name == "Sleeping" && f.value != "0"; }),
+                    ("Activity was read wrongly: " + activity.source + " " + activity.note).c_str());
+                if (const auto limitedExtras = g_getenv("DBCOWBOY_TEST_MARIADB_HISTORY_LIMITED_URI"); maria && limitedExtras) {
+                    const auto denied = MySqlWorkspace(limitedExtras).histograms("", nullptr);
+                    require(denied.histograms.empty() && denied.note.find("SELECT on mysql.column_stats") != std::string::npos,
+                        "MariaDB histograms without the grant were reported wrongly.");
+                }
+                extras = ", extras";
+            }
+            // Replication on a real replica and on its source (local only: a source and replica container pair, read with an
+            // account that has the monitoring privileges). Each is checked on its own, so each can run where it is reachable.
+            if (const auto replicaAddress = g_getenv("DBCOWBOY_TEST_MYSQL_REPLICA_URI")) {
+                const auto onReplica = MySqlWorkspace(replicaAddress).replication(nullptr);
+                const auto replicaReport = MySqlExtras::replicationReport(onReplica);
+                require(onReplica.channels && onReplica.channels->size() == 1, ("The replica's channel was missing: " + onReplica.channelNote).c_str());
+                const auto& link = onReplica.channels->front();
+                require(link.io == "Yes" && link.sql == "Yes" && link.lag == "0" && link.ioError.empty() && link.sqlError.empty() && !link.source.empty() &&
+                    link.gtid.find("applied") != std::string::npos && MySqlExtras::role(onReplica).starts_with("Replica of " + link.source) &&
+                    std::ranges::any_of(replicaReport.facts, [](const auto& f) { return f.name == "Read only" && f.value == "Yes"; }) &&
+                    std::ranges::any_of(replicaReport.figure->marks, [](const auto& m) { return m.role == "teal"; }) &&
+                    replicaReport.sections.at(0).table.rows.size() == 1,
+                    ("Replication on a real replica was read wrongly: " + MySqlExtras::role(onReplica)).c_str());
+                extras += ", replication on a replica";
+            }
+            if (const auto sourceAddress = g_getenv("DBCOWBOY_TEST_MYSQL_SOURCE_URI")) {
+                const auto onSource = MySqlWorkspace(sourceAddress).replication(nullptr);
+                const auto sourceReport = MySqlExtras::replicationReport(onSource);
+                require(onSource.channels && onSource.channels->empty() && onSource.replicas && onSource.replicas->rows.size() == 1 &&
+                    onSource.binaryLog && onSource.binaryLog->rows.size() == 1 && MySqlExtras::role(onSource).find("Source for 1 replica") != std::string::npos &&
+                    sourceReport.sections.at(1).table.rows.size() == 1 &&
+                    std::ranges::any_of(sourceReport.figure->marks, [](const auto& m) { return m.role == "series:0"; }),
+                    ("Replication on a source was read wrongly: " + MySqlExtras::role(onSource) + " " + onSource.replicaNote + " " + onSource.binaryLogNote).c_str());
+                extras += ", replication on a source";
+            }
+            std::cout << expected << " schema browsing, paging, generated columns, read-only SQL, query plans, server status, health, plugins, search" << extras << " passed.\n";
             return 0;
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';
