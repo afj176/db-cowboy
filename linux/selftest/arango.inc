@@ -62,9 +62,55 @@ int runArangoCheck() {
                 EngineCompletion::complete("RETURN /* x */ sh", 17, QueryLanguage::aql, names)->second.size() == 3 &&
                 EngineCompletion::complete("SELECT t.sh", 11, QueryLanguage::sqlite, names)->second.empty(),
                 "Engine editor completion offered the wrong words.");
+            // Indexes, schema rules, query lists and profiles read without a server (README, ArangoDB collections and queries).
+            auto objectOf = [](const auto& node) { return json_node_get_object(node.get()); };
+            require(ArangoCollections::options(objectOf(tree(R"({"type":"ttl","expireAfter":3600,"estimates":false})"))) == "expires after 3600 s" &&
+                ArangoCollections::options(objectOf(tree(R"({"type":"mdi-prefixed","fieldValueTypes":"double","prefixFields":["state"]})"))) == "double values, prefix fields state" &&
+                ArangoCollections::options(objectOf(tree(R"({"type":"vector","params":{"metric":"l2","dimension":3,"nLists":2,"defaultNProbe":1},"trainingState":"ready"})"))) ==
+                    "metric l2, 3 dimensions, 2 lists, training ready" &&
+                ArangoCollections::options(objectOf(tree(R"({"type":"persistent","estimates":false,"storedValues":["code"],"cacheEnabled":true,"deduplicate":true})"))) ==
+                    "stores code, cached, no estimates" &&
+                ArangoCollections::options(objectOf(tree(R"({"type":"inverted","analyzer":"text_en","storedValues":[],"primarySort":{"fields":[{"field":"created","direction":"asc"}]}})"))) ==
+                    "analyzer text_en, sorted by created" &&
+                ArangoCollections::options(objectOf(tree(R"({"type":"geo","geoJson":true,"legacyPolygons":false})"))) == "GeoJSON" &&
+                ArangoCollections::options(objectOf(tree(R"({"type":"fulltext","minLength":3})"))) == "min length 3",
+                "ArangoDB index options were not written out.");
+            {
+                const auto inverted = ArangoCollections::readIndex("notes", objectOf(tree(
+                    R"({"name":"notes_inverted","type":"inverted","fields":[{"name":"title"},{"name":"body"}],"figures":{"indexSize":1171},"sparse":true})")));
+                require(inverted.fields == std::vector<std::string>{"title", "body"} && inverted.memory == 1171 && inverted.sparse && !inverted.unique && !inverted.selectivity,
+                    "An inverted index was read wrongly.");
+                const auto rule = tree(R"({"type":"object","properties":{"weight":{"type":"number","minimum":0},"code":{"type":"string","pattern":"^M[0-9]+$"},"tags":{"type":"array","items":{"type":"string"}}},"required":["code","id"],"additionalProperties":false})");
+                const auto figures = tree(R"({"indexes":{"count":1,"size":2048},"cacheInUse":false,"engine":{"documents":53,"indexes":[{"type":"primary","id":0,"count":53}]}})");
+                require(ArangoCollections::describe(objectOf(rule)) == std::vector<std::string>{"code (required): string matching ^M[0-9]+$", "tags: array of string",
+                        "weight: number, at least 0", "id (required): any value", "No other attributes allowed"} &&
+                    ArangoCollections::flatten(figures.get()) == std::vector<std::pair<std::string, std::string>>{{"Indexes", "1"}, {"Index memory", "2.0 KB"},
+                        {"Cache in use", "No"}, {"Documents (storage engine)", "53"}, {"Index entries · primary 0", "53"}},
+                    "ArangoDB schema rules or collection figures were not read.");
+                const auto planNodes = tree(R"([{"type":"SingletonNode","id":1,"dependencies":[],"estimatedCost":1,"estimatedNrItems":1},
+                    {"type":"EnumerateCollectionNode","id":2,"dependencies":[1],"collection":"shipments","estimatedCost":55,"estimatedNrItems":53},
+                    {"type":"ReturnNode","id":3,"dependencies":[2],"estimatedCost":108,"estimatedNrItems":53}])");
+                const auto statsNodes = tree(R"([{"id":1,"calls":1,"items":1,"runtime":0.001},{"id":2,"calls":1,"items":1,"filtered":52,"runtime":0.004},{"id":3,"calls":1,"items":1,"runtime":0.005}])");
+                const auto profiled = ArangoWorkspace::profiled(json_node_get_array(planNodes.get()), json_node_get_array(statsNodes.get()));
+                require(profiled.size() == 2 && profiled[0].fullScan && profiled[0].items == 1 && profiled[0].filtered == 52 && profiled[1].label == "Return" &&
+                    ArangoQueries::stepNote(profiled[0]) == "3.00 ms here (60% of the run) · 1 out, estimated 53 · 1 call · 52 filtered" &&
+                    ArangoQueries::stepNote(profiled[1]) == "1.00 ms here (20% of the run) · 1 out, estimated 53 · 1 call",
+                    "A profiled AQL plan lost its own times or row counts.");
+                ArangoQueries::Reading listed;
+                listed.tracking = ArangoQueries::readTracking(objectOf(tree(
+                    R"({"enabled":true,"trackSlowQueries":true,"trackBindVars":true,"slowQueryThreshold":1,"slowStreamingQueryThreshold":10,"maxSlowQueries":64,"maxQueryStringLength":4096})")));
+                listed.running.push_back(ArangoQueries::readQuery(objectOf(tree(
+                    R"json({"id":"9","query":"RETURN SLEEP(@n)","bindVars":{"n":2},"runTime":1.5,"state":"executing","user":"cowboy_reader","started":"2026-01-01T00:00:00Z","stream":false})json")), false));
+                const auto listedReport = ArangoQueries::report(listed);
+                require(listedReport.sections.at(0).table.rows.at(0).at(5) == R"({"n":2})" && listedReport.sections[0].table.rows[0][3] == "1.5 s" &&
+                    std::ranges::any_of(listedReport.facts, [](const auto& f) { return f.name == "Slow query threshold" && f.value == "1 s"; }) &&
+                    listedReport.figure && listedReport.sections.at(1).note.find("superuser") != std::string::npos,
+                    "ArangoDB running and slow queries were not listed.");
+            }
             const auto address = g_getenv("DBCOWBOY_TEST_ARANGO_URI");
             if (!address) throw std::runtime_error("Set DBCOWBOY_TEST_ARANGO_URI to the disposable ArangoDB fixture.");
             const ArangoWorkspace arango(address);
+            bool vectorServer = false;
             const auto collections = arango.collections(nullptr);
             const auto shipments = std::ranges::find(collections, "shipments", &ArangoWorkspace::Collection::name);
             const auto routes = std::ranges::find(collections, "routes", &ArangoWorkspace::Collection::name);
@@ -224,8 +270,82 @@ int runArangoCheck() {
                     "ArangoDB search helpers were wrong.");
                 try { (void)ArangoSearch::access("d", "a`b"); throw std::logic_error("A backtick in a field name was accepted."); }
                 catch (const std::invalid_argument&) {}
+                vectorServer = !targets.vectors.empty();
             }
-            std::cout << "ArangoDB collection discovery, documents, typed filters, named graphs, AQL, server status, the graph explorer, services and search passed.\n";
+            // Indexes, figures and schema rules: the cowboy_extras database (arango-extras.js) with one index of each kind
+            // on parcels (the vector index only with --vector-index) and a JSON Schema rule on manifests.
+            {
+                std::string extrasAddress = address;
+                extrasAddress.replace(extrasAddress.rfind("/cowboy_arango_fixture"), std::string("/cowboy_arango_fixture").size(), "/cowboy_extras");
+                const ArangoWorkspace extras(extrasAddress);
+                const auto details = extras.collectionDetails(nullptr);
+                std::map<std::string, ArangoCollections::Index> parcels;
+                std::set<std::string> kinds;
+                for (const auto& index : details.indexes) if (index.collection == "parcels") { parcels[index.name] = index; kinds.insert(index.type); }
+                std::set<std::string> expected{"fulltext", "geo", "inverted", "mdi", "mdi-prefixed", "persistent", "primary", "ttl"};
+                if (vectorServer) expected.insert("vector");
+                require(details.collections.size() == 2 && details.collections[0].name == "manifests" && details.collections[1].name == "parcels",
+                    "The ArangoDB extras collections were not found.");
+                const auto& parcel = details.collections[1];
+                const auto& manifest = details.collections[0];
+                require(parcel.documents == 12 && !parcel.edge && parcel.indexes == (vectorServer ? 10 : 9) && parcel.indexMemory > 0 && kinds == expected &&
+                    parcels.at("expiry").options == "expires after 3600 s" && parcels.at("by_code").unique && parcels.at("by_code").sparse &&
+                    parcels.at("by_code").fields == std::vector<std::string>{"code"} && parcels.at("by_state_created").options == "stores code" &&
+                    parcels.at("by_state_created").fields == std::vector<std::string>{"state", "created"} && parcels.at("by_state_created").selectivity.value_or(0) > 0 &&
+                    parcels.at("grid_by_state").options == "double values, prefix fields state" && parcels.at("grid").options == "double values" &&
+                    parcels.at("where").options == "GeoJSON" && parcels.at("note_words").options == "min length 3" &&
+                    parcels.at("note_search").options == "analyzer text_en" && parcels.at("note_search").memory.value_or(0) > 0 &&
+                    parcels.at("primary").selectivity == 1.0 && parcels.at("primary").memory.value_or(0) > 0 &&
+                    (!vectorServer || parcels.at("parcel_embedding").options == "metric l2, 3 dimensions, 2 lists, training ready") &&
+                    std::ranges::find(parcel.figures, std::pair<std::string, std::string>{"Documents (storage engine)", "12"}) != parcel.figures.end() && !parcel.schema,
+                    "ArangoDB indexes were read wrongly.");
+                const auto collectionsReport = ArangoCollections::report(details);
+                require(manifest.schema && manifest.schema->level == "moderate" && manifest.schema->message == "A manifest needs a code like M1 and a weight of at least 0." &&
+                    manifest.schema->summary == std::vector<std::string>{"code (required): string matching ^M[0-9]+$", "tags: array of string",
+                        "weight: number, at least 0", "No other attributes allowed"} && manifest.schema->rule.find("\"pattern\"") != std::string::npos &&
+                    collectionsReport.sections.size() == 4 && collectionsReport.sections[3].title == "Schema rules" && collectionsReport.sections[3].table.rows.size() == 1 &&
+                    collectionsReport.figure && std::ranges::any_of(collectionsReport.facts, [](const auto& f) { return f.name == "Schema rules" && f.value == "1"; }),
+                    "ArangoDB schema rules were read wrongly.");
+                // Running and slow queries: a sleeping read on a second connection shows while it runs, then in the slow list
+                // (arango-extras.js lowers the slow threshold to 1 second). The app only reads these lists.
+                const std::string sleepy = "FOR p IN parcels FILTER p.state == @state LIMIT 1 RETURN SLEEP(1.5)";
+                auto sleeping = std::async(std::launch::async, [extrasAddress, sleepy] {
+                    return ArangoWorkspace(extrasAddress).runAql(sleepy, R"({"state":"held"})", nullptr).rows.size();
+                });
+                ArangoQueries::Reading during;
+                const auto seen = [&] { return std::ranges::any_of(during.running, [&](const auto& q) { return q.aql == sleepy; }); };
+                for (int attempt = 0; attempt < 12 && !seen(); ++attempt) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    during = extras.queries(nullptr);
+                }
+                require(sleeping.get() == 1, "The sleeping query didn't finish.");
+                const auto after = extras.queries(nullptr);
+                require(during.tracking && during.tracking->enabled && during.tracking->slowThreshold == 1 && during.tracking->trackBindVars && during.notes.empty() &&
+                    std::ranges::any_of(during.running, [&](const auto& q) {
+                        return q.aql == sleepy && q.user == "cowboy_reader" && q.state == "executing" && !q.slow && q.bindVars.find("\"held\"") != std::string::npos; }) &&
+                    std::ranges::any_of(after.slow, [&](const auto& q) {
+                        return q.aql == sleepy && q.state == "finished" && q.slow && q.seconds >= 1.4 && q.bindVars.find("\"held\"") != std::string::npos; }) &&
+                    std::ranges::none_of(after.running, [&](const auto& q) { return q.aql == sleepy; }) && !ArangoQueries::report(after).sections.at(1).table.rows.empty(),
+                    "ArangoDB running or slow queries were missed.");
+            }
+            // Profile: the same read-only check as Run, then each step's rows, calls and own time on the drawn plan.
+            {
+                const auto profile = arango.profileAql("FOR s IN shipments FILTER s.state == @state RETURN s._key", R"({"state":"received"})", nullptr);
+                double shares = 0;
+                for (const auto& step : profile.steps) shares += step.share;
+                require(profile.rows == 1 && !profile.more && profile.scannedFull == 53 && profile.seconds > 0 &&
+                    std::ranges::any_of(profile.phases, [](const auto& p) { return p.first == "executing"; }) &&
+                    std::ranges::any_of(profile.steps, [](const auto& s) { return s.fullScan && s.detail == "shipments" && s.items == 1 && s.filtered == 52 && s.calls >= 1; }) &&
+                    !profile.steps.empty() && profile.steps.back().label == "Return" && profile.steps.back().items == 1 &&
+                    std::ranges::all_of(profile.steps, [](const auto& s) { return s.seconds >= 0 && s.share >= 0 && s.share <= 1; }) && shares >= 0.5 && shares <= 1.0001 &&
+                    ArangoQueries::summary(profile).front().starts_with("Ran in "), "The ArangoDB profile was read wrongly.");
+                bool refused = false;
+                try { (void)arango.profileAql("FOR s IN shipments REMOVE s IN shipments", "", nullptr); }
+                catch (const std::invalid_argument& error) { refused = std::string_view(error.what()).find("changes data") != std::string_view::npos; }
+                require(refused, "A writing AQL query was profiled.");
+            }
+            std::cout << "ArangoDB collection discovery, documents, typed filters, named graphs, AQL, server status, the graph explorer, services, search, "
+                         "indexes, collection figures, schema rules, running and slow queries and profiles passed.\n";
             return 0;
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';

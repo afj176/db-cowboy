@@ -4,6 +4,7 @@
 #include "server_overview.hpp"
 #include "arango_services.hpp"
 #include "arango_search.hpp"
+#include "arango_queries.hpp"
 
 #include <curl/curl.h>
 #include <gio/gio.h>
@@ -48,8 +49,8 @@ public:
         int64_t scannedFull = 0, scannedIndex = 0;
         std::vector<std::string> warnings;
     };
-    /// One step of an execution plan, in the order the server runs it. Cost is the running total.
-    struct AqlStep { int depth; std::string label, detail; double items, cost; bool fullScan; };
+    /// One step of an execution plan, in the order the server runs it. Cost is the running total; node is the plan node's id.
+    struct AqlStep { int depth; std::string label, detail; double items, cost; bool fullScan; int node = 0; };
     struct AqlPlan {
         std::vector<AqlStep> steps;
         std::vector<std::string> rules, indexes, warnings;
@@ -393,7 +394,7 @@ public:
                 detail = "offset " + std::to_string(static_cast<int64_t>(number(node, "offset"))) + ", limit " +
                     std::to_string(static_cast<int64_t>(number(node, "limit")));
             steps.push_back({depth, label, detail, number(node, "estimatedNrItems"), number(node, "estimatedCost"),
-                type == "EnumerateCollectionNode"});
+                type == "EnumerateCollectionNode", static_cast<int>(number(node, "id"))});
             if (type == "SubqueryStartNode") ++depth;
         }
         return {steps, indexes};
@@ -477,6 +478,119 @@ public:
         result.cost = number(plan, "estimatedCost");
         result.warnings = warnings(answer);
         return result;
+    }
+
+    /// The plan's steps with a profile's numbers (README, ArangoDB queries): rows out, calls, rows filtered, and each
+    /// step's own time and share of the run.
+    static std::vector<ArangoQueries::ProfiledStep> profiled(JsonArray* planNodes, JsonArray* statsNodes) {
+        const auto [stats, own] = ArangoQueries::ownTimes(planNodes, statsNodes);
+        double total = 0;
+        for (const auto& [id, time] : own) total += time;
+        total = std::max(total, 1e-9);
+        std::vector<ArangoQueries::ProfiledStep> result;
+        for (const auto& step : planSteps(planNodes).first) {
+            ArangoQueries::ProfiledStep profiled{step.depth, step.label, step.detail, step.items, step.cost, step.fullScan};
+            if (const auto found = stats.find(step.node); found != stats.end()) {
+                profiled.items = found->second.items;
+                profiled.calls = found->second.calls;
+                profiled.filtered = found->second.filtered;
+                profiled.seconds = own.contains(step.node) ? own.at(step.node) : 0;
+                profiled.share = profiled.seconds / total;
+            }
+            result.push_back(std::move(profiled));
+        }
+        return result;
+    }
+
+    /// Runs a read-only query with profiling (README, ArangoDB queries): the same server-side check as Run, then the
+    /// cursor with options.profile = 2, which returns the plan with each node's calls, rows and run time.
+    ArangoQueries::Profile profileAql(const std::string& query, const std::string& parameters, GCancellable* cancel) const {
+        const auto values = bindParameters(parameters);
+        const auto check = checkAql(query, cancel);
+        Json payload(json_node_new(JSON_NODE_OBJECT), json_node_unref);
+        auto body = json_object_new(), options = json_object_new();
+        json_node_take_object(payload.get(), body);
+        json_object_set_string_member(body, "query", query.c_str());
+        json_object_set_object_member(body, "bindVars", bind(check, values.get()));
+        json_object_set_int_member(body, "batchSize", aqlRowLimit + 1);
+        json_object_set_int_member(body, "ttl", 10);
+        json_object_set_int_member(body, "memoryLimit", 64 * 1024 * 1024);
+        json_object_set_int_member(options, "maxRuntime", 12);
+        json_object_set_int_member(options, "profile", 2);
+        json_object_set_object_member(body, "options", options);
+        const auto response = request("_api/cursor", "POST", json(payload.get(), false), cancel);
+        auto cursor = object(response.get());
+        ArangoQueries::Profile result;
+        result.more = json_object_has_member(cursor, "hasMore") && json_object_get_boolean_member(cursor, "hasMore");
+        if (result.more) {
+            const auto id = string(cursor, "id");
+            if (!id.empty()) { try { request("_api/cursor/" + quote(id), "DELETE", "", cancel); } catch (const std::exception&) {} }
+        }
+        if (auto records = json_object_get_member(cursor, "result"); records && JSON_NODE_HOLDS_ARRAY(records)) {
+            const auto count = json_array_get_length(json_node_get_array(records));
+            result.rows = std::min<size_t>(count, aqlRowLimit);
+            result.more = result.more || count > static_cast<guint>(aqlRowLimit);
+        }
+        auto extra = ArangoCollections::objectMember(cursor, "extra");
+        auto plan = ArangoCollections::objectMember(extra, "plan");
+        auto nodes = ArangoSearch::list(plan, "nodes");
+        if (!nodes) throw std::runtime_error("ArangoDB did not return a profiled plan.");
+        auto stats = ArangoCollections::objectMember(extra, "stats");
+        result.steps = profiled(nodes, ArangoSearch::list(stats, "nodes"));
+        result.phases = ArangoQueries::phases(ArangoCollections::objectMember(extra, "profile"));
+        result.seconds = ArangoQueries::number(stats, "executionTime");
+        result.scannedFull = static_cast<long long>(ArangoQueries::number(stats, "scannedFull"));
+        result.scannedIndex = static_cast<long long>(ArangoQueries::number(stats, "scannedIndex"));
+        result.filtered = static_cast<long long>(ArangoQueries::number(stats, "filtered"));
+        result.peakMemory = static_cast<long long>(ArangoQueries::number(stats, "peakMemoryUsage"));
+        result.rules = strings(plan, "rules");
+        result.indexes = planSteps(nodes).second;
+        result.warnings = warnings(extra);
+        return result;
+    }
+
+    // Every collection's indexes (with their memory), figures, count and schema rule (README, ArangoDB collections):
+    // two reads per collection, for at most 200 collections.
+    ArangoCollections::Reading collectionDetails(GCancellable* cancel) const {
+        ArangoCollections::Reading reading;
+        auto known = collections(cancel);
+        if (known.size() > 200) {
+            reading.notes.push_back("Showing the first 200 of " + ArangoCollections::grouped(static_cast<long long>(known.size())) + " collections.");
+            known.resize(200);
+        }
+        for (const auto& collection : known) {
+            const auto figures = request("_api/collection/" + quote(collection.name) + "/figures?details=true", "GET", "", cancel);
+            reading.collections.push_back(ArangoCollections::readDetail(collection.name, collection.edge, object(figures.get())));
+            const auto listed = request("_api/index?collection=" + quote(collection.name) + "&withStats=true", "GET", "", cancel);
+            auto items = array(object(listed.get()), "indexes");
+            for (guint i = 0; i < json_array_get_length(items); ++i)
+                reading.indexes.push_back(ArangoCollections::readIndex(collection.name, object(json_array_get_element(items, i))));
+        }
+        return reading;
+    }
+
+    // The query tracking settings and the queries running now and recently slow (README, ArangoDB queries). A list the
+    // account may not read is noted rather than failing the rest.
+    ArangoQueries::Reading queries(GCancellable* cancel) const {
+        ArangoQueries::Reading reading;
+        try {
+            const auto properties = request("_api/query/properties", "GET", "", cancel);
+            reading.tracking = ArangoQueries::readTracking(object(properties.get()));
+        } catch (const std::runtime_error& error) { reading.notes.push_back(std::string("The tracking settings are unavailable: ") + error.what()); }
+        for (const auto& [path, slow] : {std::pair{"_api/query/current", false}, std::pair{"_api/query/slow", true}}) {
+            try {
+                const auto list = request(path, "GET", "", cancel);
+                if (!JSON_NODE_HOLDS_ARRAY(list.get())) continue;
+                auto items = json_node_get_array(list.get());
+                for (guint i = 0; i < std::min<guint>(json_array_get_length(items), 200); ++i) {
+                    auto item = json_array_get_element(items, i);
+                    if (JSON_NODE_HOLDS_OBJECT(item)) (slow ? reading.slow : reading.running).push_back(ArangoQueries::readQuery(json_node_get_object(item), slow));
+                }
+            } catch (const std::runtime_error& error) {
+                reading.notes.push_back(std::string("The ") + (slow ? "slow" : "running") + " query list is unavailable: " + error.what());
+            }
+        }
+        return reading;
     }
 
     // Saved connections (README, Saved connections): split with this class's own URI parser.
