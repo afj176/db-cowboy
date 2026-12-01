@@ -70,6 +70,12 @@ winroot=$src
 compose=(docker compose -f "$(native "$here/compose.yml")")
 dc() { "${compose[@]}" "$@"; }
 run_started=$SECONDS
+run_id="$$-$RANDOM"
+stop_work() { # background jobs and the build or check containers they started
+    kill $(jobs -p) 2>/dev/null
+    docker ps -q --filter "label=dbcowboy-checks-run=$run_id" | xargs -r docker rm -f >/dev/null 2>&1
+}
+trap 'echo "Interrupted."; stop_work; exit 130' INT TERM
 
 # ---------------------------------------------------------------------------------------------------------------
 # Steps and the summary
@@ -164,13 +170,13 @@ has_edition mac && image dbcowboy-checks-swift swift.Dockerfile
 linux() { # mode [args]: runs dev/checks/linux.sh in the Linux image with the exported fixture variables
     local flags=()
     for name in $(compgen -e | grep -E '^(DBCOWBOY_|STARTUP_SQLITE)' || true); do flags+=(-e "$name"); done
-    docker run --rm --network host --shm-size 256m -v "$src:/src:ro" -v dbcowboy-checks-linux-build:/build \
+    docker run --rm --label "dbcowboy-checks-run=$run_id" --network host --shm-size 256m -v "$src:/src:ro" -v dbcowboy-checks-linux-build:/build \
         -v "$workm:/work" "${flags[@]}" dbcowboy-checks-linux bash /src/dev/checks/linux.sh "$@"
 }
 mac() { # mode [args]: runs dev/checks/mac.sh in the Swift image
     local flags=()
     for name in $(compgen -e | grep -E '^DBCOWBOY_' || true); do flags+=(-e "$name"); done
-    docker run --rm --network host -v "$src:/src:ro" -v dbcowboy-checks-swift-out:/out \
+    docker run --rm --label "dbcowboy-checks-run=$run_id" --network host -v "$src:/src:ro" -v dbcowboy-checks-swift-out:/out \
         -v dbcowboy-checks-linux-build:/linux-build:ro "${flags[@]}" dbcowboy-checks-swift bash /src/dev/checks/mac.sh "$@"
 }
 win() { # project [args]: a Windows checks project, already built
@@ -190,7 +196,7 @@ windows_projects=()
 if has_edition windows; then
     for engine in "${engines[@]}"; do
         case $engine in
-            postgres) windows_projects+=(DbCowboy.Checks) ;;
+            postgres) windows_projects+=(DbCowboy.Checks DbCowboy.ChartChecks DbCowboy.VectorChecks DbCowboy.ConnectionChecks) ;;
             sqlite) windows_projects+=(DbCowboy.SqliteChecks) ;;
             mongo) windows_projects+=(DbCowboy.MongoChecks) ;;
             redis) windows_projects+=(DbCowboy.RedisChecks) ;;
@@ -275,7 +281,7 @@ if [[ ${#fresh[@]} -gt 0 ]]; then
 fi
 if [[ $servers_ready == 0 ]]; then
     echo "The servers did not start; see $work/logs. Nothing was checked."
-    kill $(jobs -p) 2>/dev/null
+    stop_work
     dc down --volumes --remove-orphans >/dev/null 2>&1
     summary
     exit 1
@@ -288,6 +294,9 @@ seed_postgres() {
         pg psql -U postgres -v ON_ERROR_STOP=1 -q -f "/fixtures/$fixture"
     done
     pg psql -U postgres -v ON_ERROR_STOP=1 -q -c 'CREATE DATABASE dbcowboy_windows_fixture'
+    # The word-embeddings fixture the Windows vector and connection checks read (they only read it).
+    pg psql -U postgres -v ON_ERROR_STOP=1 -q -c 'CREATE DATABASE dbcowboy_vectors'
+    pg psql -U postgres -v ON_ERROR_STOP=1 -q -d dbcowboy_vectors < "$root/windows/tests/DbCowboy.VectorChecks/fixture.sql" >/dev/null
     # TLS with a certificate for dbcowboy-postgres.test, as CI's Linux job sets up for the SSH checks.
     pg sh -ec '
         openssl req -new -x509 -days 1 -nodes -newkey rsa:2048 -subj /CN=dbcowboy-postgres.test \
@@ -296,6 +305,10 @@ seed_postgres() {
         chmod 600 "$PGDATA/server.key"
         cat "$PGDATA/server.crt"
     ' > "$work/ca.crt"
+    # A passwordless superuser "cowboy", as the Mac CI job's initdb -U cowboy -A trust and the Windows packaged check
+    # had: the Windows startup check insists on postgresql://cowboy@127.0.0.1:<port>/postgres?sslmode=disable.
+    pg psql -U postgres -v ON_ERROR_STOP=1 -q -c 'CREATE ROLE cowboy SUPERUSER LOGIN'
+    pg sh -ec 'sed -i "1i host all cowboy all trust" "$PGDATA/pg_hba.conf"'
     pg psql -U postgres -v ON_ERROR_STOP=1 -q -c 'ALTER SYSTEM SET ssl = on' -c 'SELECT pg_reload_conf()'
 }
 seed_mongo() {
@@ -394,6 +407,7 @@ fi
 # Fixture addresses
 
 pg_url='postgresql://postgres:cowboy-fixture@127.0.0.1:46432/postgres?sslmode=disable'
+pg_trust_url='postgresql://cowboy@127.0.0.1:46432/postgres?sslmode=disable'
 mongo_uri='mongodb://cowboy_reader:cowboy-mongo-fixture@127.0.0.1:46017/cowboy_mongo_fixture'
 atlas_uri='mongodb://cowboy_reader:cowboy-mongo-fixture@127.0.0.1:46018/cowboy_search?directConnection=true'
 redis_uri='redis://cowboy_reader:cowboy-redis-fixture@127.0.0.1:46379/3'
@@ -412,12 +426,18 @@ checks_postgres() {
     has_edition windows && step "Windows: PostgreSQL (DbCowboy.Checks)" envrun \
         DBCOWBOY_CHECK_CONNECTION="Host=127.0.0.1;Port=46432;Database=dbcowboy_windows_fixture;Username=postgres;Password=cowboy-fixture;SSL Mode=Disable" \
         win DbCowboy.Checks
+    if has_edition windows; then
+        local vectors="Host=127.0.0.1;Port=46432;Database=dbcowboy_vectors;Username=postgres;Password=cowboy-fixture;SSL Mode=Disable"
+        step "Windows: charts from PostgreSQL (DbCowboy.ChartChecks)" envrun DBCOWBOY_CHECK_CONNECTION="$vectors" win DbCowboy.ChartChecks
+        step "Windows: vectors (DbCowboy.VectorChecks)" envrun DBCOWBOY_CHECK_CONNECTION="$vectors" win DbCowboy.VectorChecks
+        step "Windows: connections (DbCowboy.ConnectionChecks)" envrun DBCOWBOY_CHECK_CONNECTION="$vectors" win DbCowboy.ConnectionChecks
+    fi
     has_edition linux && step "Linux: PostgreSQL --check (SSH, TLS, keyring)" \
         envrun DBCOWBOY_TEST_URL="$pg_url" DBCOWBOY_TEST_PROFILE_PASSWORD=cowboy-fixture DBCOWBOY_TEST_VECTOR=1 \
             DBCOWBOY_TEST_INSIGHTS=1 DBCOWBOY_TEST_SSH_PORT=46022 linux postgres
+    # As the Mac CI job: the passwordless superuser, no SSH fixture.
     has_edition mac && step "macOS: PostgreSQL harness" \
-        envrun DBCOWBOY_TEST_URL="$pg_url" DBCOWBOY_TEST_PROFILE_PASSWORD=cowboy-fixture DBCOWBOY_TEST_VECTOR=1 \
-            DBCOWBOY_TEST_INSIGHTS=1 mac run postgres
+        envrun DBCOWBOY_TEST_URL="$pg_trust_url" DBCOWBOY_TEST_VECTOR=1 DBCOWBOY_TEST_INSIGHTS=1 mac run postgres
 }
 checks_sqlite() {
     has_edition windows && step "Windows: SQLite (DbCowboy.SqliteChecks)" win DbCowboy.SqliteChecks
@@ -519,7 +539,7 @@ windows_startup() {
     dotnet run --no-build --project "$winroot/windows/tests/DbCowboy.SqliteChecks" -c Release -- --startup-fixtures "$(cygpath -w "$scratch")"
     export DBCOWBOY_STARTUP_SQLITE_FILE="$(cygpath -w "$scratch/shipments.db")"
     export DBCOWBOY_STARTUP_SQLITE_FAULTY_FILE="$(cygpath -w "$scratch/faulty.db")"
-    has_engine postgres && export DBCOWBOY_STARTUP_POSTGRES_URI="$pg_url"
+    has_engine postgres && export DBCOWBOY_STARTUP_POSTGRES_URI="$pg_trust_url"
     has_engine mongo && export DBCOWBOY_STARTUP_MONGO_URI="$mongo_uri"
     has_engine redis && export DBCOWBOY_STARTUP_REDIS_URI="$redis_uri"
     has_engine mysql && export DBCOWBOY_STARTUP_MYSQL_URI="$mysql_digest_uri" DBCOWBOY_STARTUP_MARIADB_URI="$(maria_uri 46307)"
@@ -527,12 +547,9 @@ windows_startup() {
     # CI never gave the Windows startup check a CQL server, and with one it stops at "CQL page starting at sequence 1"
     # on Cassandra and ScyllaDB alike, so it is opt-in until that is fixed.
     [[ $windows_startup_cql == 1 ]] && has_engine cql && export DBCOWBOY_STARTUP_CQL_URI="$(cql_uri cassandra 46042)"
-    local report="$scratch/startup-report.txt"
     env | grep '^DBCOWBOY_STARTUP_' | sed 's/:[^:@/]*@/:***@/'
-    timeout 180 "$work/windows-app/DbCowboy.exe" --startup-check "$(cygpath -w "$report")" || true
-    [[ -f "$report" ]] || { echo "The Windows app exited without a startup report."; return 1; }
-    cat "$report"
-    grep -q '^Windows startup check passed:' "$report"
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$here/windows-startup.ps1")" \
+        -Executable "$(cygpath -w "$work/windows-app/DbCowboy.exe")" -Report "$(cygpath -w "$scratch/startup-report.txt")"
 }
 linux_startup() {
     has_engine postgres && export DBCOWBOY_TEST_URL="$pg_url" DBCOWBOY_TEST_PROFILE_PASSWORD=cowboy-fixture \

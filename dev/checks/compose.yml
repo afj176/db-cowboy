@@ -73,8 +73,11 @@ services:
       timeout: 3s
       retries: 30
 
+  # InnoDB's native AIO competes with ScyllaDB for the host's fs.aio-max-nr; with it on, MySQL can fail its first-run
+  # setup ("io_setup() failed with EAGAIN") when ScyllaDB starts alongside. Synchronous I/O is fine for fixtures.
   mysql:
     image: mysql:8.4
+    command: ["--innodb-use-native-aio=0"]
     environment:
       MYSQL_ROOT_PASSWORD: cowboy-root-fixture
     ports: ["127.0.0.1:46306:3306"]
@@ -89,6 +92,7 @@ services:
   # MariaDB 11.8 has vectors; CI's Windows and Linux checks use it.
   mariadb:
     image: mariadb:11.8
+    command: ["--innodb-use-native-aio=0"]
     environment:
       MARIADB_ROOT_PASSWORD: cowboy-root-fixture
     ports: ["127.0.0.1:46307:3306"]
@@ -103,6 +107,7 @@ services:
   # MariaDB 11.4 is what the Mac CI job used (Homebrew): no vectors, so the checks take their "needs 11.7" path.
   mariadb114:
     image: mariadb:11.4
+    command: ["--innodb-use-native-aio=0"]
     environment:
       MARIADB_ROOT_PASSWORD: cowboy-root-fixture
     ports: ["127.0.0.1:46308:3306"]

@@ -149,7 +149,8 @@ docker compose -p dbcowboy-checks down -v          # stop kept servers
 
 The servers listen on 127.0.0.1 ports 46000 to 46800. A summary lists every step with its time, logs go to
 `dev/checks/.out/logs`, and the script exits non-zero if anything failed. The Cassandra fixture rows have a one-hour
-TTL, so reuse kept CQL servers within the hour. The fixtures also include optional extension data (Citus, pgmq,
+TTL, so reuse kept CQL servers within the hour. `--windows-startup-cql` also gives the Windows startup check the
+Cassandra server, which it does not pass yet (it stops at the CQL paging step). The fixtures also include optional extension data (Citus, pgmq,
 pg_cron, PostGIS, TimescaleDB) for checks that run when you set the matching `DBCOWBOY_TEST_*` variable against such a
 server.
 
