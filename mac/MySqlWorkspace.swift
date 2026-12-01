@@ -392,14 +392,10 @@ struct MySqlWorkspace: Sendable {
                 ("Buffer pool hit rate", requests.flatMap { r in reads.map { ServerFacts.hitRate(r - $0, $0) } } ?? ""),
                 ("Failed connection attempts", get("Aborted_connects"))
             ])
-            let activity = try connection.read("""
-                SELECT ID AS `Connection`, USER AS `User`, HOST AS `Host`, DB AS `Database`, COMMAND AS `Command`,
-                       TIME AS `Seconds`, STATE AS `State`, LEFT(INFO, 300) AS `Statement`
-                FROM information_schema.PROCESSLIST WHERE COMMAND NOT IN ('Sleep', 'Daemon', 'Binlog Dump')
-                ORDER BY TIME DESC LIMIT 100
-                """, limit: 100)
-            return ServerOverview(facts: facts, activity: activity,
-                                  note: "Connections running something now, longest first. Idle connections are hidden. Without the PROCESS privilege only this account's connections are listed.")
+            // The same connections the Activity view reads (README, MySQL and MariaDB extras), running ones only.
+            let (_, note, connections) = try Self.readConnections(connection)
+            return ServerOverview(facts: facts, activity: MySqlExtras.runningTable(connections),
+                                  note: "Connections running something now, longest first. Sleeping connections and server threads are hidden; Activity lists every connection. " + note)
         }
     }
 
@@ -842,31 +838,37 @@ struct MySqlWorkspace: Sendable {
             reading.hideSleeping = hideSleeping
             reading.version = try Self.serverVersion(connection).0
             reading.selfId = Int64(try connection.read("SELECT CONNECTION_ID()", limit: 1).rows.first?.first ?? "") ?? 0
-            var why = ""
-            var rows: QueryResult?
-            let enabled = try connection.read("SELECT @@performance_schema", limit: 1).rows.first?.first
-            if enabled == "1" || enabled == "ON" {
-                do {
-                    rows = try connection.read(MySqlExtras.threadQuery, limit: 1000)
-                    reading.source = "performance_schema.threads"
-                    reading.note = "Every client connection and server thread, from performance_schema.threads."
-                } catch let error as Failure where Self.denied(error) {
-                    why = "Reading performance_schema.threads needs SELECT on it, so this list comes from information_schema.PROCESSLIST."
-                }
-            } else {
-                why = "performance_schema is off, so this list comes from information_schema.PROCESSLIST."
-            }
-            if rows == nil {
-                rows = try connection.read(MySqlExtras.processListQuery, limit: 1000)
-                reading.source = "information_schema.PROCESSLIST"
-                reading.note = why + " Without the PROCESS privilege it lists only this account's connections."
-            }
-            reading.connections = (rows?.rows ?? []).map { row in
-                MySqlExtras.Connection(id: Int64(row[0]) ?? 0, user: row[1], host: row[2], database: row[3], command: row[4],
-                                       seconds: Int64(row[5]) ?? 0, state: row[6], statement: row[7], kind: row[8])
-            }
+            (reading.source, reading.note, reading.connections) = try Self.readConnections(connection)
             return reading
         }
+    }
+
+    /// Every connection, for Activity and the Server view: where it was read from, a note on what that covers, and the list.
+    private static func readConnections(_ connection: Connection) throws -> (String, String, [MySqlExtras.Connection]) {
+        var why = "", source = "", note = ""
+        var rows: QueryResult?
+        let enabled = try connection.read("SELECT @@performance_schema", limit: 1).rows.first?.first
+        if enabled == "1" || enabled == "ON" {
+            do {
+                rows = try connection.read(MySqlExtras.threadQuery, limit: 1000)
+                source = "performance_schema.threads"
+                note = "Every client connection and server thread, from performance_schema.threads."
+            } catch let error as Failure where Self.denied(error) {
+                why = "Reading performance_schema.threads needs SELECT on it, so this list comes from information_schema.PROCESSLIST."
+            }
+        } else {
+            why = "performance_schema is off, so this list comes from information_schema.PROCESSLIST."
+        }
+        if rows == nil {
+            rows = try connection.read(MySqlExtras.processListQuery, limit: 1000)
+            source = "information_schema.PROCESSLIST"
+            note = why + " Without the PROCESS privilege it lists only this account's connections."
+        }
+        let connections = (rows?.rows ?? []).map { row in
+            MySqlExtras.Connection(id: Int64(row[0]) ?? 0, user: row[1], host: row[2], database: row[3], command: row[4],
+                                   seconds: Int64(row[5]) ?? 0, state: row[6], statement: row[7], kind: row[8])
+        }
+        return (source, note, connections)
     }
 
     func statementDigests() throws -> QueryResult {
@@ -1225,6 +1227,13 @@ struct MySqlWorkspace: Sendable {
               MySqlExtras.isMoment("2024-06-01 00:00:00.000000"), !MySqlExtras.isMoment("2024-06-01' OR 1"),
               MySqlExtras.percent(1) == "100%", MySqlExtras.percent(0.125) == "12.5%", MySqlExtras.percent(0.0025) == "0.25%" else {
             throw Failure("Routine signatures, event schedules or the time travel slider were wrong.")
+        }
+        // Server status reads the same connections as Activity, and lists the running ones: at least this check's own.
+        let server = try MySqlWorkspace(address: uri).serverStatus()
+        guard let command = server.activity.columns.firstIndex(of: "Command"), !server.activity.rows.isEmpty,
+              server.activity.rows.allSatisfy({ $0[command] != "Sleep" && $0[command] != "Daemon" }),
+              server.note.contains("Activity lists every connection") else {
+            throw Failure("\(engine) server status was read wrongly: \(server.note)")
         }
         if environment["DBCOWBOY_TEST_MYSQL_EXTRAS"] == "1" {
             let session = try MySqlWorkspace(address: uri.replacingOccurrences(of: "/cowboy_fixture", with: "/cowboy_extras"))

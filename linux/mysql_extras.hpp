@@ -715,6 +715,19 @@ inline bool background(const Connection& c) {
     return (daemon && c.statement.empty()) || c.user == "event_scheduler" || c.user == "system user";
 }
 
+// The Server view's activity: connections running a statement (not sleeping, not server threads), longest first.
+inline Result runningTable(const std::vector<Connection>& connections) {
+    std::vector<const Connection*> running;
+    for (const auto& c : connections) if (!sleeping(c) && !background(c)) running.push_back(&c);
+    std::ranges::stable_sort(running, [](const Connection* a, const Connection* b) { return a->seconds != b->seconds ? a->seconds > b->seconds : a->id < b->id; });
+    auto table = Figures::table({"Connection", "User", "Host", "Database", "Command", "Seconds", "State", "Statement"});
+    for (size_t i = 0; i < running.size() && i < 100; ++i) {
+        const auto* c = running[i];
+        Figures::addRow(table, {std::to_string(c->id), c->user, c->host, c->database, c->command, std::to_string(c->seconds), c->state, c->statement.substr(0, 300)});
+    }
+    return table;
+}
+
 inline InsightReport activityReport(const ActivityReading& reading) {
     std::vector<const Connection*> shown, running, top;
     for (const auto& c : reading.connections) {

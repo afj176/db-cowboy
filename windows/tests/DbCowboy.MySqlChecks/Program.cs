@@ -239,7 +239,8 @@ Require(plugins.MariaDb == mariaDb && plugins.ListsAvailable == mariaDb &&
 var serverStatus = await session.ServerStatus(deadline.Token);
 Require(serverStatus.Facts.Any(fact => fact.Name == "Version" && fact.Value.Length > 0) &&
     serverStatus.Facts.Any(fact => fact.Name == "Connections") &&
-    serverStatus.Activity.Columns.Contains("Statement") && serverStatus.Activity.Rows.Count >= 1,
+    serverStatus.Activity.Columns.Contains("Statement") && serverStatus.Activity.Rows.Count >= 1 &&
+    serverStatus.Activity.Rows.Cast<DataRow>().All(row => (string)row["Command"] is not ("Sleep" or "Daemon")) && serverStatus.ActivityNote.Contains("Activity lists every connection"),
     "MySQL or MariaDB server status or activity failed.");
 // Search: the cowboy_search database (mysql-search.sql) has a FULLTEXT index; MariaDB 11.7+ also has vector tables
 // (mariadb-vectors.sql), and anything older says what vectors need.

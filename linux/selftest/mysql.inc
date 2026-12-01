@@ -181,7 +181,9 @@ int runMySqlCheck() {
             auto hasFact = [](const ServerOverview& overview, const char* name) { return std::ranges::any_of(overview.facts, [&](const auto& fact) { return fact.name == name && !fact.value.empty(); }); };
             const auto status = mysql.serverStatus(nullptr);
             require(hasFact(status, "Version") && hasFact(status, "Connections") && !status.activity.rows.empty() &&
-                std::ranges::find(status.activity.columns, "Statement") != status.activity.columns.end(), "MySQL or MariaDB server status failed.");
+                std::ranges::find(status.activity.columns, "Statement") != status.activity.columns.end() &&
+                std::ranges::none_of(status.activity.rows, [](const auto& row) { return row[4] == "Sleep" || row[4] == "Daemon"; }) &&
+                status.note.find("Activity lists every connection") != std::string::npos, "MySQL or MariaDB server status failed.");
             // Search: the cowboy_search database (mysql-search.sql) has a FULLTEXT index; MariaDB 11.7+ also has vector tables
             // (mariadb-vectors.sql), and anything older says what vectors need.
             {

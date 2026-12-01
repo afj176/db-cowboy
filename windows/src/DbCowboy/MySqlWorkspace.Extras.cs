@@ -341,16 +341,27 @@ internal sealed partial class MySqlWorkspace
         var reading = new MySqlExtras.ActivityReading { HideSleeping = hideSleeping };
         (reading.Version, _) = await ServerVersion(connection, transaction, token).ConfigureAwait(false);
         reading.Self = long.Parse((await Rows(connection, transaction, "SELECT CONNECTION_ID()", token).ConfigureAwait(false))[0][0], CultureInfo.InvariantCulture);
-        var why = "";
+        var (source, note, connections) = await ReadConnections(connection, transaction, token).ConfigureAwait(false);
+        (reading.Source, reading.Note) = (source, note);
+        reading.Connections.AddRange(connections);
+        return reading;
+    });
+
+    /// <summary>Every connection, for Activity and the Server view: where it was read from, a note on what that covers, and the list.</summary>
+    static async Task<(string Source, string Note, List<MySqlExtras.Connection> Connections)> ReadConnections(MySqlConnection connection,
+        MySqlTransaction transaction, CancellationToken token)
+    {
+        string why = "", source, note;
         List<string[]>? rows = null;
+        source = note = "";
         var enabled = (await Rows(connection, transaction, "SELECT @@performance_schema", token).ConfigureAwait(false))[0][0];
         if (enabled is "1" or "ON")
         {
             try
             {
                 rows = await Rows(connection, transaction, MySqlExtras.ThreadQuery, token, 1000).ConfigureAwait(false);
-                reading.Source = "performance_schema.threads";
-                reading.Note = "Every client connection and server thread, from performance_schema.threads.";
+                source = "performance_schema.threads";
+                note = "Every client connection and server thread, from performance_schema.threads.";
             }
             catch (MySqlException error) when (!token.IsCancellationRequested && Denied(error))
             {
@@ -361,12 +372,11 @@ internal sealed partial class MySqlWorkspace
         if (rows is null)
         {
             rows = await Rows(connection, transaction, MySqlExtras.ProcessListQuery, token, 1000).ConfigureAwait(false);
-            reading.Source = "information_schema.PROCESSLIST";
-            reading.Note = why + " Without the PROCESS privilege it lists only this account's connections.";
+            source = "information_schema.PROCESSLIST";
+            note = why + " Without the PROCESS privilege it lists only this account's connections.";
         }
-        foreach (var row in rows)
-            reading.Connections.Add(new(long.Parse(row[0], CultureInfo.InvariantCulture), row[1], row[2], row[3], row[4],
-                long.TryParse(row[5], CultureInfo.InvariantCulture, out var seconds) ? seconds : 0, row[6], row[7], row[8]));
-        return reading;
-    });
+        var connections = rows.Select(row => new MySqlExtras.Connection(long.Parse(row[0], CultureInfo.InvariantCulture), row[1], row[2], row[3], row[4],
+            long.TryParse(row[5], CultureInfo.InvariantCulture, out var seconds) ? seconds : 0, row[6], row[7], row[8])).ToList();
+        return (source, note, connections);
+    }
 }

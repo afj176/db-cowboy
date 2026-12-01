@@ -708,13 +708,10 @@ public:
             {"Running now", get("Threads_running")}, {"Queries per second", rate}, {"Slow queries", get("Slow_queries")},
             {"Buffer pool hit rate", requests && reads ? ServerFacts::hitRate(*requests - *reads, *reads) : ""},
             {"Failed connection attempts", get("Aborted_connects")}});
-        overview.activity = connection.rows(R"SQL(
-            SELECT ID AS `Connection`, USER AS `User`, HOST AS `Host`, DB AS `Database`, COMMAND AS `Command`,
-                   TIME AS `Seconds`, STATE AS `State`, LEFT(INFO, 300) AS `Statement`
-            FROM information_schema.PROCESSLIST WHERE COMMAND NOT IN ('Sleep', 'Daemon', 'Binlog Dump')
-            ORDER BY TIME DESC LIMIT 100
-        )SQL", 100);
-        overview.note = "Connections running something now, longest first. Idle connections are hidden. Without the PROCESS privilege only this account's connections are listed.";
+        // The same connections the Activity view reads (README, MySQL and MariaDB extras), running ones only.
+        const auto [source, note, connections] = readConnections(connection);
+        overview.activity = MySqlExtras::runningTable(connections);
+        overview.note = "Connections running something now, longest first. Sleeping connections and server threads are hidden; Activity lists every connection. " + note;
         return overview;
     }
 
@@ -969,14 +966,20 @@ public:
         reading.hideSleeping = hideSleeping;
         reading.version = serverVersion(connection).first;
         reading.self = std::stoll(connection.rows("SELECT CONNECTION_ID()", 1).rows.at(0).at(0));
-        std::string why;
+        std::tie(reading.source, reading.note, reading.connections) = readConnections(connection);
+        return reading;
+    }
+
+    // Every connection, for Activity and the Server view: where it was read from, a note on what that covers, and the list.
+    static std::tuple<std::string, std::string, std::vector<MySqlExtras::Connection>> readConnections(const Connection& connection) {
+        std::string why, source, note;
         std::optional<Result> rows;
         const auto enabled = connection.rows("SELECT @@performance_schema", 1).rows.at(0).at(0);
         if (enabled == "1" || enabled == "ON") {
             try {
                 rows = connection.rows(MySqlExtras::threadQuery, 1000);
-                reading.source = "performance_schema.threads";
-                reading.note = "Every client connection and server thread, from performance_schema.threads.";
+                source = "performance_schema.threads";
+                note = "Every client connection and server thread, from performance_schema.threads.";
             } catch (const StatementError& error) {
                 if (!denied(error)) throw;
                 why = "Reading performance_schema.threads needs SELECT on it, so this list comes from information_schema.PROCESSLIST.";
@@ -984,13 +987,14 @@ public:
         } else why = "performance_schema is off, so this list comes from information_schema.PROCESSLIST.";
         if (!rows) {
             rows = connection.rows(MySqlExtras::processListQuery, 1000);
-            reading.source = "information_schema.PROCESSLIST";
-            reading.note = why + " Without the PROCESS privilege it lists only this account's connections.";
+            source = "information_schema.PROCESSLIST";
+            note = why + " Without the PROCESS privilege it lists only this account's connections.";
         }
+        std::vector<MySqlExtras::Connection> connections;
         for (const auto& row : rows->rows)
-            reading.connections.push_back({std::stoll(row[0]), row[1], row[2], row[3], row[4],
+            connections.push_back({std::stoll(row[0]), row[1], row[2], row[3], row[4],
                 static_cast<long long>(ServerFacts::number(row[5]).value_or(0)), row[6], row[7], row[8]});
-        return reading;
+        return {source, note, connections};
     }
 
     Result query(const std::string& sql, bool plan, GCancellable* cancel) const {

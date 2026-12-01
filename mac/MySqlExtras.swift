@@ -665,6 +665,17 @@ enum MySqlExtras {
         return (daemon && c.statement.isEmpty) || c.user == "event_scheduler" || c.user == "system user"
     }
 
+    /// The Server view's activity: connections running a statement (not sleeping, not server threads), longest first.
+    static func runningTable(_ connections: [Connection]) -> QueryResult {
+        let running = connections.filter { !sleeping($0) && !background($0) }
+            .sorted { $0.seconds != $1.seconds ? $0.seconds > $1.seconds : $0.id < $1.id }
+        var table = Figures.table(["Connection", "User", "Host", "Database", "Command", "Seconds", "State", "Statement"])
+        for c in running.prefix(100) {
+            addRow(&table, [String(c.id), c.user, c.host, c.database, c.command, String(c.seconds), c.state, String(c.statement.prefix(300))])
+        }
+        return table
+    }
+
     static func activityReport(_ reading: ActivityReading) -> InsightReport {
         let shown = reading.connections.filter { !(reading.hideSleeping && sleeping($0)) }
         let running = reading.connections.filter { !sleeping($0) && !background($0) }

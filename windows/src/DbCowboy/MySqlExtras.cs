@@ -632,6 +632,16 @@ internal static partial class MySqlExtras
     /// <summary>Server threads that show in the list but run no client's statements.</summary>
     public static bool Background(Connection c) => c.Command is "Daemon" or "Binlog Dump" or "Binlog Dump GTID" or "Connect" && c.Statement.Length == 0 || c.User is "event_scheduler" or "system user";
 
+    /// <summary>The Server view's activity: connections running a statement (not sleeping, not server threads), longest first.</summary>
+    public static DataTable RunningTable(IEnumerable<Connection> connections)
+    {
+        var table = ServerFacts.Table("Connection", "User", "Host", "Database", "Command", "Seconds", "State", "Statement");
+        foreach (var c in connections.Where(c => !Sleeping(c) && !Background(c)).OrderByDescending(c => c.Seconds).ThenBy(c => c.Id).Take(100))
+            table.Rows.Add(c.Id.ToString(CultureInfo.InvariantCulture), c.User, c.Host, c.Database, c.Command, c.Seconds.ToString(CultureInfo.InvariantCulture),
+                c.State, c.Statement.Length > 300 ? c.Statement[..300] : c.Statement);
+        return table;
+    }
+
     public static InsightReport ActivityReport(ActivityReading reading)
     {
         var shown = reading.Connections.Where(c => !(reading.HideSleeping && Sleeping(c))).ToList();

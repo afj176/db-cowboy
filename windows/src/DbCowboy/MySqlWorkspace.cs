@@ -376,15 +376,10 @@ internal sealed partial class MySqlWorkspace
             ("Slow queries", Get("Slow_queries")),
             ("Buffer pool hit rate", double.IsFinite(requests) && double.IsFinite(reads) ? ServerFacts.HitRate(requests - reads, reads) : ""),
             ("Failed connection attempts", Get("Aborted_connects")));
-        await using var activity = Command(connection, transaction, """
-            SELECT ID AS `Connection`, USER AS `User`, HOST AS `Host`, DB AS `Database`, COMMAND AS `Command`,
-                   TIME AS `Seconds`, STATE AS `State`, LEFT(INFO, 300) AS `Statement`
-            FROM information_schema.PROCESSLIST WHERE COMMAND NOT IN ('Sleep', 'Daemon', 'Binlog Dump')
-            ORDER BY TIME DESC LIMIT 100
-            """);
-        var running = await Materialize(activity, 100, token).ConfigureAwait(false);
-        return new ServerOverview(facts, running.Table,
-            "Connections running something now, longest first. Idle connections are hidden. Without the PROCESS privilege only this account's connections are listed.");
+        // The same connections the Activity view reads (README, MySQL and MariaDB extras), running ones only.
+        var (_, note, connections) = await ReadConnections(connection, transaction, token).ConfigureAwait(false);
+        return new ServerOverview(facts, MySqlExtras.RunningTable(connections),
+            "Connections running something now, longest first. Sleeping connections and server threads are hidden; Activity lists every connection. " + note);
     });
 
     /// <summary>
