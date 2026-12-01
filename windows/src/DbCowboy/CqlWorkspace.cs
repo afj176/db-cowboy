@@ -20,6 +20,19 @@ internal sealed class CqlWorkspace
     public string Identity => $"{(endpoint.Host.Contains(':') ? $"[{endpoint.Host}]" : endpoint.Host)}:{endpoint.Port}/{endpoint.Keyspace}";
     public string Engine => endpoint.Engine;
     public string Keyspace => endpoint.Keyspace;
+    /// <summary>The consistency level for reads of table data (rows, queries, traces, write times); see <see cref="CqlCells.Levels"/>.</summary>
+    public string ReadConsistency { get; set; } = "LOCAL_ONE";
+
+    static ConsistencyLevel Level(string name) => name switch
+    {
+        "ONE" => ConsistencyLevel.One,
+        "TWO" => ConsistencyLevel.Two,
+        "THREE" => ConsistencyLevel.Three,
+        "QUORUM" => ConsistencyLevel.Quorum,
+        "LOCAL_QUORUM" => ConsistencyLevel.LocalQuorum,
+        "ALL" => ConsistencyLevel.All,
+        _ => ConsistencyLevel.LocalOne
+    };
 
     public CqlWorkspace(string address) { endpoint = Parse(address); }
 
@@ -168,8 +181,11 @@ internal sealed class CqlWorkspace
     }, token);
 
     /// <summary>The table's keys, columns and indexed columns from system_schema, for the data model card.</summary>
-    public Task<CqlModel.Model> Model(Table table, CancellationToken token) => Read(async session =>
+    public Task<CqlModel.Model> Model(Table table, CancellationToken token) => Read(session => ReadModel(session, table.Name, token), token);
+
+    async Task<CqlModel.Model> ReadModel(ISession session, string tableName, CancellationToken token)
     {
+        var table = new Table(tableName, 0, 0);
         var columns = new List<CqlModel.Column>();
         foreach (var row in await Execute(session, new SimpleStatement(
             "SELECT column_name, kind, position, type, clustering_order FROM system_schema.columns WHERE keyspace_name = ? AND table_name = ?",
@@ -182,7 +198,7 @@ internal sealed class CqlWorkspace
             if (row.GetValue<IDictionary<string, string>>("options") is { } options && options.TryGetValue("target", out var target))
                 indexed.Add(CqlModel.IndexTarget(target));
         return new CqlModel.Model(table.Name, columns, indexed.Distinct().OrderBy(name => name, StringComparer.Ordinal).ToArray());
-    }, token);
+    }
 
     /// <summary>The keyspace's indexes and vector columns, with each table's key for labels (README, Cassandra search).</summary>
     public Task<CqlSearch.Reading> SearchTargets(CancellationToken token) => Read(async session =>
@@ -265,7 +281,7 @@ internal sealed class CqlWorkspace
             await Execute(session, new SimpleStatement($"USE {Identifier(endpoint.Keyspace)}"), token).ConfigureAwait(false);
             var statement = Paged(sql, null);
             statement.EnableTracing();
-            var rows = await Execute(session, statement, token).ConfigureAwait(false);
+            var rows = await Execute(session, statement, token, Level(ReadConsistency)).ConfigureAwait(false);
             QueryTrace? trace;
             try { trace = await rows.Info.GetQueryTraceAsync().WaitAsync(TimeSpan.FromSeconds(10), token).ConfigureAwait(false); }
             catch (UnauthorizedException)
@@ -280,8 +296,205 @@ internal sealed class CqlWorkspace
         }, token);
     }
 
+    /// <summary>A value as the workspace shows it, or empty when the column is missing or null.</summary>
+    static string Text(Row row, string column) =>
+        row.GetColumn(column) is null || row.IsNull(column) ? "" : Display(row.GetValue<object>(column), 0);
+
+    static int Count(Row row, string column) =>
+        row.GetColumn(column) is null || row.IsNull(column) ? 0 : row.GetValue<object>(column) is IEnumerable items ? items.Cast<object>().Count() : 0;
+
+    /// <summary>
+    /// Every node with its data center, rack, release, tokens, host ID and schema version, and on ScyllaDB the tablets
+    /// of each table from system.tablets (README, Cassandra cluster).
+    /// </summary>
+    public Task<CqlCluster.Reading> Topology(CancellationToken token) => Read(async session =>
+    {
+        var reading = new CqlCluster.Reading { Engine = endpoint.Engine, Keyspace = endpoint.Keyspace };
+        foreach (var row in await Execute(session, new SimpleStatement(
+            "SELECT broadcast_address, listen_address, data_center, rack, release_version, tokens, host_id, schema_version FROM system.local WHERE key = 'local'"), token).ConfigureAwait(false))
+            reading.Nodes.Add(new(Text(row, "broadcast_address").OrIfEmpty(Text(row, "listen_address")).OrIfEmpty(endpoint.Host), Text(row, "data_center"), Text(row, "rack"),
+                Text(row, "release_version"), Count(row, "tokens"), Text(row, "host_id"), Text(row, "schema_version"), true));
+        foreach (var table in new[] { "system.peers_v2", "system.peers" })
+        {
+            try
+            {
+                foreach (var row in (await Execute(session, new SimpleStatement(
+                    $"SELECT peer, data_center, rack, release_version, tokens, host_id, schema_version FROM {table}"), token).ConfigureAwait(false)).Take(1000))
+                    reading.Nodes.Add(new(Text(row, "peer"), Text(row, "data_center"), Text(row, "rack"), Text(row, "release_version"), Count(row, "tokens"),
+                        Text(row, "host_id"), Text(row, "schema_version"), false));
+                break;
+            }
+            catch (InvalidQueryException) { }
+        }
+        if (endpoint.Engine != "ScyllaDB") { reading.TabletNote = CqlCluster.CassandraTablets; return reading; }
+        try
+        {
+            var tablets = new Dictionary<(string, string), (int Count, Dictionary<string, int> Replicas)>();
+            foreach (var row in (await Execute(session, new SimpleStatement("SELECT keyspace_name, table_name, replicas FROM system.tablets"), token).ConfigureAwait(false)).Take(200_000))
+            {
+                var key = (Text(row, "keyspace_name"), Text(row, "table_name"));
+                if (!tablets.TryGetValue(key, out var entry)) tablets[key] = entry = (0, new(StringComparer.OrdinalIgnoreCase));
+                entry.Count++;
+                if (!row.IsNull("replicas") && row.GetValue<object>("replicas") is IEnumerable replicas)
+                    foreach (var replica in replicas)
+                        if (replica is System.Runtime.CompilerServices.ITuple { Length: > 0 } pair && pair[0]?.ToString() is { } host)
+                            entry.Replicas[host] = entry.Replicas.GetValueOrDefault(host) + 1;
+                tablets[key] = entry;
+            }
+            reading.Tablets.AddRange(tablets.OrderBy(t => t.Key.Item1, StringComparer.Ordinal).ThenBy(t => t.Key.Item2, StringComparer.Ordinal)
+                .Select(t => new CqlCluster.TabletTable(t.Key.Item1, t.Key.Item2, t.Value.Count, t.Value.Replicas)));
+            if (reading.Tablets.Count == 0) reading.TabletNote = CqlCluster.NoTablets;
+        }
+        catch (UnauthorizedException) { reading.TabletNote = CqlCluster.Denied("system.tablets"); }
+        catch (InvalidQueryException) { reading.TabletNote = "This ScyllaDB has no system.tablets; tablets need ScyllaDB 6.0 or later."; }
+        return reading;
+    }, token);
+
+    /// <summary>ScyllaDB's records of large partitions, rows and cells in this keyspace (README, Cassandra hot spots).</summary>
+    public Task<CqlCluster.Spots> HotSpots(CancellationToken token) => Read(async session =>
+    {
+        var spots = new CqlCluster.Spots { Engine = endpoint.Engine, Keyspace = endpoint.Keyspace };
+        if (endpoint.Engine != "ScyllaDB") return spots;
+        var denied = new List<string>();
+        foreach (var (table, kind, size) in new[] { ("large_partitions", "partition", "partition_size"), ("large_rows", "row", "row_size"), ("large_cells", "cell", "cell_size") })
+        {
+            try
+            {
+                foreach (var row in (await Execute(session, new SimpleStatement($"SELECT * FROM system.{table}"), token).ConfigureAwait(false)).Take(5000))
+                {
+                    if (Text(row, "keyspace_name") != endpoint.Keyspace) { spots.Elsewhere++; continue; }
+                    spots.Items.Add(new(kind, Text(row, "table_name"), (long)ServerFacts.Number(Text(row, size)), Text(row, "partition_key"), Text(row, "clustering_key"),
+                        Text(row, "column_name"), (long)Math.Max(0, ServerFacts.Number(Text(row, "rows")) is var n && double.IsFinite(n) ? n : 0), Text(row, "compaction_time")));
+                }
+            }
+            catch (UnauthorizedException) { denied.Add("system." + table); }
+            catch (InvalidQueryException) { spots.Note = $"This ScyllaDB has no system.{table}."; }
+        }
+        if (denied.Count > 0) spots.Note = CqlCluster.Denied(string.Join(", ", denied));
+        return spots;
+    }, token);
+
+    /// <summary>
+    /// Thread pools, caches, running compactions and clients from Cassandra 4.0+ virtual tables, or ScyllaDB's
+    /// system.clients and system.runtime_info (README, Cassandra node health).
+    /// </summary>
+    public Task<CqlCluster.Health> Health(CancellationToken token) => Read(async session =>
+    {
+        var health = new CqlCluster.Health { Engine = endpoint.Engine };
+        var scylla = endpoint.Engine == "ScyllaDB";
+        async Task<System.Data.DataTable?> Table(string key, string source, string columns)
+        {
+            try { return Materialize(await Execute(session, new SimpleStatement($"SELECT {columns} FROM {source}"), token).ConfigureAwait(false)).Rows; }
+            catch (UnauthorizedException) { health.Notes[key] = CqlCluster.Denied(source); }
+            catch (InvalidQueryException) { health.Notes[key] = CqlCluster.Missing(source, endpoint.Engine); }
+            return null;
+        }
+        if (scylla)
+        {
+            health.Notes["pools"] = "ScyllaDB has no thread pool table: it runs one thread per core and schedules work itself.";
+            health.Notes["caches"] = "ScyllaDB has no caches table; its row cache counters are under Runtime.";
+            health.Notes["tasks"] = "ScyllaDB has no virtual table of running compactions; nodetool compactionstats lists them.";
+            // ScyllaDB's system.clients has no request counts.
+            health.Clients = await Table("clients", "system.clients", "username, driver_name, driver_version, shard_id").ConfigureAwait(false);
+            health.Runtime = await Table("runtime", "system.runtime_info", "group, item, value").ConfigureAwait(false);
+        }
+        else
+        {
+            health.Pools = await Table("pools", "system_views.thread_pools", "name, active_tasks, active_tasks_limit, blocked_tasks, blocked_tasks_all_time, completed_tasks, pending_tasks").ConfigureAwait(false);
+            health.Caches = await Table("caches", "system_views.caches", "name, capacity_bytes, entry_count, hit_ratio, request_count, size_bytes").ConfigureAwait(false);
+            health.Tasks = await Table("tasks", "system_views.sstable_tasks", "keyspace_name, table_name, kind, progress, total, unit").ConfigureAwait(false);
+            health.Clients = await Table("clients", "system_views.clients", "username, driver_name, driver_version, request_count").ConfigureAwait(false);
+        }
+        return health;
+    }, token);
+
+    /// <summary>A table's options from system_schema.tables (and scylla_tables), with its keyspace's replication (README, Cassandra schema).</summary>
+    public Task<CqlSchema.Options> Options(Table table, CancellationToken token) => Read(async session =>
+    {
+        var options = new CqlSchema.Options { Engine = endpoint.Engine, Keyspace = endpoint.Keyspace, Table = table.Name };
+        async Task Add(string source, string label)
+        {
+            var rows = await Execute(session, new SimpleStatement($"SELECT * FROM {source} WHERE keyspace_name = ? AND table_name = ?", endpoint.Keyspace, table.Name), token)
+                .ConfigureAwait(false);
+            var row = rows.FirstOrDefault();
+            if (row is null) return;
+            foreach (var column in rows.Columns)
+                if (column.Name is not ("keyspace_name" or "table_name"))
+                    options.Values.Add(new(column.Name, Text(row, column.Name), label));
+        }
+        await Add("system_schema.tables", "").ConfigureAwait(false);
+        if (options.Values.Count == 0) throw new ArgumentException($"{table.Name} is no longer in system_schema.tables.");
+        var keyspace = (await Execute(session, new SimpleStatement("SELECT replication, durable_writes FROM system_schema.keyspaces WHERE keyspace_name = ?", endpoint.Keyspace), token)
+            .ConfigureAwait(false)).FirstOrDefault();
+        if (keyspace is not null) { options.Replication = Text(keyspace, "replication"); options.DurableWrites = Text(keyspace, "durable_writes").ToLowerInvariant() == "true" ? "Yes" : "No"; }
+        if (endpoint.Engine == "ScyllaDB")
+        {
+            try
+            {
+                await Add("system_schema.scylla_tables", "ScyllaDB").ConfigureAwait(false);
+                var tablets = (await Execute(session, new SimpleStatement("SELECT initial_tablets FROM system_schema.scylla_keyspaces WHERE keyspace_name = ?", endpoint.Keyspace), token)
+                    .ConfigureAwait(false)).FirstOrDefault();
+                options.Tablets = tablets is null || tablets.IsNull("initial_tablets") ? "Off: this keyspace uses vnodes" :
+                    Text(tablets, "initial_tablets") is "0" ? "On" : $"On, starting with {Text(tablets, "initial_tablets")}";
+            }
+            catch (InvalidQueryException) { }
+        }
+        return options;
+    }, token);
+
+    /// <summary>The keyspace's types, materialized views, functions and aggregates, and its DESCRIBE output (README, Cassandra schema).</summary>
+    public Task<CqlSchema.Objects> Objects(CancellationToken token) => Read(async session =>
+    {
+        var objects = new CqlSchema.Objects { Engine = endpoint.Engine, Keyspace = endpoint.Keyspace };
+        Task<RowSet> Schema(string query) => Execute(session, new SimpleStatement(query, endpoint.Keyspace), token);
+        static IReadOnlyList<string> List(Row row, string column) =>
+            row.GetColumn(column) is null || row.IsNull(column) ? [] : (row.GetValue<object>(column) as IEnumerable)?.Cast<object>().Select(o => o?.ToString() ?? "").ToList() ?? [];
+        foreach (var row in await Schema("SELECT type_name, field_names, field_types FROM system_schema.types WHERE keyspace_name = ?").ConfigureAwait(false))
+            objects.Types.Add(new(Text(row, "type_name"), CqlSchema.Pairs(List(row, "field_names"), List(row, "field_types"))));
+        foreach (var row in await Schema("SELECT view_name, base_table_name, where_clause, include_all_columns FROM system_schema.views WHERE keyspace_name = ?").ConfigureAwait(false))
+            objects.Views.Add(new(Text(row, "view_name"), Text(row, "base_table_name"), Text(row, "where_clause"), !row.IsNull("include_all_columns") && row.GetValue<bool>("include_all_columns")));
+        foreach (var row in await Schema("SELECT function_name, argument_names, argument_types, return_type, language, called_on_null_input, body FROM system_schema.functions WHERE keyspace_name = ?").ConfigureAwait(false))
+            objects.Functions.Add(new(Text(row, "function_name"), CqlSchema.Pairs(List(row, "argument_names"), List(row, "argument_types")), Text(row, "return_type"),
+                Text(row, "language"), !row.IsNull("called_on_null_input") && row.GetValue<bool>("called_on_null_input"), Text(row, "body")));
+        foreach (var row in await Schema("SELECT aggregate_name, argument_types, state_func, state_type, final_func, initcond, return_type FROM system_schema.aggregates WHERE keyspace_name = ?").ConfigureAwait(false))
+            objects.Aggregates.Add(new(Text(row, "aggregate_name"), string.Join(", ", List(row, "argument_types")), Text(row, "state_func"), Text(row, "state_type"),
+                Text(row, "final_func"), Text(row, "initcond"), Text(row, "return_type")));
+        try
+        {
+            foreach (var row in (await Execute(session, new SimpleStatement($"DESCRIBE KEYSPACE {Identifier(endpoint.Keyspace)}"), token).ConfigureAwait(false)).Take(2000))
+                objects.Describe.Add(new(Text(row, "type"), Text(row, "name"), row.GetColumn("create_statement") is null || row.IsNull("create_statement") ? "" : row.GetValue<string>("create_statement")));
+        }
+        catch (Exception error) when (error is SyntaxError or InvalidQueryException) { objects.DescribeNote = CqlSchema.NoDescribe; }
+        catch (UnauthorizedException) { objects.DescribeNote = "This account may not run DESCRIBE on this keyspace."; }
+        return objects;
+    }, token);
+
+    /// <summary>
+    /// Each cell's write time and remaining TTL for one row of a result, found again by its primary key (README,
+    /// Cassandra cells). <paramref name="value"/> gives a column's shown text, or null when the result lacks it.
+    /// </summary>
+    public Task<(string Key, IReadOnlyList<CqlCells.Cell> Cells)> CellTimes(string table, Func<string, string?> value, CancellationToken token) => Read<(string, IReadOnlyList<CqlCells.Cell>)>(async session =>
+    {
+        var model = await ReadModel(session, table, token).ConfigureAwait(false);
+        if (model.Columns.Count == 0) throw new ArgumentException($"{table} is not a table in {endpoint.Keyspace}.");
+        var plan = CqlCells.Lookup(endpoint.Keyspace, model, value);
+        if (plan.Problem.Length > 0) throw new ArgumentException(plan.Problem);
+        var row = (await Execute(session, new SimpleStatement(plan.Statement), token, Level(ReadConsistency)).ConfigureAwait(false)).FirstOrDefault()
+                  ?? throw new InvalidOperationException("No row has this key any more; it may have been deleted or expired since it was read.");
+        var cells = plan.Others.Where(c => c.Kind is "Partition key" or "Clustering").ToList();
+        for (int i = 0; i < plan.Read.Count; i++)
+        {
+            var c = plan.Read[i];
+            long? written = row.IsNull(i * 3) ? null : row.GetValue<long>(i * 3);
+            int? ttl = row.IsNull(i * 3 + 1) ? null : row.GetValue<int>(i * 3 + 1);
+            cells.Add(new(c.Name, c.Kind == "static" ? "Static" : "Regular", c.Type, row.IsNull(i * 3 + 2) ? "NULL" : Display(row.GetValue<object>(i * 3 + 2), 0), written, ttl, ""));
+        }
+        cells.AddRange(plan.Others.Where(c => c.Kind is not ("Partition key" or "Clustering")));
+        return (plan.Key, cells);
+    }, token);
+
     public Task<Page> Browse(Table table, byte[]? paging, CancellationToken token) => Read(async session =>
-        Materialize(await Execute(session, Paged($"SELECT * FROM {Identifier(endpoint.Keyspace)}.{Identifier(table.Name)}", paging), token)
+        Materialize(await Execute(session, Paged($"SELECT * FROM {Identifier(endpoint.Keyspace)}.{Identifier(table.Name)}", paging), token, Level(ReadConsistency))
             .ConfigureAwait(false)), token);
 
     public Task<Page> Query(string sql, byte[]? paging, CancellationToken token)
@@ -290,7 +503,7 @@ internal sealed class CqlWorkspace
         return Read(async session =>
         {
             await Execute(session, new SimpleStatement($"USE {Identifier(endpoint.Keyspace)}"), token).ConfigureAwait(false);
-            return Materialize(await Execute(session, Paged(sql, paging), token).ConfigureAwait(false));
+            return Materialize(await Execute(session, Paged(sql, paging), token, Level(ReadConsistency)).ConfigureAwait(false));
         }, token);
     }
 
@@ -302,8 +515,8 @@ internal sealed class CqlWorkspace
         return statement;
     }
 
-    static Task<RowSet> Execute(ISession session, SimpleStatement statement, CancellationToken token) =>
-        session.ExecuteAsync(statement.SetConsistencyLevel(ConsistencyLevel.LocalOne)).WaitAsync(token);
+    static Task<RowSet> Execute(ISession session, SimpleStatement statement, CancellationToken token, ConsistencyLevel level = ConsistencyLevel.LocalOne) =>
+        session.ExecuteAsync(statement.SetConsistencyLevel(level)).WaitAsync(token);
 
     static Page Materialize(RowSet rows)
     {

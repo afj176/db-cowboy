@@ -43,6 +43,9 @@ settings = {
     "commitlog_directory": json.dumps(str(root / "commitlog")),
     "saved_caches_directory": json.dumps(str(root / "saved_caches")),
     "cdc_raw_directory": json.dumps(str(root / "cdc_raw")),
+    # The Types and views view lists a materialized view and user-defined functions from cql-extras.cql.
+    "materialized_views_enabled": "true",
+    "user_defined_functions_enabled": "true",
 }
 for key, value in settings.items():
     config = re.sub(rf"^{key}:[^\n]*\n", "", config, flags=re.MULTILINE)
@@ -82,5 +85,12 @@ admin -f "$fixture"
 admin -e "GRANT SELECT ON KEYSPACE system_traces TO cowboy_reader"
 # Storage-attached indexes and vectors for the Search view (Cassandra 5.0+).
 admin -f "$(dirname "$fixture")/cql-search.cql"
+# Types, a materialized view, functions, write times and TTLs, and table options for the cluster, schema and cell
+# views; node health reads Cassandra's virtual tables.
+admin -f "$(dirname "$fixture")/cql-extras.cql"
+admin -f "$(dirname "$fixture")/cql-extras-udf.cql"
+for table in clients thread_pools caches sstable_tasks; do
+    admin -e "GRANT SELECT ON TABLE system_views.$table TO cowboy_reader"
+done
 export DBCOWBOY_TEST_CQL_URI='cassandra://cowboy_reader:cowboy-cql-fixture@127.0.0.1:55497/cowboy_cql_fixture'
 "$@"

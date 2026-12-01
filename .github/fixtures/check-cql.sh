@@ -12,7 +12,12 @@ for engine in cassandra scylla; do
                 --tmpfs /var/lib/cassandra -e MAX_HEAP_SIZE=512M -e HEAP_NEWSIZE=128M \
                 --entrypoint /bin/bash cassandra:5.0 -ec '
                     sed -i -e s/AllowAllAuthenticator/PasswordAuthenticator/ \
-                        -e s/AllowAllAuthorizer/CassandraAuthorizer/ "$CASSANDRA_CONF/cassandra.yaml"
+                        -e s/AllowAllAuthorizer/CassandraAuthorizer/ \
+                        -e "s/^materialized_views_enabled: false/materialized_views_enabled: true/" \
+                        -e "s/^user_defined_functions_enabled: false/user_defined_functions_enabled: true/" \
+                        "$CASSANDRA_CONF/cassandra.yaml"
+                    grep -q "^materialized_views_enabled: true" "$CASSANDRA_CONF/cassandra.yaml"
+                    grep -q "^user_defined_functions_enabled: true" "$CASSANDRA_CONF/cassandra.yaml"
                     exec /usr/local/bin/docker-entrypoint.sh cassandra -f
                 '
         else
@@ -20,7 +25,8 @@ for engine in cassandra scylla; do
                 --tmpfs /var/lib/scylla scylladb/scylla:6.2 \
                 --smp=1 --memory=800M --overprovisioned=1 --developer-mode=1 \
                 --rpc-address=0.0.0.0 --broadcast-rpc-address=127.0.0.1 \
-                --authenticator=PasswordAuthenticator --authorizer=CassandraAuthorizer
+                --authenticator=PasswordAuthenticator --authorizer=CassandraAuthorizer \
+                --compaction-rows-count-warning-threshold=50
         fi
         ready=false
         for attempt in {1..100}; do
@@ -43,6 +49,42 @@ for engine in cassandra scylla; do
             # Storage-attached indexes and vectors for the Search view (Cassandra 5.0+; ScyllaDB 6 has neither).
             docker cp "$(dirname "$fixture")/cql-search.cql" "$container:/tmp/cowboy-search.cql"
             docker exec "$container" cqlsh 127.0.0.1 -u cassandra -p cassandra -f /tmp/cowboy-search.cql
+        fi
+        # Types, a materialized view, write times and TTLs, table options and a 60-row partition for the cluster,
+        # schema and cell views (README, Cassandra cluster, schema and cells); user-defined functions on Cassandra only.
+        docker cp "$(dirname "$fixture")/cql-extras.cql" "$container:/tmp/cowboy-extras.cql"
+        docker exec "$container" cqlsh 127.0.0.1 -u cassandra -p cassandra -f /tmp/cowboy-extras.cql
+        if [[ "$engine" == cassandra ]]; then
+            docker cp "$(dirname "$fixture")/cql-extras-udf.cql" "$container:/tmp/cowboy-extras-udf.cql"
+            docker exec "$container" cqlsh 127.0.0.1 -u cassandra -p cassandra -f /tmp/cowboy-extras-udf.cql
+            # Node health reads these virtual tables (Cassandra 4.0+).
+            for table in thread_pools caches sstable_tasks; do
+                docker exec "$container" cqlsh 127.0.0.1 -u cassandra -p cassandra \
+                    -e "GRANT SELECT ON TABLE system_views.$table TO cowboy_reader"
+            done
+        else
+            # Node health, hot spots and the cluster card's tablets read these ScyllaDB system tables.
+            for table in clients runtime_info large_partitions large_rows large_cells tablets; do
+                docker exec "$container" cqlsh 127.0.0.1 -u cassandra -p cassandra \
+                    -e "GRANT SELECT ON TABLE system.$table TO cowboy_reader"
+            done
+            # Flushing writes the readings partition to an SSTable, where its 60 rows pass the lowered
+            # compaction_rows_count_warning_threshold and land in system.large_partitions.
+            docker exec "$container" curl -fsS -X POST http://localhost:10000/storage_service/keyspace_flush/cowboy_extras
+            recorded=false
+            for attempt in {1..20}; do
+                if docker exec "$container" cqlsh 127.0.0.1 -u cassandra -p cassandra \
+                    -e "SELECT partition_key FROM system.large_partitions WHERE keyspace_name = 'cowboy_extras' AND table_name = 'readings'" |
+                    grep -q probe-1; then
+                    recorded=true
+                    break
+                fi
+                sleep 1
+            done
+            if [[ "$recorded" != true ]]; then
+                echo 'ScyllaDB did not record the large fixture partition.' >&2
+                exit 1
+            fi
         fi
         # Tracing reads back what the server recorded; ScyllaDB doesn't open system_traces to every role.
         docker exec "$container" cqlsh 127.0.0.1 -u cassandra -p cassandra             -e 'GRANT SELECT ON KEYSPACE system_traces TO cowboy_reader'
