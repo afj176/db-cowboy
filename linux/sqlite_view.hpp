@@ -722,6 +722,11 @@ public:
         gtk_list_box_select_row(list, gtk_list_box_get_row_at_index(list, table - relations.begin()));
         if (!wait() || !paging || page != 0 || output.rows.size() != 100 || !output.isNull(0, 1) ||
             enabled(previous) || !enabled(next)) return false;
+        // Row edits: off on the open table, on and off again without staging anything (README, SQLite row edits).
+        if (!edits->verifyToggle(wait, "ship\"ments", [this] { return std::string(gtk_label_get_text(GTK_LABEL(status))); })) {
+            g_printerr("SQLite row edit toggle regression.\n");
+            return false;
+        }
         const auto resultView = [&] {
             auto content = gtk_widget_get_first_child(grid);
             auto scroll = gtk_widget_get_last_child(content);

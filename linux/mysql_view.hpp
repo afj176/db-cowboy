@@ -401,6 +401,11 @@ public:
             !headingIs("shipments · Page 2") || result.rows.size() != 21 ||
             result.rows.front().front() != "101" || result.rows.back().front() != "121" ||
             !gtk_widget_get_sensitive(previous) || gtk_widget_get_sensitive(next)) return false;
+        // Row edits: off on the open table, on and off again without staging anything (README, MySQL row edits).
+        if (!edits->verifyToggle(wait, "shipments", [this] { return std::string(gtk_label_get_text(GTK_LABEL(notice))); })) {
+            g_printerr("MySQL row edit toggle regression.\n");
+            return false;
+        }
 
         auto buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
         gtk_text_buffer_set_text(buffer, "UPDATE shipments SET note = 'blocked'", -1);

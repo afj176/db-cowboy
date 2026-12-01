@@ -176,6 +176,20 @@ public:
     GtkWidget* reviewAction() const { return reviewButton; }
     std::string summaryText() const { return gtk_label_get_text(GTK_LABEL(summary)); }
 
+    // The --startup-check: on an open table the toggle starts off with no actions shown; turned on it describes the table
+    // and offers the actions; turned off it hides them again. Nothing is staged or applied. wait() waits for the
+    // view's operation; message() is the view's latest message.
+    bool verifyToggle(const auto& wait, const std::string& name, const std::function<std::string()>& message) {
+        if (!table || *table != name || enabled() || gtk_widget_get_visible(insertButton) || !gtk_widget_get_sensitive(toggle) ||
+            !gtk_widget_get_visible(bar)) return false;
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(toggle), true);
+        const bool on = wait() && info && info->keyed() && gtk_widget_get_visible(insertButton) && gtk_widget_get_sensitive(insertButton) &&
+            gtk_widget_get_sensitive(editButton) && gtk_widget_get_sensitive(deleteButton) && message() == "Row edits on for " + name;
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(toggle), false);
+        return on && !info && !gtk_widget_get_visible(insertButton) && pending.empty() &&
+            g_strcmp0(gtk_button_get_label(GTK_BUTTON(reviewButton)), "Review changes") == 0;
+    }
+
     GtkWidget* widget() {
         bar = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
         gtk_widget_add_css_class(bar, "staged-changes");
