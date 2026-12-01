@@ -33,6 +33,11 @@ public:
         std::function<Change(const std::string&, Kind, const std::vector<Cell>&, GCancellable*)> capture;
         std::function<std::vector<EngineChanges::Statement>(const Table&, const Change&)> statements;
         std::function<void(const std::vector<Change>&, GCancellable*)> apply;
+        // Engines that apply change by change (Cassandra, ScyllaDB): how the review describes applying, in place of "applies
+        // the remaining changes in one transaction", and each change's values as the engine writes them. apply throws
+        // EngineChanges::PartialApply when it stops part way. Empty for MySQL, MariaDB and SQLite.
+        std::string guidance;
+        std::function<std::string(const Table&, const Change&)> reviewValues;
     };
 
     struct Host {
@@ -531,7 +536,8 @@ public:
         struct Review {
             StagedRowEdits* self;
             GtkWidget *list, *heading, *values, *original, *originalText, *statementText, *remove, *apply, *guidance, *count;
-            std::string engine;
+            std::string engine, stepwise;
+            std::function<std::string(const Table&, const Change&)> describe;
             void fill(int select) {
                 while (auto child = gtk_widget_get_first_child(list)) gtk_list_box_remove(GTK_LIST_BOX(list), child);
                 for (size_t i = 0; i < self->pending.size(); ++i) {
@@ -546,7 +552,7 @@ public:
                     (std::to_string(total) + (total == 1 ? " staged change" : " staged changes")).c_str());
                 const bool canApply = total > 0 && self->enabled();
                 gtk_label_set_text(GTK_LABEL(guidance), total == 0 ? "" : canApply ?
-                    (engine + " applies the remaining changes in one transaction. A conflict rolls back the batch.").c_str() :
+                    (!stepwise.empty() ? stepwise : engine + " applies the remaining changes in one transaction. A conflict rolls back the batch.").c_str() :
                     "You can inspect or remove staged changes. Close this review and enable row edits to apply them.");
                 gtk_button_set_label(GTK_BUTTON(apply), EngineChanges::applyLabel(total).c_str());
                 gtk_widget_set_sensitive(apply, canApply);
@@ -564,7 +570,8 @@ public:
                 }
                 const auto& change = self->pending[static_cast<size_t>(index)];
                 gtk_label_set_text(GTK_LABEL(heading), (std::string(EngineChanges::kindName(change.kind)) + " · " + change.table).c_str());
-                gtk_label_set_text(GTK_LABEL(values), change.reviewValues().c_str());
+                const auto known = self->staged.find(change.table);
+                gtk_label_set_text(GTK_LABEL(values), (describe && known != self->staged.end() ? describe(known->second, change) : change.reviewValues()).c_str());
                 gtk_expander_set_label(GTK_EXPANDER(original), change.kind == Kind::remove ? "Row to delete" : "Original row");
                 gtk_expander_set_expanded(GTK_EXPANDER(original), change.kind == Kind::remove);
                 gtk_label_set_text(GTK_LABEL(originalText), change.reviewOriginal().c_str());
@@ -575,7 +582,8 @@ public:
             }
         };
         auto state = new Review{this, list, heading, values, original, originalText, statementText, remove, apply, guidance, count,
-            engine ? engine->name : std::string("The database")};
+            engine ? engine->name : std::string("The database"), engine ? engine->guidance : std::string(),
+            engine ? engine->reviewValues : nullptr};
         g_object_set_data_full(G_OBJECT(window), "staged-review", state, +[](gpointer data) { delete static_cast<Review*>(data); });
         g_signal_connect(list, "row-selected", G_CALLBACK(+[](GtkListBox*, GtkListBoxRow*, gpointer data) {
             static_cast<Review*>(data)->show();
@@ -631,10 +639,23 @@ public:
         if (!engine) return;
         const auto batch = pending;
         auto weak = std::weak_ptr<bool>(alive);
-        host.work("Applying staged changes…", [batch, engine = *engine](GCancellable* cancel) {
-            engine.apply(batch, cancel);
-        }, [this, weak, count = batch.size()] {
+        // A change-by-change engine may stop part way: what it wrote leaves the batch, the rest stays staged.
+        auto partial = std::make_shared<std::optional<EngineChanges::PartialApply>>();
+        host.work("Applying staged changes…", [batch, engine = *engine, partial](GCancellable* cancel) {
+            try { engine.apply(batch, cancel); }
+            catch (const EngineChanges::PartialApply& stop) { partial->emplace(stop); }
+        }, [this, weak, partial, count = batch.size()] {
             if (!weak.lock()) return;
+            if (*partial) {
+                const auto written = std::min((*partial)->applied, pending.size());
+                pending.erase(pending.begin(), pending.begin() + static_cast<std::ptrdiff_t>(written));
+                if (pending.empty()) staged.clear();
+                refresh();
+                const std::string message = (*partial)->what();
+                say(message);
+                if (written > 0 && host.reload) host.reload(message);
+                return;
+            }
             pending.clear();
             staged.clear();
             refresh();
