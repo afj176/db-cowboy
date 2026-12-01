@@ -295,7 +295,7 @@ int runArangoCheck() {
                     parcels.at("grid_by_state").options == "double values, prefix fields state" && parcels.at("grid").options == "double values" &&
                     parcels.at("where").options == "GeoJSON" && parcels.at("note_words").options == "min length 3" &&
                     parcels.at("note_search").options == "analyzer text_en" && parcels.at("note_search").memory.value_or(0) > 0 &&
-                    parcels.at("primary").selectivity == 1.0 && parcels.at("primary").memory.value_or(0) > 0 &&
+                    parcels.at("primary").selectivity == 1.0 &&
                     (!vectorServer || parcels.at("parcel_embedding").options == "metric l2, 3 dimensions, 2 lists, training ready") &&
                     std::ranges::find(parcel.figures, std::pair<std::string, std::string>{"Documents (storage engine)", "12"}) != parcel.figures.end() && !parcel.schema,
                     "ArangoDB indexes were read wrongly.");

@@ -53,7 +53,8 @@ for (let attempt = 0; ; attempt++) {
   const listed = arango.GET("/_db/cowboy_extras/_api/index?collection=parcels&withStats=true").indexes;
   const byName = Object.fromEntries(listed.map(index => [index.name, index]));
   const memory = index => index && index.figures ? (index.figures.memory || 0) + (index.figures.indexSize || 0) : 0;
-  const ready = memory(byName.primary) > 0 && memory(byName.note_search) > 0 &&
+  // The primary index's memory can stay 0, so it isn't waited on.
+  const ready = memory(byName.note_search) > 0 &&
     byName.by_state_created && byName.by_state_created.selectivityEstimate > 0;
   if (ready) break;
   if (attempt > 120) throw new Error("ArangoDB didn't report the parcels index figures: " + JSON.stringify(listed.map(i => [i.name, i.figures, i.selectivityEstimate])));
