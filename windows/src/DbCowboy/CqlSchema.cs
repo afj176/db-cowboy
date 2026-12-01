@@ -142,7 +142,7 @@ internal static class CqlSchema
 
     public const string ScyllaFunctions = "ScyllaDB 6 keeps user-defined functions and aggregates behind the experimental udf feature (Lua or WebAssembly) and enable_user_defined_functions.";
     public const string CassandraFunctions = "Cassandra creates user-defined functions only when user_defined_functions_enabled is true in cassandra.yaml.";
-    public const string NoDescribe = "This server has no server-side DESCRIBE; it needs Cassandra 4.0 or later, or ScyllaDB 5.4 or later.";
+    public const string NoDescribe = "This server has no server-side DESCRIBE (Cassandra 4.0 and later have it, as does ScyllaDB 6.2).";
 
     /// <summary>"street text, city text" from parallel lists of names and types.</summary>
     public static string Pairs(IReadOnlyList<string> names, IReadOnlyList<string> types) =>

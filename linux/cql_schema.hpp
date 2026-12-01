@@ -139,7 +139,7 @@ struct Objects {
 
 inline const std::string scyllaFunctions = "ScyllaDB 6 keeps user-defined functions and aggregates behind the experimental udf feature (Lua or WebAssembly) and enable_user_defined_functions.";
 inline const std::string cassandraFunctions = "Cassandra creates user-defined functions only when user_defined_functions_enabled is true in cassandra.yaml.";
-inline const std::string noDescribe = "This server has no server-side DESCRIBE; it needs Cassandra 4.0 or later, or ScyllaDB 5.4 or later.";
+inline const std::string noDescribe = "This server has no server-side DESCRIBE (Cassandra 4.0 and later have it, as does ScyllaDB 6.2).";
 
 // The items of a list as the workspace prints it, [a, map<text, int>], split only at top-level commas.
 inline std::vector<std::string> items(const std::string& list) {

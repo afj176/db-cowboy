@@ -225,8 +225,7 @@ Require(objects.Types.SequenceEqual([new CqlSchema.UserType("address", "street t
     (scylla ? objects.Functions.Count == 0 && objects.Aggregates.Count == 0 && objectReport.Sections[2].Note.Contains(CqlSchema.ScyllaFunctions)
         : objects.Functions.Single() is { Name: "capacity_add", Arguments: "total int, value int", Returns: "int", Language: "java", CalledOnNull: true } &&
           objects.Aggregates.Single() is { Name: "total_capacity", Arguments: "int", StateFunction: "capacity_add", StateType: "int", InitialState: "0" }) &&
-    (objects.DescribeNote.Length > 0 || objects.Describe.Any(d => d.Text.Contains("CREATE MATERIALIZED VIEW", StringComparison.Ordinal))) &&
-    (scylla || objects.Describe.Count > 0),
+    objects.DescribeNote.Length == 0 && objects.Describe.Any(d => d.Text.Contains("CREATE MATERIALIZED VIEW", StringComparison.Ordinal)),
     $"CQL schema objects were wrong: {string.Join(" / ", objects.Types)} {string.Join(" / ", objects.Views)} {string.Join(" / ", objects.Functions)} {objects.DescribeNote} {objects.Describe.Count}");
 var depots = (await extras.Browse(extraCatalog.Tables.Single(t => t.Name == "depots"), null, deadline.Token)).Rows;
 string? Shown(DataRow row, string column) => row.Table.Columns.Contains(column) ? row[column] is string text ? text : "NULL" : null;

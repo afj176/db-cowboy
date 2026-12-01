@@ -228,7 +228,7 @@ int runCqlCheck() {
                               objects.functions[0].returns != "int" || objects.functions[0].language != "java" || !objects.functions[0].calledOnNull ||
                               objects.aggregates.size() != 1 || objects.aggregates[0].name != "total_capacity" || objects.aggregates[0].arguments != "int" ||
                               objects.aggregates[0].stateFunction != "capacity_add" || objects.aggregates[0].initialState != "0" || objects.describe.empty()) ||
-                    (objects.describeNote.empty() && std::ranges::none_of(objects.describe, [](const auto& d) { return d.text.find("CREATE MATERIALIZED VIEW") != std::string::npos; })))
+                    !objects.describeNote.empty() || std::ranges::none_of(objects.describe, [](const auto& d) { return d.text.find("CREATE MATERIALIZED VIEW") != std::string::npos; }))
                     throw std::runtime_error("CQL schema objects were wrong: " + objects.describeNote);
                 const auto shownIn = [](const Result& rows, size_t r) {
                     return [rows, r](const std::string& column) -> std::optional<std::string> {

@@ -823,7 +823,7 @@ struct CqlWorkspace: Sendable {
                   aggregate.name == "total_capacity", aggregate.arguments == "int", aggregate.stateFunction == "capacity_add", aggregate.initialState == "0",
                   !objects.describe.isEmpty else { throw Failure("Cassandra functions or DESCRIBE were wrong: \(objects.functions) \(objects.aggregates) \(objects.describeNote)") }
         }
-        guard !objects.describeNote.isEmpty || objects.describe.contains(where: { $0.text.contains("CREATE MATERIALIZED VIEW") }) else {
+        guard objects.describeNote.isEmpty, objects.describe.contains(where: { $0.text.contains("CREATE MATERIALIZED VIEW") }) else {
             throw Failure("CQL DESCRIBE missed the materialized view.")
         }
         func shown(_ rows: QueryResult, _ r: Int) -> (String) -> String? {

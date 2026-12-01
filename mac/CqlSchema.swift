@@ -122,7 +122,7 @@ enum CqlSchema {
 
     static let scyllaFunctions = "ScyllaDB 6 keeps user-defined functions and aggregates behind the experimental udf feature (Lua or WebAssembly) and enable_user_defined_functions."
     static let cassandraFunctions = "Cassandra creates user-defined functions only when user_defined_functions_enabled is true in cassandra.yaml."
-    static let noDescribe = "This server has no server-side DESCRIBE; it needs Cassandra 4.0 or later, or ScyllaDB 5.4 or later."
+    static let noDescribe = "This server has no server-side DESCRIBE (Cassandra 4.0 and later have it, as does ScyllaDB 6.2)."
 
     /// The items of a list as the workspace prints it, [a, map<text, int>], split only at top-level commas.
     static func items(_ list: String) -> [String] {
