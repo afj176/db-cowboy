@@ -641,14 +641,20 @@ struct EngineReadOnlyPill: View {
     let engine: EngineKind
     /// nil for an engine without row edits; else whether "Enable row edits" is on for the open table.
     var rowEdits: Bool? = nil
+    /// What the pill says while row edits are on, for an engine that doesn't apply in one transaction (Cassandra, ScyllaDB).
+    var editingNote: String? = nil
     @ObservedObject private var library = EngineConnectionLibrary.shared
+
+    private var editingText: String {
+        editingNote ?? "Inserts, edits and deletes for this table are staged locally and written only after you review and apply them, in one transaction. The query editor stays read-only."
+    }
     @Environment(\.trail) private var theme
 
     var body: some View {
         TrailReadOnlyPill(editing: rowEdits == true, editable: rowEdits != nil) {
             VStack(alignment: .leading, spacing: 10) {
                 Text(rowEdits == true ? "Row edits on" : "Read-only").font(.trail(15, .bold)).foregroundStyle(theme.ink)
-                Text(rowEdits == true ? "Inserts, edits and deletes for this table are staged locally and written only after you review and apply them, in one transaction. The query editor stays read-only."
+                Text(rowEdits == true ? editingText
                      : rowEdits == false ? "This \(engine.title) connection is read-only. Turn on Enable row edits above a table's rows to stage changes for review; the query editor stays read-only."
                      : "This edition opens \(engine.title) connections read-only. You can browse, filter and inspect; nothing here changes data on the server.")
                     .font(.trail(13)).foregroundStyle(theme.ink2).fixedSize(horizontal: false, vertical: true)
