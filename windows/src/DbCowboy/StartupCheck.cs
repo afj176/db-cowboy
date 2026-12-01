@@ -1038,15 +1038,18 @@ public sealed partial class MainWindow
     {
         var toggle = RequireControl<CheckBox>(route, control => Equals(control.Content, "Enable row edits"), "Enable row edits");
         var insert = RequireControl<Button>(route, control => Equals(control.Content, "Insert row"), "Insert row");
-        if (toggle.IsChecked != false || !toggle.IsEnabled || insert.Visibility == Visibility.Visible || EngineChangesPending)
+        if (toggle.IsChecked != false || !toggle.IsEnabled || StagingShown(insert) || EngineChangesPending)
             throw new InvalidOperationException($"{route} row edits were not off and read-only when {table} opened.");
         toggle.IsChecked = true;
-        await AwaitStartupFixture(() => idle() && insert.Visibility == Visibility.Visible && insert.IsEnabled &&
+        await AwaitStartupFixture(() => idle() && StagingShown(insert) && insert.IsEnabled &&
             notice.Text.StartsWith($"Row edits on for {table}", StringComparison.Ordinal), $"{route} row edits toggle");
         toggle.IsChecked = false;
-        if (insert.Visibility == Visibility.Visible || EngineChangesPending)
+        if (StagingShown(insert) || EngineChangesPending)
             throw new InvalidOperationException($"{route} row edits did not turn off.");
     }
+
+    /// <summary>Whether the staging buttons' row is shown (it is collapsed while row edits are off).</summary>
+    static bool StagingShown(Button insert) => insert.Parent is FrameworkElement row && row.Visibility == Visibility.Visible;
 
     async Task<bool> VerifyMySqlWorkspace(string fixture)
     {
