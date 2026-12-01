@@ -7,6 +7,7 @@
 #include "server_window.hpp"
 #include "insight_window.hpp"
 #include "search_window.hpp"
+#include "redis_windows.hpp"
 
 #include <gtk/gtk.h>
 
@@ -26,6 +27,7 @@ class RedisView : public EnginePage {
     GtkWidget *fieldPattern{}, *entries{}, *details{}, *refresh{}, *backEntries{}, *nextEntries{}, *copyKey{}, *cancel{};
     GtkWidget *previousKeys{}, *previousFields{};
     GtkWidget* copyValue{};
+    GtkWidget* keyShape{};
     GtkWidget *commandPanel{}, *commandText{};
     GtkWidget *valuePreview{}, *valueText{};
     GtkWidget *inspectorTabs{}, *inspectorStack{}, *keyMetadata{}, *keyExpiration{};
@@ -102,6 +104,7 @@ class RedisView : public EnginePage {
         gtk_widget_set_visible(previousKeys, connected && !matchesKeyPattern());
         gtk_widget_set_sensitive(refresh, idle && selected);
         gtk_widget_set_sensitive(copyKey, idle && selected);
+        gtk_widget_set_sensitive(keyShape, idle && selected && connected);
         gtk_widget_set_sensitive(copyValue, idle && entryFor(gtk_list_box_get_selected_row(GTK_LIST_BOX(entries))));
         gtk_widget_set_sensitive(fieldPattern, idle && selected && inspection.type == "hash");
         gtk_widget_set_sensitive(nextEntries, idle && selected && !inspection.cursor.empty() && inspection.cursor != "0"
@@ -671,6 +674,24 @@ public:
                     view->scanKeys(PageMove::first);
                 });
         }), this);
+        // Live server, slow log and latency, streams, Pub/Sub, the console and the cluster (README, Redis views).
+        const auto viewButton = [&](const char* title, const char* tip, void (*open)(GtkWindow*, RedisWindows::Session)) {
+            auto button = gtk_button_new_with_label(title);
+            gtk_widget_add_css_class(button, "flat");
+            gtk_widget_set_tooltip_text(button, tip);
+            gtk_box_append(GTK_BOX(sidebar), button);
+            struct Opener { RedisView* view; void (*open)(GtkWindow*, RedisWindows::Session); };
+            g_signal_connect_data(button, "clicked", G_CALLBACK(+[](GtkButton*, gpointer data) {
+                const auto opener = static_cast<Opener*>(data);
+                if (opener->view->session) opener->open(GTK_WINDOW(opener->view->window), opener->view->session);
+            }), new Opener{this, open}, +[](gpointer data, GClosure*) { delete static_cast<Opener*>(data); }, G_CONNECT_DEFAULT);
+        };
+        viewButton("Live server", "Memory, fragmentation, operations per second, hit rate and clients from INFO every 2 seconds, drawn as sparklines", RedisWindows::liveServer);
+        viewButton("Slow log", "The slow log (SLOWLOG GET) and latency events (LATENCY LATEST and HISTORY) drawn as a chart", RedisWindows::slowLog);
+        viewButton("Streams", "A stream's consumer groups with their lag and pending entries, and stuck or idle consumers", RedisWindows::streams);
+        viewButton("Pub/Sub", "Channels and subscriber counts, and a live view of messages on a channel or pattern", RedisWindows::pubSub);
+        viewButton("Console", "Run read-only Redis commands, with completion and syntax help from COMMAND DOCS", RedisWindows::console);
+        viewButton("Cluster", "Cluster shards, slot ranges and node health, and which slot and node a key belongs to", RedisWindows::cluster);
         sidebarRoot = sidebar;
 
         // Content: Fields / Key details / TTL as a segmented control, then the selected view.
@@ -699,8 +720,16 @@ public:
             gdk_clipboard_set_text(gtk_widget_get_clipboard(GTK_WIDGET(view->window)), copy.text.c_str());
             set(view->notice, copy.escaped ? "Key copied as a Redis CLI argument." : "Key copied.");
         }), this);
-        for (auto tool : {refresh, copyKey}) gtk_widget_add_css_class(tool, "tool");
-        gtk_box_append(GTK_BOX(inspectorTabs), toolbarRow(switcher, {refresh, copyKey}));
+        // Key shape (README, Redis key shape): a sorted set's histogram, a geo set's scatter, a HyperLogLog or a bitmap.
+        keyShape = gtk_button_new_with_label("Key shape");
+        gtk_widget_set_tooltip_text(keyShape, "Sorted set scores as a histogram, geo positions as a scatter, a HyperLogLog's count or a bitmap's set bits");
+        g_signal_connect_swapped(keyShape, "clicked", G_CALLBACK(+[](RedisView* view) {
+            const int index = view->selectedKey();
+            if (view->operation || !view->session || index < 0 || static_cast<size_t>(index) >= view->page.keys.size()) return;
+            RedisWindows::shape(GTK_WINDOW(view->window), view->session, view->page.keys[index]);
+        }), this);
+        for (auto tool : {refresh, copyKey, keyShape}) gtk_widget_add_css_class(tool, "tool");
+        gtk_box_append(GTK_BOX(inspectorTabs), toolbarRow(switcher, {refresh, copyKey, keyShape}));
         gtk_widget_set_vexpand(inspectorStack, true);
         gtk_box_append(GTK_BOX(inspectorTabs), inspectorStack);
         gtk_widget_set_vexpand(inspectorTabs, true);

@@ -16,5 +16,15 @@
     <Compile Include="../../src/DbCowboy/SearchHits.cs" Link="SearchHits.cs" />
     <Compile Include="../../src/DbCowboy/Figures.cs" Link="Figures.cs" />
     <Compile Include="../../src/DbCowboy/EngineAddress.cs" Link="EngineAddress.cs" />
+    <Compile Include="../../src/DbCowboy/RedisWorkspace.Extras.cs" Link="RedisWorkspace.Extras.cs" />
+    <Compile Include="../../src/DbCowboy/RedisReply.cs" Link="RedisReply.cs" />
+    <Compile Include="../../src/DbCowboy/RedisFigures.cs" Link="RedisFigures.cs" />
+    <Compile Include="../../src/DbCowboy/RedisLatency.cs" Link="RedisLatency.cs" />
+    <Compile Include="../../src/DbCowboy/RedisStreams.cs" Link="RedisStreams.cs" />
+    <Compile Include="../../src/DbCowboy/RedisPubSub.cs" Link="RedisPubSub.cs" />
+    <Compile Include="../../src/DbCowboy/RedisTypes.cs" Link="RedisTypes.cs" />
+    <Compile Include="../../src/DbCowboy/RedisConsole.cs" Link="RedisConsole.cs" />
+    <Compile Include="../../src/DbCowboy/RedisCluster.cs" Link="RedisCluster.cs" />
+    <Compile Include="../../src/DbCowboy/RedisLive.cs" Link="RedisLive.cs" />
   </ItemGroup>
 </Project>
