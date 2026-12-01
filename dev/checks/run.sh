@@ -204,7 +204,7 @@ if has_edition windows; then
             postgres)
                 windows_projects+=(DbCowboy.Checks)
                 [[ $windows_host == 1 ]] && windows_projects+=(DbCowboy.ChartChecks DbCowboy.VectorChecks DbCowboy.ConnectionChecks) ;;
-            sqlite) windows_projects+=(DbCowboy.SqliteChecks) ;;
+            sqlite) [[ $windows_host == 1 ]] && windows_projects+=(DbCowboy.SqliteChecks) ;;
             mongo) windows_projects+=(DbCowboy.MongoChecks) ;;
             redis) windows_projects+=(DbCowboy.RedisChecks) ;;
             mysql) windows_projects+=(DbCowboy.MySqlChecks) ;;
@@ -322,7 +322,15 @@ seed_mongo() {
     set -e
     local root_login=(-u cowboy_root -p cowboy-root-fixture --authenticationDatabase admin)
     dc exec -T mongo mongosh --quiet "${root_login[@]}" /fixtures/mongo.js
-    dc exec -T atlas mongosh --quiet /fixtures/mongo-search.js
+    # mongot can still be starting when mongod reports healthy ("Error connecting to Search Index Management
+    # service"); the search fixture drops and recreates its collection, so it can simply run again.
+    local attempt
+    for attempt in {1..20}; do
+        dc exec -T atlas mongosh --quiet /fixtures/mongo-search.js && break
+        [[ $attempt == 20 ]] && return 1
+        echo "The search fixture failed (attempt $attempt); waiting for mongot."
+        sleep 5
+    done
     dc exec -T mongo mongosh --quiet "${root_login[@]}" /fixtures/mongo-extras.js
     dc exec -T atlas mongosh --quiet /fixtures/mongo-extras.js
     # Reviewed document edits: cowboy_edits and its writer on both servers.
@@ -455,7 +463,8 @@ checks_postgres() {
 checks_sqlite() {
     # DBCOWBOY_TEST_EDITS=1: every edition also checks reviewed row edits on SQLite files it builds itself.
     local edits=(envrun DBCOWBOY_TEST_EDITS=1)
-    has_edition windows && step "Windows: SQLite (DbCowboy.SqliteChecks)" "${edits[@]}" win DbCowboy.SqliteChecks
+    # The Windows SQLite workspace identifies files through kernel32, so its checks need Windows.
+    has_edition windows && [[ $windows_host == 1 ]] && step "Windows: SQLite (DbCowboy.SqliteChecks)" "${edits[@]}" win DbCowboy.SqliteChecks
     has_edition linux && step "Linux: --check-sqlite" "${edits[@]}" linux sqlite
     has_edition mac && step "macOS: SQLite harness" "${edits[@]}" mac run sqlite
 }

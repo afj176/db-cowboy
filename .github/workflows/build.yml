@@ -341,8 +341,6 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
-          cache: true
-          cache-dependency-path: windows/**/packages.lock.json
       - uses: docker/setup-buildx-action@v3
       # run.sh builds these images when they are missing; building them here keeps their layers in the Actions cache.
       - uses: docker/build-push-action@v6
