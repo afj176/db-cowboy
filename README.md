@@ -117,14 +117,43 @@ cpack --config linux/artifacts/CPackConfig.cmake -B linux/artifacts
 
 ### Checks
 
-The [Native builds](.github/workflows/build.yml) workflow gives each edition its own jobs: `windows` packages and
-tests the Windows app (with `windows-data` running its data layer against live servers), `mac` builds and tests the
-macOS app on a Mac, and `linux` builds, packages and tests the Linux app. No job builds or depends on another
-edition. The checks use disposable PostgreSQL, MongoDB, Redis, SQLite, MySQL, MariaDB, ArangoDB, Cassandra and
-ScyllaDB servers, seeded from [`.github/fixtures`](.github/fixtures). Search runs against MongoDB Atlas local (mongod with
-mongot), MariaDB 11.8 for vectors, and a second ArangoDB started with `--vector-index`. The fixtures also include optional extension
-data (Citus, pgmq, pg_cron, PostGIS, TimescaleDB) for checks that run when you set the matching `DBCOWBOY_TEST_*`
-variable against such a server. Locally:
+The [Native builds](.github/workflows/build.yml) workflow builds, packages and verifies each edition in its own job
+(`windows`, `mac`, `linux`) and runs only the checks that need no database: parsers, charts, packaging, and each app's
+window startup without a server. No job builds or depends on another edition.
+
+Everything that needs a database runs locally with [`dev/checks/run.sh`](dev/checks/run.sh). It needs Docker and, for
+the Windows edition, the .NET 10 SDK; run it from Git Bash (or `dev/checks/run.ps1` from PowerShell). It starts
+disposable PostgreSQL (pgvector), MongoDB, MongoDB Atlas local (Search and change streams), Redis and a one-node Redis
+Cluster, MySQL 8.4, MariaDB 11.8 and 11.4, ArangoDB (and a second one with `--vector-index`), Cassandra 5.0 and
+ScyllaDB 6.2 from [`dev/checks/compose.yml`](dev/checks/compose.yml), seeds them from
+[`.github/fixtures`](.github/fixtures), and then checks every edition against them:
+
+- **Windows**: the `windows/tests` checks projects with `dotnet run`, and the published app's `--startup-check`
+  against the servers.
+- **Linux**: builds the app in [`dev/checks/linux.Dockerfile`](dev/checks/linux.Dockerfile) and runs every
+  `--check-*`, the PostgreSQL `--check` with its SSH server, TLS and gnome-keyring fixtures, and `--startup-check`
+  under Xvfb.
+- **macOS**: compiles the data layer for each engine with Swift for Linux
+  ([`mac/tests/foundation`](mac/tests/foundation)) and runs its checks. These cover the macOS data layer, not its
+  windows; the app's own `--check` and `--startup-check` against servers still need a Mac
+  (`.github/fixtures/mysql-macos.sh` and `check-cassandra-native.sh` show the Homebrew setup).
+
+```sh
+dev/checks/run.sh                                  # everything (each run starts from fresh servers)
+dev/checks/run.sh --engine redis --edition linux   # one engine on one edition
+dev/checks/run.sh --engine mysql,arango --keep     # leave the servers running afterwards
+dev/checks/run.sh --reuse --keep --engine mysql    # check again against the kept servers
+dev/checks/run.sh --no-startup                     # skip the window startup checks
+docker compose -p dbcowboy-checks down -v          # stop kept servers
+```
+
+The servers listen on 127.0.0.1 ports 46000 to 46800. A summary lists every step with its time, logs go to
+`dev/checks/.out/logs`, and the script exits non-zero if anything failed. The Cassandra fixture rows have a one-hour
+TTL, so reuse kept CQL servers within the hour. The fixtures also include optional extension data (Citus, pgmq,
+pg_cron, PostGIS, TimescaleDB) for checks that run when you set the matching `DBCOWBOY_TEST_*` variable against such a
+server.
+
+Without Docker, the checks run against any disposable server you point them at:
 
 ```powershell
 # Windows: parsers and charts need no database
@@ -142,7 +171,7 @@ DBCOWBOY_TEST_URL=postgresql://… dbcowboy --check # PostgreSQL data layer agai
 dbcowboy --startup-check                          # opens the window and drives the UI
 ```
 
-The macOS app runs `--startup-check` the same way, and `mac/tests` covers its packaging script.
+The macOS app runs `--check-*` and `--startup-check` the same way, and `mac/tests` covers its packaging script.
 
 ### Releases
 
