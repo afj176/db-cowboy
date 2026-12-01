@@ -50,6 +50,109 @@ Require(groups.Select(group => group.Label).SequenceEqual(["shipment:*", "0xFF:*
     groups[3].Keys.SequenceEqual(namespacedKeys[4..]),
     "Grouping must retain raw keys and separate byte-distinct prefixes with the same displayed name.");
 
+// Slow log and latency, streams, Pub/Sub, key shape, console, cluster and live server: the pure parts.
+Require(RedisConsole.Tokenize("""GET "a b" 'c d' "x\"y" "\x41\n" plain""").SequenceEqual(["GET", "a b", "c d", "x\"y", "A\n", "plain"]) &&
+    RedisConsole.Tokenize("   ").Count == 0, "The Redis console split a command line wrongly.");
+try { RedisConsole.Tokenize("GET \"open"); throw new InvalidOperationException("An unclosed quote was accepted."); } catch (ArgumentException) { }
+RedisConsole.Info Described(string name, string flags, string categories) => new(name, flags.Split(' ', StringSplitOptions.RemoveEmptyEntries), categories.Split(' ', StringSplitOptions.RemoveEmptyEntries), 1, 1, 1);
+Require(RedisConsole.Refusal("get", Described("get", "readonly fast", "@read @string @fast")) == "" &&
+    RedisConsole.Refusal("set", Described("set", "write denyoom", "@write @string")).Contains("writes data") &&
+    RedisConsole.Refusal("flushall", Described("flushall", "write", "@keyspace @write @slow @dangerous")).Contains("writes data") &&
+    RedisConsole.Refusal("slowlog|get", Described("slowlog|get", "admin loading stale", "@admin @slow @dangerous")).Contains("administrative") &&
+    RedisConsole.Refusal("keys", Described("keys", "readonly", "@keyspace @read @slow @dangerous")).Contains("dangerous") &&
+    RedisConsole.Refusal("eval", Described("eval", "noscript stale may_replicate", "@slow @scripting")).Contains("may_replicate") &&
+    RedisConsole.Refusal("subscribe", Described("subscribe", "pubsub noscript", "@pubsub @slow")).Contains("Pub/Sub view") &&
+    RedisConsole.Refusal("xread", Described("xread", "readonly blocking", "@read @stream @blocking")).Contains("block") &&
+    RedisConsole.Refusal("select", Described("select", "loading stale fast", "@keyspace @fast")).Contains("connection") &&
+    RedisConsole.Refusal("nope", null).Contains("doesn't know"),
+    "The Redis console refused the wrong commands.");
+Require(RedisConsole.Complete("xin", ["xinfo", "xinfo|groups", "xadd", "get"]).SequenceEqual(["XINFO"]) &&
+    RedisConsole.Complete("XINFO GR", ["xinfo", "xinfo|groups", "xinfo|stream", "xinfo|help"]).SequenceEqual(["XINFO GROUPS"]) &&
+    RedisConsole.LookupName(["XINFO", "groups", "k"], ["xinfo", "xinfo|groups"]) == "xinfo|groups" && RedisConsole.LookupName(["GET", "k"], ["get"]) == "get",
+    "Redis console completion was wrong.");
+RedisNode Doc(params (string Name, RedisNode Value)[] fields) => RedisNode.List(fields.SelectMany(f => new[] { RedisNode.Of(f.Name), f.Value }).ToArray());
+var zrangeDocs = RedisNode.List(RedisNode.Of("zrange"), Doc(("summary", RedisNode.Of("Returns members in a sorted set within a range of indexes.")), ("since", RedisNode.Of("1.2.0")),
+    ("arguments", RedisNode.List(
+        Doc(("name", RedisNode.Of("key")), ("type", RedisNode.Of("key")), ("display_text", RedisNode.Of("key"))),
+        Doc(("name", RedisNode.Of("start")), ("type", RedisNode.Of("string")), ("display_text", RedisNode.Of("start"))),
+        Doc(("name", RedisNode.Of("sortby")), ("type", RedisNode.Of("oneof")), ("flags", RedisNode.List(RedisNode.Of("optional"))), ("arguments", RedisNode.List(
+            Doc(("name", RedisNode.Of("byscore")), ("type", RedisNode.Of("pure-token")), ("token", RedisNode.Of("BYSCORE"))),
+            Doc(("name", RedisNode.Of("bylex")), ("type", RedisNode.Of("pure-token")), ("token", RedisNode.Of("BYLEX")))))),
+        Doc(("name", RedisNode.Of("limit")), ("type", RedisNode.Of("block")), ("token", RedisNode.Of("LIMIT")), ("flags", RedisNode.List(RedisNode.Of("optional"))), ("arguments", RedisNode.List(
+            Doc(("name", RedisNode.Of("offset")), ("type", RedisNode.Of("integer")), ("display_text", RedisNode.Of("offset"))),
+            Doc(("name", RedisNode.Of("count")), ("type", RedisNode.Of("integer")), ("display_text", RedisNode.Of("count")))))),
+        Doc(("name", RedisNode.Of("member")), ("type", RedisNode.Of("string")), ("display_text", RedisNode.Of("member")), ("flags", RedisNode.List(RedisNode.Of("multiple"))))))));
+Require(RedisConsole.Syntax(zrangeDocs) == "ZRANGE key start [BYSCORE | BYLEX] [LIMIT offset count] member [member ...] — Returns members in a sorted set within a range of indexes. (since 1.2.0)",
+    $"Redis syntax help was wrong: {RedisConsole.Syntax(zrangeDocs)}");
+var consoleRows = RedisConsole.Rows(RedisNode.List(RedisNode.Of("a"), RedisNode.List(RedisNode.Of(5), RedisNode.Nil), RedisNode.List()));
+Require(consoleRows.SequenceEqual([("1", "text", "a"), ("2.1", "integer", "5"), ("2.2", "nil", "(nil)"), ("3", "array", "(empty)")]),
+    "Redis console replies were numbered wrongly.");
+Require(RedisCluster.KeySlot("123456789") == 12739 && RedisCluster.KeySlot("foo") == 12182 && RedisCluster.KeySlot("{user1000}.following") == RedisCluster.KeySlot("user1000") &&
+    RedisCluster.KeySlot("foo{}{bar}") == RedisCluster.KeySlot("foo{}{bar}"u8) && RedisCluster.KeySlot("foo{}{bar}") != RedisCluster.KeySlot("bar") &&
+    RedisCluster.HashTag("{cargo}:north") == "cargo" && RedisCluster.HashTag("a{}b") == "", "Redis Cluster key slots were wrong.");
+var (nodeShards, nodeSelf) = RedisCluster.ParseNodes(
+    "07c3 10.0.0.1:7000@17000 myself,master - 0 0 1 connected 0-5460 7000\n" +
+    "a1b2 10.0.0.2:7001@17001 master - 0 0 2 connected 5461-16383\n" +
+    "ffee 10.0.0.3:7002@17002 slave a1b2 0 0 2 connected\n" +
+    "dead 10.0.0.4:7003@17003 master,fail - 0 0 3 disconnected\n");
+Require(nodeSelf == "07c3" && nodeShards.Count == 3 && nodeShards[0].Ranges.SequenceEqual([(0, 5460), (7000, 7000)]) && nodeShards[0].SlotCount == 5462 &&
+    nodeShards[1].Nodes.Count == 2 && nodeShards[1].Nodes[1] is { Role: "replica", Endpoint: "10.0.0.3:7002", Health: "online" } &&
+    nodeShards[2].Nodes[0].Health == "failed" && RedisCluster.Owner(nodeShards, 7000)?.Primary?.Id == "07c3" && RedisCluster.Owner(nodeShards, 6000)?.Primary?.Id == "a1b2",
+    "CLUSTER NODES was read wrongly.");
+var nodeReport = RedisCluster.Report(new RedisCluster.Reading { Enabled = true, Source = "CLUSTER NODES", Myself = "07c3", LookupKey = "foo", Slot = 12182 }.Also(r => r.Shards.AddRange(nodeShards)));
+Require(nodeReport.Figure!.Marks.Count(m => m.Kind == "Rect" && m.Role.StartsWith("series:")) >= 4 && nodeReport.Facts.Any(f => f.Name == "Key foo" && f.Value.Contains("10.0.0.2:7001")) &&
+    nodeReport.Sections[0].Table.Rows.Count == 3, "The Redis Cluster report was wrong.");
+Require(RedisStreams.State(2, 10 * 60_000).State == "Stuck" && RedisStreams.State(2, 1000).State == "Active" && RedisStreams.State(0, 2 * 3_600_000).State == "Idle" &&
+    RedisStreams.State(0, 1000).State == "Active", "Redis stream consumer states were wrong.");
+Require(RedisTypes.LooksGeo([3471579339700058, 3471579339700001]) && !RedisTypes.LooksGeo([1, 2, 3]) && !RedisTypes.LooksGeo([3471579339700058.5]) && !RedisTypes.LooksGeo([]) &&
+    RedisTypes.Hyperloglog("HYLL\x01rest"u8) == (true, "sparse") && RedisTypes.Hyperloglog("HYLL\0"u8) == (true, "dense") && !RedisTypes.Hyperloglog("plain"u8).Hll &&
+    RedisTypes.Positions([0b0101_1000, 0, 0b0010_0000]).SequenceEqual([1L, 3, 4, 18]), "Redis key shape detection was wrong.");
+Require(RedisLive.Product(new Dictionary<string, string> { ["redis_version"] = "7.2.4", ["server_name"] = "valkey", ["valkey_version"] = "8.1.0" }) == "Valkey 8.1.0" &&
+    RedisLive.Product(new Dictionary<string, string> { ["redis_version"] = "8.0.2" }) == "Redis 8.0.2" &&
+    RedisLive.Product(new Dictionary<string, string> { ["redis_version"] = "8.0.2", ["server_name"] = "redis" }) == "Redis 8.0.2", "The Redis server name was wrong.");
+var liveA = new RedisLive.Sample(DateTimeOffset.Now, new Dictionary<string, string> { ["keyspace_hits"] = "10", ["keyspace_misses"] = "10", ["used_memory"] = "1000" });
+var liveB = new RedisLive.Sample(DateTimeOffset.Now.AddSeconds(2), new Dictionary<string, string> { ["keyspace_hits"] = "40", ["keyspace_misses"] = "20", ["used_memory"] = "1500" });
+Require(Math.Abs(RedisLive.HitRate(null, liveA) - 0.5) < 1e-9 && Math.Abs(RedisLive.HitRate(liveA, liveB) - 0.75) < 1e-9 && double.IsNaN(RedisLive.HitRate(liveA, liveA)) &&
+    RedisLive.Add(Enumerable.Repeat(liveA, RedisLive.Kept).ToList(), liveB) is { Count: RedisLive.Kept } kept && kept[^1] == liveB, "Redis live hit rates or history were wrong.");
+var monitorOff = RedisLatency.Report(new RedisLatency.Reading { Threshold = RedisLatency.ThresholdFromDoctor("I'm sorry, Dave, I can't do that. Latency monitoring is disabled in this Redis instance."), SlowNote = RedisLatency.SlowLogDenied });
+Require(monitorOff.Facts.Any(f => f.Name == "Latency monitor" && f.Value.StartsWith("Off")) && monitorOff.Sections[1].Note == RedisLatency.MonitorOff &&
+    monitorOff.Sections[0].Note == RedisLatency.SlowLogDenied && monitorOff.Figure is null && RedisLatency.ThresholdFromDoctor("Dave, no latency spike was observed") == "",
+    "The Redis latency report didn't say monitoring is off or the slow log is denied.");
+Require(RedisPubSub.Targets("news  alerts:* news room[12]") is ({ Count: 1 } channels, { Count: 2 } patterns) && channels[0] == "news" && patterns.SequenceEqual(["alerts:*", "room[12]"]),
+    "Redis Pub/Sub targets were split wrongly.");
+try { RedisPubSub.Targets("  "); throw new InvalidOperationException("An empty Pub/Sub target was accepted."); } catch (ArgumentException) { }
+Require(RedisFigures.Bins([1, 2, 3, 4], 2).Select(b => b.Count).SequenceEqual([2L, 2]) && RedisFigures.Bins([5, 5], 4) is [{ Count: 2 }] &&
+    RedisFigures.Sparklines([new("Memory", [1, 2, 3], "3", "teal")], 600).Marks.Count(m => m.Kind == "Line") == 3,
+    "Redis figure layouts were wrong.");
+
+async Task CheckCluster(string address)
+{
+    // A one-node Redis Cluster holding all 16,384 slots (.github/fixtures/redis-cluster.sh).
+    using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+    using var node = await RedisWorkspace.Connect(address, limit.Token);
+    var state = await node.ClusterState("{cargo}:north", limit.Token);
+    var report = RedisCluster.Report(state);
+    Require(node.Cluster && state.Enabled && state.Info.GetValueOrDefault("cluster_state") == "ok" && state.Source == "CLUSTER SHARDS" &&
+        state.Shards is [{ Ranges: [(0, 16383)] } shard] && shard.Primary?.Endpoint.EndsWith(":" + node.Target.Port) == true && shard.Primary.Health == "online" &&
+        state.Slot == RedisCluster.KeySlot("cargo") && state.KeysInSlot == 2 && state.Myself == shard.Primary.Id &&
+        report.Facts.Any(f => f.Name == "Slots assigned" && f.Value.StartsWith("16,384")) && report.Figure is not null,
+        $"The Redis Cluster view was wrong: {state.Note} {string.Join(", ", state.Info.Select(p => p.Key + "=" + p.Value))}");
+    var listed = new HashSet<string>(StringComparer.Ordinal);
+    var at = "0";
+    do
+    {
+        var page = await node.ScanKeys("*", at, limit.Token);
+        foreach (var key in page.Items) listed.Add(Encoding.UTF8.GetString(key));
+        at = page.Cursor;
+    } while (at != "0");
+    var inspected = await node.Inspect("{cargo}:north"u8.ToArray(), "*", "0", limit.Token);
+    var get = await node.RunCommand("GET {cargo}:east", limit.Token);
+    Require(listed.SetEquals(["{cargo}:north", "{cargo}:east", "depot"]) && inspected is { Type: "string", Entries: [{ Value: "crate north" }] } && get.Reply.Value == "crate east",
+        $"Keys on the Redis Cluster node weren't read: {string.Join(", ", listed)}");
+    try { using var numbered = await RedisWorkspace.Connect(address.TrimEnd('/') + "/3", limit.Token); throw new InvalidOperationException("A cluster connection to database 3 was accepted."); }
+    catch (ArgumentException error) when (error.Message.Contains("only database 0")) { }
+}
+
 var fixture = Environment.GetEnvironmentVariable("DBCOWBOY_TEST_REDIS_URI");
 // Saved connections: the address keeps everything but the password, and the password goes back in unchanged.
 foreach (var (full, saved, secret) in new[]
@@ -67,10 +170,12 @@ foreach (var (full, saved, secret) in new[]
 Require(RedisWorkspace.Parse(RedisWorkspace.SplitPassword("redis://:secret@127.0.0.1/1").Address).Password is null,
     "A saved Redis address without a user must parse with no password.");
 
+var clusterFixture = Environment.GetEnvironmentVariable("DBCOWBOY_TEST_REDIS_CLUSTER_URI");
+if (clusterFixture is not null) await CheckCluster(clusterFixture);
 if (fixture is null)
 {
-    Require(args.Contains("--parser-only"), "Set DBCOWBOY_TEST_REDIS_URI or pass --parser-only.");
-    Console.WriteLine("Redis endpoint and value preview checks passed.");
+    Require(args.Contains("--parser-only") || clusterFixture is not null, "Set DBCOWBOY_TEST_REDIS_URI or pass --parser-only.");
+    Console.WriteLine(clusterFixture is null ? "Redis endpoint and value preview checks passed." : "Redis endpoint, value preview and cluster checks passed.");
     return;
 }
 
@@ -221,4 +326,117 @@ Require(RedisSearch.ReadAttributes([["identifier", "t", "attribute", "t", "type"
         is ("t TEXT, v VECTOR", [{ Name: "v", DataType: "FLOAT64", Dimensions: 4, Metric: "L2", Algorithm: "HNSW" } v]) &&
     RedisSearch.Blob(v, [1, 2, 3, 4]).Length == 32 && RedisSearch.Measure("IP") == "inner product distance",
     "Redis Search attributes were read wrongly.");
-Console.WriteLine("Redis endpoint, bounded SCAN, field filtering, binary preview, TTL, data type, server status, memory, module and search checks passed.");
+// Slow log and latency: the fixture's two busy scripts are in the slow log and the latency monitor's "command" event.
+var latency = await workspace.Latency(token.Token);
+var latencyReport = RedisLatency.Report(latency);
+Require(latency.SlowNote.Length == 0 && latency.LatencyNote.Length == 0 && latency.Slow.Count(e => e.Arguments is ["EVAL", ..] && e.Micros >= 20_000) >= 2 &&
+    latency.Slow.All(e => e.Client.Length > 0) && latency.SlowLength >= latency.Slow.Count &&
+    latency.Events.Any(e => e.Name == "command" && e.Max >= 20) && latency.History["command"].Count >= 2 && latency.Threshold != "0" &&
+    latencyReport.Figure!.Marks.Any(m => m.Kind == "Dot" && m.Key == "command") && latencyReport.Facts.Any(f => f.Name == "Latency monitor" && f.Value.StartsWith("On")) &&
+    latencyReport.Sections[0].Table.Rows.Count == latency.Slow.Count,
+    $"The Redis slow log or latency monitor was read wrongly: {latency.SlowNote} {latency.LatencyNote} {string.Join(", ", latency.Events.Select(e => e.Name))}");
+// Streams: stream:orders has groups shippers (lag 2, alice holding two entries, bob none) and audit (lag 5).
+var streams = await workspace.Streams("stream:orders", token.Token);
+var streamsReport = RedisStreams.Report(streams);
+Require(streams.Key == "stream:orders" && streams.Streams.Any(s => s is ("stream:orders", 5)) && streams.Streams.Any(s => s.Key == "page:stream") &&
+    streams.Info["length"] == "5" && streams.Info["first-entry"] == "1-1" && streams.Info["last-entry"] == "1-5" &&
+    streams.Groups.Any(g => g is { Name: "shippers", Consumers: 2, Pending: 2, LastDelivered: "1-3", EntriesRead: 3, Lag: 2 }) &&
+    streams.Groups.Any(g => g is { Name: "audit", Pending: 0, Lag: 5 }) &&
+    streams.Consumers.Any(c => c is { Group: "shippers", Name: "alice", Pending: 2 }) && streams.Consumers.Any(c => c is { Name: "bob", Pending: 0 }) &&
+    streams.Summaries.Any(m => m is { Group: "shippers", Count: 2, Lowest: "1-1", Highest: "1-2" } && m.Consumers.SequenceEqual([("alice", 2L)])) &&
+    streams.Pending.Select(p => p.Id).SequenceEqual(["1-1", "1-2"]) && streams.Pending.All(p => p is { Consumer: "alice", Deliveries: 1 }) &&
+    streamsReport.Figure!.Marks.Any(m => m.Key == "audit") && streamsReport.Sections[1].Table.Rows.Count == 2,
+    $"Redis streams were read wrongly: {string.Join(", ", streams.Groups)} / {streams.FullNote}");
+var firstStream = await workspace.Streams("", token.Token);
+Require(firstStream.Key == firstStream.Streams[0].Key, "The Redis streams view didn't open the first stream.");
+// Key shape: a sorted set's histogram, a geo set's positions, a HyperLogLog's estimate and a bitmap's bits.
+var scores = await workspace.Shape("shape:scores"u8.ToArray(), token.Token);
+var depots = await workspace.Shape("shape:depots"u8.ToArray(), token.Token);
+var visitors = await workspace.Shape("shape:visitors"u8.ToArray(), token.Token);
+var active = await workspace.Shape("shape:active"u8.ToArray(), token.Token);
+var hashShape = await workspace.Shape("shipment:2048"u8.ToArray(), token.Token);
+var scoresReport = RedisTypes.Report(scores);
+Require(scores is { Kind: "zset", Count: 40, Sampled: false } && scores.Scores.Count == 40 &&
+    scoresReport.Sections[0].Table.Rows.Cast<System.Data.DataRow>().Sum(r => int.Parse((string)r[2])) == 40 && scoresReport.Figure!.Marks.Count(m => m.Kind == "Rect" && m.Role == "teal") == 20 &&
+    depots is { Kind: "geo", Count: 3 } && depots.Places.Count == 3 && depots.Places.Any(p => p.Label == "Boise" && Math.Abs(p.Longitude + 116.2023) < 1e-3 && Math.Abs(p.Latitude - 43.615) < 1e-3) &&
+    RedisTypes.Report(depots).Figure!.Marks.Count(m => m.Kind == "Dot") == 3 &&
+    visitors is { Kind: "hyperloglog", Count: 4, Encoding: "sparse" } &&
+    active is { Kind: "bitmap", Count: 4, FirstSet: 1, FirstClear: 0, Bytes: 2 } && active.SetBits.SequenceEqual([1L, 3, 4, 10]) &&
+    RedisTypes.Report(active).Figure!.Marks.Count(m => m.Role == "accent") == 4 && hashShape.Kind == "other" && RedisTypes.Report(hashShape).FigureCaption.Contains("sorted sets"),
+    $"Redis key shapes were read wrongly: {scores.Kind}/{depots.Kind}/{visitors.Kind}:{visitors.Count}/{active.Kind}:{string.Join(",", active.SetBits)}");
+// Console: reads run, writes and admin commands are refused before they are sent, Search runs on database 0.
+var names = await workspace.CommandNames(token.Token);
+var got = await workspace.RunCommand("GET shipment:summary", token.Token);
+var groupsRun = await workspace.RunCommand("XINFO GROUPS stream:orders", token.Token);
+var missingRun = await workspace.RunCommand("HGET shipment:2048 nothing", token.Token);
+var help = await workspace.CommandHelp("ZRANGE shape:scores 0", token.Token);
+Require(names.Contains("get") && names.Contains("xinfo|groups") && got.Refused == "" && got.Reply.Value == "54 pending" && got.Database == 3 &&
+    groupsRun.Refused == "" && groupsRun.Command?.Name == "xinfo|groups" && RedisConsole.Rows(groupsRun.Reply).Any(r => r.Value == "shippers") &&
+    missingRun.Reply.IsNil && help.StartsWith("ZRANGE key start stop", StringComparison.Ordinal) && help.Contains("since") &&
+    RedisConsole.Report(got).Sections[0].Table.Rows.Count == 1,
+    $"The Redis console didn't run reads: {got.Refused} {got.Reply.Flat} / {help}");
+foreach (var (line, reason) in new[] { ("SET shipment:summary changed", "writes"), ("FLUSHALL", "writes"), ("SLOWLOG GET 1", "administrative"), ("SELECT 0", "connection"),
+    ("CONFIG GET maxmemory", "administrative"), ("SUBSCRIBE cowboy:news", "Pub/Sub"), ("EVAL \"return 1\" 0", "EVAL_RO"), ("NOSUCHCOMMAND", "doesn't know") })
+{
+    var refused = await workspace.RunCommand(line, token.Token);
+    Require(refused.Refused.Contains(reason) && refused.Reply.IsNil && RedisConsole.Report(refused).Sections.Count == 0, $"The Redis console didn't refuse {line}: {refused.Refused}");
+}
+var stillThere = await workspace.Inspect("shipment:summary"u8.ToArray(), "*", "0", token.Token);
+Require(stillThere.Entries is [{ Value: "54 pending" }], "A refused console write changed the key.");
+if (hasSearch)
+{
+    var searched = await workspace.RunCommand("FT.SEARCH cargo_index cold NOCONTENT", token.Token);
+    Require(searched.Database == 0 && searched.Reply.All is [{ Text: "2" }, ..] && RedisConsole.Report(searched).Facts.Any(f => f.Value.Contains("database 0")),
+        $"The console's FT.SEARCH didn't run on database 0: {searched.Refused} {searched.Reply.Flat}");
+}
+// Cluster on a standalone server: not in cluster mode, but the key's slot is still worked out.
+var standalone = await workspace.ClusterState("{cargo}:north", token.Token);
+Require(!standalone.Enabled && standalone.Slot == RedisCluster.KeySlot("cargo") && RedisCluster.Report(standalone).Facts.Any(f => f.Value.StartsWith("Off")),
+    "A standalone Redis server was described as a cluster.");
+// Live server card: two samples drawn as five sparklines, with the server's name.
+var liveFirst = await workspace.LiveSample(token.Token);
+await Task.Delay(1100, token.Token);
+var history = RedisLive.Add([liveFirst], await workspace.LiveSample(token.Token));
+var liveReport = RedisLive.Report(history);
+Require(liveReport.Facts.Any(f => f.Name == "Server" && f.Value.StartsWith("Redis ") || f.Value.StartsWith("Valkey ")) && liveReport.Facts.Any(f => f.Name == "Eviction policy") &&
+    liveReport.Figure!.Marks.Count(m => m.Kind == "Dot") == 5 && liveReport.Sections[0].Table.Rows.Count == 2 && liveReport.Facts.Any(f => f.Name == "Persistence" && f.Value.Contains("Append-only file")) &&
+    serverStatus.Facts.Any(f => f.Name == "Version" && f.Value.StartsWith("Redis ")),
+    "The Redis live server card was wrong.");
+// Pub/Sub: listen to a channel and a pattern, publish as the fixture's publisher, and see both messages arrive.
+var overviewBefore = await workspace.PubSub(token.Token);
+var listener = await workspace.Listen("cowboy:news cowboy:alerts:*", token.Token);
+var publisherTarget = RedisWorkspace.Parse(fixture);
+{
+    // The publisher may only PUBLISH, too little for a full client to connect, so it speaks RESP over a plain socket.
+    using var socket = new System.Net.Sockets.TcpClient();
+    await socket.ConnectAsync(publisherTarget.Host, publisherTarget.Port, token.Token);
+    var stream = socket.GetStream();
+    async Task<string> Send(params byte[][] parts)
+    {
+        var frame = new List<byte>(Encoding.ASCII.GetBytes($"*{parts.Length}\r\n"));
+        foreach (var part in parts) { frame.AddRange(Encoding.ASCII.GetBytes($"${part.Length}\r\n")); frame.AddRange(part); frame.AddRange("\r\n"u8.ToArray()); }
+        await stream.WriteAsync(frame.ToArray(), token.Token);
+        var buffer = new byte[256];
+        var read = await stream.ReadAsync(buffer, token.Token);
+        return Encoding.ASCII.GetString(buffer, 0, read);
+    }
+    Require((await Send("AUTH"u8.ToArray(), "cowboy_publisher"u8.ToArray(), "cowboy-redis-fixture-publisher"u8.ToArray())).StartsWith("+OK"), "The fixture's publisher couldn't sign in.");
+    var during = await workspace.PubSub(token.Token);
+    Require((await Send("PUBLISH"u8.ToArray(), "cowboy:news"u8.ToArray(), "fresh crates"u8.ToArray())).StartsWith(":1") &&
+        (await Send("PUBLISH"u8.ToArray(), "cowboy:alerts:north"u8.ToArray(), "cold\0chain"u8.ToArray())).StartsWith(":1"), "The fixture's messages had no subscriber.");
+    for (int wait = 0; wait < 50 && listener.Feed.Received < 2; wait++) await Task.Delay(100, token.Token);
+    Require(during.Channels.Any(c => c is ("cowboy:news", >= 1)) && during.Patterns >= 1 && overviewBefore.Note.Length == 0, "PUBSUB CHANNELS, NUMSUB or NUMPAT were read wrongly.");
+}
+await listener.Stop();
+var feedReport = RedisPubSub.Report(overviewBefore, listener.Feed);
+var heard = listener.Feed.Newest();
+Require(!listener.Feed.Listening && heard.Count == 2 && heard.Any(m => m is { Channel: "cowboy:news", Pattern: "", Payload: "fresh crates" }) &&
+    heard.Any(m => m is { Channel: "cowboy:alerts:north", Pattern: "cowboy:alerts:*" } && m.Payload == "\"cold\\u0000chain\"") &&
+    feedReport.Sections[0].Table.Rows.Count == 2 && feedReport.Facts.Any(f => f.Name == "Messages received" && f.Value == "2"),
+    $"Redis Pub/Sub messages didn't arrive: {string.Join(", ", heard.Select(m => $"{m.Channel}={m.Payload}"))}");
+Console.WriteLine("Redis endpoint, bounded SCAN, field filtering, binary preview, TTL, data type, server status, memory, module, search, slow log, latency, stream, key shape, console, cluster, live server and Pub/Sub checks passed.");
+
+static class CheckExtensions
+{
+    public static T Also<T>(this T value, Action<T> action) { action(value); return value; }
+}

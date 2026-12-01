@@ -5,7 +5,7 @@ using StackExchange.Redis;
 
 namespace DbCowboy;
 
-internal sealed class RedisWorkspace : IDisposable
+internal sealed partial class RedisWorkspace : IDisposable
 {
     const int ScanCount = 100;
     const string HashScan = "HSCAN";
@@ -49,12 +49,22 @@ internal sealed class RedisWorkspace : IDisposable
     readonly IDatabase database;
     public Endpoint Target { get; }
 
-    RedisWorkspace(ConnectionMultiplexer connection, Endpoint target)
+    RedisWorkspace(ConnectionMultiplexer connection, Endpoint target, bool cluster)
     {
         this.connection = connection;
         database = connection.GetDatabase(target.Database);
         Target = target with { Password = null };
+        Cluster = cluster;
     }
+
+    /// <summary>
+    /// Connected to a Redis Cluster node (README, Redis cluster). Key reads go to the node that owns each key's slot;
+    /// commands without a key, such as SCAN and INFO, go to the node in the URI, so key browsing lists that node's keys.
+    /// </summary>
+    public bool Cluster { get; }
+
+    /// <summary>The server in the connection URI.</summary>
+    IServer Node() => connection.GetServer(Target.Host, Target.Port);
 
     internal static Endpoint Parse(string address)
     {
@@ -115,9 +125,11 @@ internal sealed class RedisWorkspace : IDisposable
         {
             connected = await pending.WaitAsync(token).ConfigureAwait(false);
             var server = connected.GetServer(options.EndPoints[0]);
-            if (server.ServerType != ServerType.Standalone)
-                throw new ArgumentException("Choose a standalone Redis endpoint for key browsing.");
-            var session = new RedisWorkspace(connected, target);
+            if (server.ServerType is not (ServerType.Standalone or ServerType.Cluster))
+                throw new ArgumentException("Choose a standalone Redis endpoint or a Redis Cluster node for key browsing.");
+            if (server.ServerType == ServerType.Cluster && target.Database != 0)
+                throw new ArgumentException("A Redis Cluster has only database 0. Connect without a database number, or with /0.");
+            var session = new RedisWorkspace(connected, target, server.ServerType == ServerType.Cluster);
             await session.Execute("PING", token).ConfigureAwait(false);
             return session;
         }
@@ -156,26 +168,25 @@ internal sealed class RedisWorkspace : IDisposable
     public async Task<ServerOverview> ServerStatus(CancellationToken token)
     {
         // The library's own server calls, which it allows without admin mode; the server's ACL still decides.
-        var server = connection.GetServer(connection.GetEndPoints()[0]);
+        var server = Node();
         var info = ParseInfo(await server.InfoRawAsync().WaitAsync(token).ConfigureAwait(false) ?? "");
         string Get(string name) => info.TryGetValue(name, out var value) ? value : "";
-        var product = Get("redis_version").Length > 0 ? "Redis" : "";
-        if (Get("server_name") is { Length: > 0 } name) product = char.ToUpperInvariant(name[0]) + name[1..];
         var lastSave = long.TryParse(Get("rdb_last_save_time"), out var seconds) && seconds > 0
             ? DateTimeOffset.FromUnixTimeSeconds(seconds).ToLocalTime().ToString("g", System.Globalization.CultureInfo.CurrentCulture) : "";
         var facts = ServerFacts.Kept(
-            ("Version", $"{product} {Get("valkey_version").OrIfEmpty(Get("redis_version"))}".Trim()),
-            ("Mode", Get("redis_mode")),
+            ("Version", RedisLive.Product(info)),
+            ("Mode", Get("redis_mode") + (Cluster ? " · key browsing lists this node's keys" : "")),
             ("Role", Get("role")),
             ("Up for", ServerFacts.Uptime(ServerFacts.Number(Get("uptime_in_seconds")))),
             ("Clients", Get("connected_clients")),
             ("Memory in use", Get("used_memory_human").Length == 0 ? "" :
                 $"{Get("used_memory_human")} · peak {Get("used_memory_peak_human")}" + (Get("maxmemory_human") is { Length: > 0 } cap && cap != "0B" ? $" · limit {cap}" : "")),
+            ("Fragmentation ratio", Get("mem_fragmentation_ratio")),
             ("Eviction policy", Get("maxmemory_policy")),
             ("Operations per second", Get("instantaneous_ops_per_sec")),
             ("Cache hit rate", ServerFacts.HitRate(ServerFacts.Number(Get("keyspace_hits")), ServerFacts.Number(Get("keyspace_misses")))),
             ("Last snapshot", lastSave),
-            ("Append-only file", Get("aof_enabled") switch { "1" => "On", "0" => "Off", _ => "" }));
+            ("Persistence", RedisLive.Persistence(new RedisLive.Sample(DateTimeOffset.Now, info))));
         var activity = ServerFacts.Table("Client", "Address", "Name", "Database", "Seconds idle", "Last command");
         string note;
         try
@@ -198,7 +209,7 @@ internal sealed class RedisWorkspace : IDisposable
     /// </summary>
     public async Task<RedisMemory.Sample> Memory(CancellationToken token)
     {
-        var server = connection.GetServer(connection.GetEndPoints()[0]);
+        var server = Node();
         var info = ParseInfo(await server.InfoRawAsync().WaitAsync(token).ConfigureAwait(false) ?? "");
         var lfu = info.TryGetValue("maxmemory_policy", out var policy) && policy.Contains("lfu", StringComparison.Ordinal);
         var size = (long)await Execute("DBSIZE", token).ConfigureAwait(false);
@@ -267,10 +278,10 @@ internal sealed class RedisWorkspace : IDisposable
     public async Task<RedisModules.Reading> Modules(CancellationToken token)
     {
         var reading = new RedisModules.Reading();
-        var server = connection.GetServer(connection.GetEndPoints()[0]);
+        var server = Node();
         var info = await server.InfoRawAsync().WaitAsync(token).ConfigureAwait(false) ?? "";
         var values = ParseInfo(info);
-        reading.Server = values.TryGetValue("redis_version", out var version) ? "Redis " + version : "";
+        reading.Server = RedisLive.Product(values);
         reading.Modules.AddRange(RedisModules.ParseModules(await server.InfoRawAsync("modules").WaitAsync(token).ConfigureAwait(false) ?? ""));
         if (reading.Modules.Any(m => m.Name == "search"))
         {
@@ -354,9 +365,9 @@ internal sealed class RedisWorkspace : IDisposable
     public async Task<RedisSearch.Reading> SearchTargets(CancellationToken token)
     {
         var reading = new RedisSearch.Reading();
-        var server = connection.GetServer(connection.GetEndPoints()[0]);
+        var server = Node();
         var values = ParseInfo(await server.InfoRawAsync("server").WaitAsync(token).ConfigureAwait(false) ?? "");
-        reading.Server = values.TryGetValue("redis_version", out var version) ? "Redis " + version : "";
+        reading.Server = RedisLive.Product(values);
         var modules = RedisModules.ParseModules(await server.InfoRawAsync("modules").WaitAsync(token).ConfigureAwait(false) ?? "");
         if (modules.Any(m => m.Name == "search"))
         {
@@ -528,6 +539,8 @@ internal sealed class RedisWorkspace : IDisposable
     Task<RedisResult> Execute(string command, CancellationToken token, params object[] arguments)
     {
         token.ThrowIfCancellationRequested();
+        // On a cluster a command without a key goes to the node in the URI rather than to any node.
+        if (Cluster && !arguments.Any(a => a is RedisKey)) return Node().ExecuteAsync(command, arguments).WaitAsync(token);
         return database.ExecuteAsync(command, arguments).WaitAsync(token);
     }
 
