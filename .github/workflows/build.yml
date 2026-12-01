@@ -1,6 +1,9 @@
-# Builds, packages and verifies each edition and runs the checks that need no database. Every check against a
-# database (PostgreSQL, MongoDB, Redis, SQLite, MySQL, MariaDB, ArangoDB, Cassandra, ScyllaDB) runs locally with
-# dev/checks/run.sh, which starts the servers in Docker and seeds them from .github/fixtures.
+# Builds, packages and verifies each edition (windows, mac, linux), and checks every edition against every engine:
+# - checks: dev/checks/run.sh, the same runner used locally, once per engine on Ubuntu. It starts the servers in Docker,
+#   seeds them from .github/fixtures and checks the Windows data layer (dotnet), the Linux app (built in
+#   dev/checks/linux.Dockerfile, with its window startup under Xvfb) and the macOS data layer (Swift for Linux).
+# - windows: the packaged app's startup against PostgreSQL, MongoDB and SQLite on Windows itself.
+# - mac: also runs the packaged macOS app's own checks and startup against Homebrew servers.
 name: Native builds
 on:
   push:
@@ -81,9 +84,10 @@ jobs:
           python -I windows/scripts/Verify-Release.py $env:VERSION
           if ($LASTEXITCODE -ne 0) { throw 'Release validation failed' }
           ./windows/tests/ReleasePayloadChecks.ps1
-          # The packaged app's window startup, portable and installed, without databases.
-          ./windows/tests/StartupCheck.ps1 -Archive "windows/artifacts/DbCowboy-$env:VERSION-win-x64.zip" -ExpectedVersion $env:VERSION
-          ./windows/tests/StartupCheck.ps1 -Installer "windows/artifacts/DbCowboy-$env:VERSION-Setup-x64.exe" -ExpectedVersion $env:VERSION
+          # The packaged app's window startup, portable and installed, against PostgreSQL, MongoDB and SQLite.
+          ./windows/tests/PackagedDatabaseCheck.ps1 `
+            -Archive "windows/artifacts/DbCowboy-$env:VERSION-win-x64.zip" `
+            -Installer "windows/artifacts/DbCowboy-$env:VERSION-Setup-x64.exe" -ExpectedVersion $env:VERSION -IncludeMongo
           dotnet run --project windows/tests/DbCowboy.ChartChecks -c Release -- --no-db
           if ($LASTEXITCODE -ne 0) { throw 'Chart checks failed' }
           dotnet run --project windows/tests/DbCowboy.MongoChecks -c Release -- --parser-only
@@ -163,6 +167,131 @@ jobs:
           set -euo pipefail
           python3 .github/fixtures/check-arango-http.py driver "$MAC_APP"
           python3 .github/fixtures/check-arango-http.py startup "$MAC_APP"
+      # The packaged app's own checks and startup against Homebrew servers. They share this job's runner because
+      # macOS runners can wait a long time for capacity; each runs even if an earlier one failed.
+      - name: Run PostgreSQL fixture checks
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          brew install postgresql@17
+          pg="$(brew --prefix postgresql@17)/bin"
+          git clone --branch v0.8.7 --depth 1 https://github.com/pgvector/pgvector.git "$RUNNER_TEMP/pgvector"
+          make -C "$RUNNER_TEMP/pgvector" PG_CONFIG="$pg/pg_config"
+          make -C "$RUNNER_TEMP/pgvector" PG_CONFIG="$pg/pg_config" install
+          data="$(mktemp -d)"
+          "$pg/initdb" -D "$data" -A trust -U cowboy
+          "$pg/pg_ctl" -D "$data" -l "$data/server.log" -o "-h 127.0.0.1 -p 55493 -c shared_preload_libraries=pg_stat_statements" -w start
+          export DBCOWBOY_TEST_KEYCHAIN_PATH="$data/dbcowboy-fixture.keychain-db"
+          trap 'security delete-keychain "$DBCOWBOY_TEST_KEYCHAIN_PATH" || true; "$pg/pg_ctl" -D "$data" -m fast stop' EXIT
+          security create-keychain -p cowboy-keychain-fixture "$DBCOWBOY_TEST_KEYCHAIN_PATH"
+          security unlock-keychain -p cowboy-keychain-fixture "$DBCOWBOY_TEST_KEYCHAIN_PATH"
+          export DBCOWBOY_TEST_URL='postgresql://cowboy@127.0.0.1:55493/postgres?sslmode=disable'
+          export DBCOWBOY_TEST_VECTOR=1
+          export DBCOWBOY_TEST_INSIGHTS=1
+          "$pg/psql" "$DBCOWBOY_TEST_URL" -v ON_ERROR_STOP=1 -f .github/fixtures/shipments.sql
+          "$pg/psql" "$DBCOWBOY_TEST_URL" -v ON_ERROR_STOP=1 -f .github/fixtures/vector-lab.sql
+          "$pg/psql" "$DBCOWBOY_TEST_URL" -v ON_ERROR_STOP=1 -f .github/fixtures/extension-insights.sql
+          "$MAC_APP" --check
+          DBCOWBOY_STARTUP_POSTGRES_URI="$DBCOWBOY_TEST_URL" DBCOWBOY_STARTUP_VECTOR=1 \
+            python3 -c 'import os, subprocess; subprocess.run([os.environ["MAC_APP"], "--startup-check"], check=True, timeout=75)'
+          [[ "$("$pg/psql" "$DBCOWBOY_TEST_URL" -X -At -v ON_ERROR_STOP=1 -f .github/fixtures/postgres-staged-cleanup.sql)" == t ]]
+      - name: Run MongoDB fixture checks
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          brew tap mongodb/brew
+          brew trust mongodb/brew
+          brew install mongodb-community@8.0 mongosh
+          mongod="$(brew --prefix mongodb-community@8.0)/bin/mongod"
+          fixture_dir="$(mktemp -d)"
+          trap 'if [[ -s "$fixture_dir/server.pid" ]]; then kill "$(cat "$fixture_dir/server.pid")" || true; fi' EXIT
+          "$mongod" --dbpath "$fixture_dir" --bind_ip 127.0.0.1 --port 55495 \
+            --logpath "$fixture_dir/mongod.log" --pidfilepath "$fixture_dir/server.pid" --fork --auth
+          mongosh --quiet --port 55495 admin \
+            --eval 'db.createUser({user:"cowboy_root",pwd:"cowboy-root-fixture",roles:["root"]})'
+          mongosh --quiet --port 55495 -u cowboy_root -p cowboy-root-fixture --authenticationDatabase admin .github/fixtures/mongo.js
+          mongosh --quiet --port 55495 -u cowboy_root -p cowboy-root-fixture --authenticationDatabase admin .github/fixtures/mongo-extras.js
+          export DBCOWBOY_TEST_MONGO_URI='mongodb://cowboy_reader:cowboy-mongo-fixture@127.0.0.1:55495/cowboy_mongo_fixture'
+          "$MAC_APP" --check-mongo
+          DBCOWBOY_STARTUP_MONGO_URI="$DBCOWBOY_TEST_MONGO_URI" \
+            python3 -c 'import os, subprocess; subprocess.run([os.environ["MAC_APP"], "--startup-check"], check=True, timeout=75)'
+      - name: Run Redis fixture checks
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          brew install redis
+          fixture_dir="$(mktemp -d)"
+          export DBCOWBOY_FIXTURE_REDIS_PORT=55496
+          trap 'for pid in server cluster; do if [[ -s "$fixture_dir/$pid.pid" ]]; then kill "$(cat "$fixture_dir/$pid.pid")" || true; fi; done' EXIT
+          redis-server --bind 127.0.0.1 --port "$DBCOWBOY_FIXTURE_REDIS_PORT" \
+            --dir "$fixture_dir" --logfile "$fixture_dir/redis.log" --pidfile "$fixture_dir/server.pid" \
+            --daemonize yes --save "" --appendonly no --requirepass cowboy-redis-fixture-root
+          export REDISCLI_AUTH=cowboy-redis-fixture-root
+          for attempt in {1..25}; do
+            if [[ "$(redis-cli -h 127.0.0.1 -p "$DBCOWBOY_FIXTURE_REDIS_PORT" ping 2>/dev/null)" == PONG ]]; then break; fi
+            sleep 1
+          done
+          sh .github/fixtures/redis.sh
+          # Homebrew's newer Redis refuses an unauthenticated cluster bus unless told otherwise; this node only listens
+          # on 127.0.0.1 and has no peers.
+          redis-server --bind 127.0.0.1 --port 37001 --cluster-enabled yes --cluster-config-file "$fixture_dir/nodes-37001.conf" \
+            --cluster-announce-ip 127.0.0.1 --dir "$fixture_dir" --daemonize yes --save "" --appendonly no \
+            --cluster-bus-port-protected-mode no \
+            --requirepass cowboy-redis-fixture-root --logfile "$fixture_dir/cluster.log" --pidfile "$fixture_dir/cluster.pid"
+          for attempt in {1..25}; do
+            if [[ "$(redis-cli -h 127.0.0.1 -p 37001 ping 2>/dev/null)" == PONG ]]; then break; fi
+            sleep 1
+          done
+          DBCOWBOY_FIXTURE_REDIS_CLUSTER_PORT=37001 sh .github/fixtures/redis-cluster.sh
+          export DBCOWBOY_TEST_REDIS_URI='redis://cowboy_reader:cowboy-redis-fixture@127.0.0.1:55496/3'
+          export DBCOWBOY_TEST_REDIS_CLUSTER_URI='redis://cowboy_reader:cowboy-redis-fixture@127.0.0.1:37001'
+          "$MAC_APP" --check-redis
+          DBCOWBOY_STARTUP_REDIS_URI="$DBCOWBOY_TEST_REDIS_URI" \
+            python3 -c 'import os, subprocess; subprocess.run([os.environ["MAC_APP"], "--startup-check"], check=True, timeout=75)'
+      - name: Run SQLite file checks
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          fixture_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$fixture_dir"' EXIT
+          export DBCOWBOY_TEST_SQLITE_FILE="$fixture_dir/shipments.db"
+          /usr/bin/sqlite3 "$DBCOWBOY_TEST_SQLITE_FILE" < .github/fixtures/sqlite.sql
+          export DBCOWBOY_TEST_SQLITE_FILE_ALIAS="$fixture_dir/alias.csv"
+          ln "$DBCOWBOY_TEST_SQLITE_FILE" "$DBCOWBOY_TEST_SQLITE_FILE_ALIAS"
+          export DBCOWBOY_TEST_SQLITE_FAULTY_FILE="$fixture_dir/faulty.db"
+          cp "$DBCOWBOY_TEST_SQLITE_FILE" "$DBCOWBOY_TEST_SQLITE_FAULTY_FILE"
+          /usr/bin/sqlite3 -cmd '.dbconfig defensive off' "$DBCOWBOY_TEST_SQLITE_FAULTY_FILE" < .github/fixtures/sqlite-integrity-errors.sql
+          "$MAC_APP" --check-sqlite
+          DBCOWBOY_STARTUP_SQLITE_FILE="$DBCOWBOY_TEST_SQLITE_FILE" \
+            DBCOWBOY_STARTUP_SQLITE_FAULTY_FILE="$DBCOWBOY_TEST_SQLITE_FAULTY_FILE" \
+            python3 -c 'import os, subprocess; subprocess.run([os.environ["MAC_APP"], "--startup-check"], check=True, timeout=75)'
+      - name: Run MySQL and MariaDB fixture checks
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          # Both formulae ship the same client headers, so linking the second one fails. The fixture script uses
+          # each keg by its own prefix, so tolerate the link step and check the servers are really installed.
+          brew install mysql@8.4
+          brew install mariadb@11.4 || true
+          test -x "$(brew --prefix mysql@8.4)/bin/mysqld"
+          test -x "$(brew --prefix mariadb@11.4)/bin/mariadbd"
+          bash .github/fixtures/mysql-macos.sh "$MAC_APP"
+      - name: Run Cassandra fixture checks
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          brew install cassandra openjdk@17
+          # Cassandra needs the Java Security Manager, which current JDKs removed; run the server on Java 17.
+          export JAVA_HOME="$(brew --prefix openjdk@17)/libexec/openjdk.jdk/Contents/Home"
+          "$JAVA_HOME/bin/java" -version
+          cassandra="$(brew --prefix cassandra)"
+          bash .github/fixtures/check-cassandra-native.sh \
+            "$cassandra/bin/cassandra" "$cassandra/bin/cqlsh" "$(brew --prefix)/etc/cassandra" \
+            bash -ec '
+              "$MAC_APP" --check-cql
+              export DBCOWBOY_STARTUP_CQL_URI="$DBCOWBOY_TEST_CQL_URI"
+              python3 -c "import os, subprocess; subprocess.run([os.environ[\"MAC_APP\"], \"--startup-check\"], check=True, timeout=75)"
+            '
       - uses: actions/upload-artifact@v4
         with:
           name: mac
@@ -170,6 +299,65 @@ jobs:
             mac/artifacts/DbCowboy-mac-arm64.dmg
             mac/artifacts/DbCowboy-mac-arm64.zip
           if-no-files-found: error
+
+  # Every engine against all three editions with dev/checks/run.sh, one engine per runner. The macOS edition's data
+  # layer runs here as Swift for Linux; the mac job runs the macOS app itself.
+  checks:
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [postgres, sqlite, mongo, redis, mysql, arango, cql]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.source }}
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: docker/setup-buildx-action@v3
+      # run.sh builds these images when they are missing; building them here keeps their layers in the Actions cache.
+      - uses: docker/build-push-action@v6
+        with:
+          context: dev/checks
+          file: dev/checks/linux.Dockerfile
+          tags: dbcowboy-checks-linux
+          load: true
+          cache-from: type=gha,scope=checks-linux
+          cache-to: type=gha,scope=checks-linux,mode=max
+      - uses: docker/build-push-action@v6
+        with:
+          context: dev/checks
+          file: dev/checks/swift.Dockerfile
+          tags: dbcowboy-checks-swift
+          load: true
+          cache-from: type=gha,scope=checks-swift
+          cache-to: type=gha,scope=checks-swift,mode=max
+      # Every engine's run builds the Linux edition (the macOS CQL harness links its Cassandra driver).
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: checks-ccache-${{ matrix.engine }}-${{ hashFiles('linux/**') }}
+          restore-keys: |
+            checks-ccache-${{ matrix.engine }}-
+            checks-ccache-
+      - name: Give ScyllaDB room for asynchronous I/O
+        if: matrix.engine == 'cql'
+        run: sudo sysctl -w fs.aio-max-nr=1048576
+      - name: Run the ${{ matrix.engine }} checks
+        env:
+          CHECKS_CCACHE_DIR: ${{ runner.temp }}/ccache
+        run: |
+          mkdir -p "$CHECKS_CCACHE_DIR"
+          bash dev/checks/run.sh --engine ${{ matrix.engine }}
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: checks-logs-${{ matrix.engine }}
+          path: dev/checks/.out/logs
+          if-no-files-found: ignore
 
   linux:
     needs: version

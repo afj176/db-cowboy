@@ -347,6 +347,15 @@ struct CqlWorkspace: Sendable {
 
     var keyspaceName: String { keyspace }
 
+    /// similarity_function from an SAI index's options ("key=value, key=value"), if it names one.
+    static func similarityFunction(_ options: String) -> String? {
+        for option in options.components(separatedBy: ", ") {
+            let parts = option.split(separator: "=", maxSplits: 1).map(String.init)
+            if parts.count == 2 && parts[0] == "similarity_function" { return parts[1] }
+        }
+        return nil
+    }
+
     /// The table's keys, columns and indexed columns from system_schema, for the data model card.
     func model(_ table: String) throws -> CqlModel.Model {
         try connect { session in
@@ -404,10 +413,7 @@ struct CqlWorkspace: Sendable {
                 reading.others[table] = mine.filter { ($0[2] == "regular" || $0[2] == "static") && CqlSearch.dimensions($0[4]) == 0 }.map { $0[1] }.sorted()
                 for column in mine.filter({ CqlSearch.dimensions($0[4]) > 0 }).sorted(by: { $0[1] < $1[1] }) {
                     let index = reading.indexes.first { $0.table == table && $0.target == column[1] && CqlSearch.sai($0.className) }
-                    let similarity = index.flatMap { found in
-                        found.options.components(separatedBy: ", ").map { $0.split(separator: "=", maxSplits: 1).map(String.init) }
-                            .first { $0.first == "similarity_function" }?.last
-                    } ?? "COSINE"
+                    let similarity = index.flatMap { Self.similarityFunction($0.options) } ?? "COSINE"
                     reading.vectors.append(CqlSearch.VectorColumn(table: table, column: column[1], dimensions: CqlSearch.dimensions(column[4]),
                                                                   index: index?.name ?? "", similarity: index == nil ? "" : similarity.uppercased()))
                 }
