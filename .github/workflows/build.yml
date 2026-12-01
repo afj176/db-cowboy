@@ -3,8 +3,7 @@
 #   seeds them from .github/fixtures and checks the Windows data layer (dotnet), the Linux app (built in
 #   dev/checks/linux.Dockerfile, with its window startup under Xvfb) and the macOS data layer (Swift for Linux).
 # - windows: the packaged app's startup against PostgreSQL, MongoDB and SQLite on Windows itself.
-# - mac: also runs the packaged macOS app's own checks and startup against Homebrew servers. They are the slowest
-#   part, so pull requests run them only with the mac-checks label; pushes to main and releases always do.
+# - mac: also runs the packaged macOS app's own checks and startup against Homebrew servers.
 name: Native builds
 on:
   push:
@@ -115,7 +114,6 @@ jobs:
     runs-on: macos-15
     env:
       VERSION: ${{ needs.version.outputs.value }}
-      MAC_DATA: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mac-checks') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -169,11 +167,10 @@ jobs:
           set -euo pipefail
           python3 .github/fixtures/check-arango-http.py driver "$MAC_APP"
           python3 .github/fixtures/check-arango-http.py startup "$MAC_APP"
-      # The packaged app's own checks and startup against Homebrew servers. They are the slowest part of the run, so
-      # pull requests run them only with the mac-checks label; they share this job's runner because macOS runners
-      # can wait a long time for capacity.
+      # The packaged app's own checks and startup against Homebrew servers. They share this job's runner because
+      # macOS runners can wait a long time for capacity; each runs even if an earlier one failed.
       - name: Run PostgreSQL fixture checks
-        if: ${{ !cancelled() && env.MAC_DATA == 'true' }}
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           brew install postgresql@17
@@ -199,7 +196,7 @@ jobs:
             python3 -c 'import os, subprocess; subprocess.run([os.environ["MAC_APP"], "--startup-check"], check=True, timeout=75)'
           [[ "$("$pg/psql" "$DBCOWBOY_TEST_URL" -X -At -v ON_ERROR_STOP=1 -f .github/fixtures/postgres-staged-cleanup.sql)" == t ]]
       - name: Run MongoDB fixture checks
-        if: ${{ !cancelled() && env.MAC_DATA == 'true' }}
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           brew tap mongodb/brew
@@ -219,7 +216,7 @@ jobs:
           DBCOWBOY_STARTUP_MONGO_URI="$DBCOWBOY_TEST_MONGO_URI" \
             python3 -c 'import os, subprocess; subprocess.run([os.environ["MAC_APP"], "--startup-check"], check=True, timeout=75)'
       - name: Run Redis fixture checks
-        if: ${{ !cancelled() && env.MAC_DATA == 'true' }}
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           brew install redis
@@ -252,7 +249,7 @@ jobs:
           DBCOWBOY_STARTUP_REDIS_URI="$DBCOWBOY_TEST_REDIS_URI" \
             python3 -c 'import os, subprocess; subprocess.run([os.environ["MAC_APP"], "--startup-check"], check=True, timeout=75)'
       - name: Run SQLite file checks
-        if: ${{ !cancelled() && env.MAC_DATA == 'true' }}
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           fixture_dir="$(mktemp -d)"
@@ -269,7 +266,7 @@ jobs:
             DBCOWBOY_STARTUP_SQLITE_FAULTY_FILE="$DBCOWBOY_TEST_SQLITE_FAULTY_FILE" \
             python3 -c 'import os, subprocess; subprocess.run([os.environ["MAC_APP"], "--startup-check"], check=True, timeout=75)'
       - name: Run MySQL and MariaDB fixture checks
-        if: ${{ !cancelled() && env.MAC_DATA == 'true' }}
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           # Both formulae ship the same client headers, so linking the second one fails. The fixture script uses
@@ -280,7 +277,7 @@ jobs:
           test -x "$(brew --prefix mariadb@11.4)/bin/mariadbd"
           bash .github/fixtures/mysql-macos.sh "$MAC_APP"
       - name: Run Cassandra fixture checks
-        if: ${{ !cancelled() && env.MAC_DATA == 'true' }}
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           brew install cassandra openjdk@17
