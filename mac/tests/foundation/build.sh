@@ -44,7 +44,8 @@ case "$engine" in
         add Figures MySqlHealth MySqlPlugins MySqlSearch MySqlExtras SearchHits ServerOverview EngineChanges MySqlWorkspace PlanSteps ;;
     redis)
         add Figures RedisMemory RedisModules RedisSearch SearchHits ServerOverview RedisWorkspace RedisReply RedisFigures \
-            RedisLatency RedisStreams RedisPubSub RedisTypes RedisConsole RedisCluster RedisLive RedisExtras RedisExtrasChecks ;;
+            RedisLatency RedisStreams RedisPubSub RedisTypes RedisConsole RedisCluster RedisLive RedisExtras RedisExtrasChecks \
+            RedisEdits RedisEditsChecks ;;
     arango)
         add Figures ArangoGraph ArangoServices ArangoSearch SearchHits ServerOverview ArangoWorkspace ArangoCollections \
             ArangoQueries PlanSteps AqlLanguage SQLLanguage ;;
