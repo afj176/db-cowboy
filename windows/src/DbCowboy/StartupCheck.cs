@@ -900,6 +900,26 @@ public sealed partial class MainWindow
         await AwaitStartupFixture(() => nextEntries.IsEnabled && !backEntries.IsEnabled && Equals(entries.Items.FirstOrDefault(), "1    cargo-1"),
             "Redis previous list page");
 
+        // The Redis views beyond keys open and read (README, Redis views): the selected list's shape, the live server,
+        // slow log, streams, Pub/Sub and cluster, and the console runs a read and refuses a write.
+        foreach (var (label, expected) in new[] { ("Key shape", "page:list · other"), ("Live", "Live server"), ("Slow log", "slow log entries"),
+            ("Streams", "consumer groups"), ("Pub/Sub", "active channels"), ("Cluster", "Not a cluster"), ("Console", "Console · read-only") })
+        {
+            InvokeStartupButton(RequireControl<Button>(RedisRoute, control => Equals(control.Content, label)), RedisRoute);
+            await Task.Delay(50);
+            await AwaitStartupFixture(() => redisOperation is null && notice.Text.Contains(expected, StringComparison.Ordinal), $"Redis {label} view");
+        }
+        var command = RequireControl<AutoSuggestBox>(RedisRoute, control => Equals(control.Header, "Command"));
+        var runCommand = RequireControl<Button>(RedisRoute, control => Equals(control.Content, "Run"));
+        command.Text = "SET shipment:summary changed";
+        InvokeStartupButton(runCommand, RedisRoute);
+        await Task.Delay(50);
+        await AwaitStartupFixture(() => redisOperation is null && notice.Text.StartsWith("Refused: SET writes data", StringComparison.Ordinal), "Redis console refusal");
+        command.Text = "GET shipment:summary";
+        InvokeStartupButton(runCommand, RedisRoute);
+        await Task.Delay(50);
+        await AwaitStartupFixture(() => redisOperation is null && notice.Text.StartsWith("GET took", StringComparison.Ordinal), "Redis console read");
+
         keyPattern.Text = "unrelated";
         endpoint.Password = new UriBuilder(address) { Path = "/0" }.Uri.AbsoluteUri;
         await AwaitStartupFixture(() => switchConnection.IsEnabled, "Redis database-zero switch controls");

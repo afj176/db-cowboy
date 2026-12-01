@@ -110,7 +110,8 @@ public sealed partial class MainWindow
 
         ServerPane server = null!;
         Button? memoryOpen = null, modulesOpen = null, searchOpen = null;
-        Action? hideModules = null, hideSearch = null;
+        Action? hideModules = null, hideSearch = null, hideExtras = null;
+        Action<bool, bool, bool>? updateExtras = null;
         Action? hidePanes = null;
 
         void UpdateControls()
@@ -121,6 +122,7 @@ public sealed partial class MainWindow
             if (memoryOpen is not null) memoryOpen.IsEnabled = idle && connected;
             if (modulesOpen is not null) modulesOpen.IsEnabled = idle && connected;
             if (searchOpen is not null) searchOpen.IsEnabled = idle && connected;
+            updateExtras?.Invoke(idle, connected, selected);
             address.IsEnabled = idle;
             connectRedis.Content = connected ? "Switch connection" : "Connect";
             connectRedis.IsEnabled = idle && !string.IsNullOrWhiteSpace(address.Password);
@@ -193,7 +195,8 @@ public sealed partial class MainWindow
             }
             changedList = false;
             notice.Text = $"{page.Items.Count:N0} keys on this page" + (keyCursor == "0" ? " · Scan complete" : " · More keys available") +
-                (page.Limited ? " · Preview limited. Narrow the key pattern." : "");
+                (page.Limited ? " · Preview limited. Narrow the key pattern." : "") +
+                (redisSession?.Cluster == true ? $" · Cluster node {redisSession.Target.Host}:{redisSession.Target.Port}: its keys only" : "");
         }
 
         async Task Work(string message, Func<CancellationToken, Task> action, int seconds = 15)
@@ -432,7 +435,7 @@ public sealed partial class MainWindow
         var memory = new InsightPane(server.Over(), "Memory", "Show where this Redis database's memory goes",
             "A treemap of key prefixes by memory, the biggest keys, and their encodings, from a sample of keys");
         memoryOpen = memory.Open;
-        hidePanes = () => { memory.Hide(); server.Hide(); hideModules?.Invoke(); hideSearch?.Invoke(); };
+        hidePanes = () => { memory.Hide(); server.Hide(); hideModules?.Invoke(); hideSearch?.Invoke(); hideExtras?.Invoke(); };
         Task ReadMemory() => Work("Measuring keys…", async token =>
         {
             if (redisSession is not { } current) return;
@@ -502,10 +505,14 @@ public sealed partial class MainWindow
         search.RefreshRequested += async () => await RunSearch(!string.IsNullOrWhiteSpace(searchText.Text));
         runSearch.Click += async (_, _) => await RunSearch(true);
         searchText.KeyDown += async (_, e) => { if (e.Key == Windows.System.VirtualKey.Enter) { e.Handled = true; await RunSearch(true); } };
+        // Live server, slow log, streams, Pub/Sub, key shape, console and cluster (README, Redis views).
+        var extras = BuildRedisExtras(search.Over(), (message, action, seconds) => Work(message, action, seconds), SelectedKey, notice);
+        hideExtras = extras.Hide;
+        updateExtras = extras.Update;
         var hintRow = Row(server.Open, memory.Open, modules.Open, search.Open, commandHint);
         Grid.SetColumn(hintRow, 1); viewRow.Children.Add(hintRow);
         details.Visibility = Visibility.Collapsed;
-        var page = EnginePage(strip, header.Root, viewRow, notice, search.Over());
+        var page = EnginePage(strip, header.Root, viewRow, extras.Buttons, notice, extras.Root);
         RenderRedisInspector();
         UpdateControls();
         return page;
