@@ -59,6 +59,9 @@ public:
 
     bool ready() const { return store && loadError.empty(); }
 
+    // The local settings the library reads from, for other local lists such as recent SQLite files.
+    const WorkspaceStore* settings() const { return store; }
+
     // Queries saved by name for one engine, by name.
     std::vector<EngineSavedQuery> saved(const std::string& engine) const {
         std::vector<EngineSavedQuery> result;

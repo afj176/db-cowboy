@@ -122,6 +122,28 @@ final class EngineConnectionLibrary: ObservableObject {
             if !connections.isEmpty { connections = [] }
             problem = "Saved connections could not be read. \(error.localizedDescription)"
         }
+        recentSqliteFiles = (try? store.sqliteRecent()) ?? []
+    }
+
+    /// SQLite files opened recently, newest first, from local settings only (README, SQLite recent files).
+    @Published private(set) var recentSqliteFiles: [SqliteRecentFile] = []
+    /// A file dropped on the window, waiting for the SQLite workspace to open it.
+    @Published var droppedSqliteFile: String?
+
+    /// Puts a SQLite file at the top of the recent files. A list that can't be saved is kept for this session.
+    func rememberSqliteFile(_ path: String, bytes: Int64) {
+        recentSqliteFiles = SqliteRecent.add(recentSqliteFiles, path: path, bytes: bytes, opened: Date())
+        try? store.saveSqliteRecent(recentSqliteFiles)
+    }
+
+    func clearRecentSqliteFiles() {
+        recentSqliteFiles = []
+        try? store.saveSqliteRecent([])
+    }
+
+    /// The name a saved connection gives this address, if one does.
+    func savedName(_ engine: EngineKind, address: String) -> String? {
+        connections.first { $0.engine == engine && $0.address == address }?.name
     }
 
     private func persist(_ updated: [EngineConnection]) throws {

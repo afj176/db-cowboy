@@ -322,6 +322,15 @@ struct WorkspaceStore: Sendable {
         try save(connections, key: "engine-connections")
     }
 
+    /// Recent SQLite files, newest first (README, SQLite recent files).
+    func sqliteRecent() throws -> [SqliteRecentFile] {
+        try load([SqliteRecentFile].self, key: "sqlite-recent") ?? []
+    }
+
+    func saveSqliteRecent(_ files: [SqliteRecentFile]) throws {
+        try save(files, key: "sqlite-recent")
+    }
+
     /// Recent engine queries, newest first. Running the same text again moves it to the top instead of adding a copy.
     func engineHistory() throws -> [EngineQuery] {
         try load([EngineQuery].self, key: "engine-history") ?? []

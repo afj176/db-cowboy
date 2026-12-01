@@ -335,6 +335,274 @@ internal sealed class SqliteWorkspace
         return new SearchHits.Search("Text", table, query, "bm25", true, hits, watch.Elapsed.TotalMilliseconds);
     });
 
+    /// <summary>The file's tables as PRAGMA table_list names them (table, virtual or shadow), or from sqlite_schema before SQLite 3.37.</summary>
+    static (List<(string Name, string Type, long Columns, bool WithoutRowid, bool Strict)> Tables, bool TableList) TableKinds(SqliteConnection database,
+        Dictionary<string, string> sqlOf)
+    {
+        var tables = new List<(string, string, long, bool, bool)>();
+        try
+        {
+            using var command = Command(database, "PRAGMA main.table_list");
+            using var rows = command.ExecuteReader();
+            while (rows.Read())
+            {
+                var name = rows.GetString(1);
+                var type = rows.GetString(2);
+                if (name.StartsWith("sqlite_", StringComparison.Ordinal) || type == "view") continue;
+                tables.Add((name, type, rows.GetInt64(3), rows.GetInt64(4) != 0, rows.GetInt64(5) != 0));
+            }
+            return (tables.OrderBy(t => t.Item1, StringComparer.OrdinalIgnoreCase).ToList(), true);
+        }
+        catch (SqliteException error) when (error.Message.Contains("table_list", StringComparison.OrdinalIgnoreCase) || error.SqliteErrorCode == 1)
+        {
+            tables.Clear();
+            foreach (var (name, sql) in sqlOf.OrderBy(p => p.Key, StringComparer.OrdinalIgnoreCase))
+            {
+                var (strict, withoutRowid) = SqliteTraits.Options(sql);
+                tables.Add((name, sql.StartsWith("CREATE VIRTUAL", StringComparison.OrdinalIgnoreCase) ? "virtual" : "table", -1, withoutRowid, strict));
+            }
+            return (tables, false);
+        }
+    }
+
+    static Dictionary<string, string> TableSql(SqliteConnection database)
+    {
+        var sqlOf = new Dictionary<string, string>(StringComparer.Ordinal);
+        using var command = Command(database, "SELECT name, coalesce(sql, '') FROM main.sqlite_schema WHERE type = 'table' AND substr(name, 1, 7) <> 'sqlite_'");
+        using var rows = command.ExecuteReader();
+        while (rows.Read()) sqlOf[rows.GetString(0)] = rows.GetString(1);
+        return sqlOf;
+    }
+
+    /// <summary>
+    /// The file's JSON columns, found with json_valid over a sample of each table, and when a column is given, the
+    /// value at <paramref name="position"/> among its JSON values as json_tree nodes (README, SQLite JSON).
+    /// </summary>
+    public SqliteJson.Reading Json(string? table, string? column, long position, CancellationToken token) => Read(token, database =>
+    {
+        var reading = new SqliteJson.Reading { Version = database.ServerVersion };
+        try { using var probe = Command(database, "SELECT json_valid('[]')"); probe.ExecuteScalar(); }
+        catch (SqliteException error) when (!token.IsCancellationRequested && error.Message.Contains("no such function", StringComparison.OrdinalIgnoreCase))
+        {
+            reading.Available = false;
+            return reading;
+        }
+        var sqlOf = TableSql(database);
+        foreach (var (name, type, _, _, _) in TableKinds(database, sqlOf).Tables)
+        {
+            if (type != "table" || reading.Columns.Count >= 400) continue;
+            var columns = new List<(string Name, string Type)>();
+            using (var info = Command(database, $"PRAGMA main.table_xinfo({Identifier(name)})"))
+            using (var rows = info.ExecuteReader())
+                while (rows.Read()) if (rows.GetInt32(6) != 1) columns.Add((rows.GetString(1), rows.GetString(2)));
+            foreach (var (columnName, declared) in columns)
+            {
+                token.ThrowIfCancellationRequested();
+                using var sample = Command(database, SqliteJson.SampleQuery(Identifier(name), Identifier(columnName)));
+                using var rows = sample.ExecuteReader();
+                rows.Read();
+                reading.Columns.Add(new(name, columnName, declared, rows.GetInt64(0), rows.GetInt64(1), rows.GetInt64(2)));
+            }
+        }
+        if (table is null || column is null) return reading;
+        reading.Chosen = reading.Columns.FirstOrDefault(c => c.Table == table && c.Name == column) ?? new SqliteJson.Column(table, column, "", 0, 0, 0);
+        reading.Position = Math.Max(0, position);
+        string? value = null;
+        using (var command = Command(database,
+            $"SELECT v FROM (SELECT {Identifier(column)} AS v FROM main.{Identifier(table)}) WHERE typeof(v) = 'text' AND json_valid(v) LIMIT 2 OFFSET $offset"))
+        {
+            command.Parameters.AddWithValue("$offset", reading.Position);
+            using var rows = command.ExecuteReader();
+            if (rows.Read()) value = rows.GetString(0);
+            reading.MoreValues = rows.Read();
+        }
+        if (value is null) return reading;
+        reading.ValueBytes = Encoding.UTF8.GetByteCount(value);
+        using (var command = Command(database,
+            $"SELECT id, coalesce(parent, -1), coalesce(key, ''), type, coalesce(atom, ''), fullkey FROM json_tree($value) ORDER BY id LIMIT {SqliteJson.NodeLimit + 1}"))
+        {
+            command.Parameters.AddWithValue("$value", value);
+            using var rows = command.ExecuteReader();
+            while (rows.Read())
+            {
+                if (reading.Nodes.Count == SqliteJson.NodeLimit) { reading.Truncated = true; break; }
+                reading.Nodes.Add(new(rows.GetInt64(0), rows.GetInt64(1), Convert.ToString(rows.GetValue(2), CultureInfo.InvariantCulture) ?? "",
+                    rows.GetString(3), Convert.ToString(rows.GetValue(4), CultureInfo.InvariantCulture) ?? "", rows.GetString(5)));
+            }
+        }
+        return reading;
+    });
+
+    /// <summary>
+    /// The file's R*Tree tables from their definitions, and when this build has R*Tree, the entries of one table
+    /// (README, SQLite R*Tree). <paramref name="x"/> and <paramref name="y"/> are the dimensions to draw.
+    /// </summary>
+    public SqliteRtree.Reading Rtree(string? table, int x, int y, CancellationToken token) => Read(token, database =>
+    {
+        var reading = new SqliteRtree.Reading();
+        using (var command = Command(database, "PRAGMA compile_options"))
+        using (var rows = command.ExecuteReader())
+            while (rows.Read()) reading.Compiled |= rows.GetString(0) == "ENABLE_RTREE";
+        using (var command = Command(database, "SELECT name, sql FROM main.sqlite_schema WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%' ORDER BY name"))
+        using (var rows = command.ExecuteReader())
+            while (rows.Read())
+                if (SqliteCapabilities.ModuleOf(rows.GetString(1)) is var module && module is "rtree" or "rtree_i32")
+                    reading.Tables.Add(SqliteRtree.Parse(rows.GetString(0), module, rows.GetString(1)));
+        for (int i = 0; i < reading.Tables.Count && reading.Compiled; i++)
+        {
+            token.ThrowIfCancellationRequested();
+            if (reading.Tables[i].Problem.Length > 0) continue;
+            try
+            {
+                using var command = Command(database, $"SELECT count(*) FROM main.{Identifier(reading.Tables[i].Name)}");
+                reading.Tables[i] = reading.Tables[i] with { Rows = Convert.ToInt64(command.ExecuteScalar(), CultureInfo.InvariantCulture) };
+            }
+            catch (SqliteException error) when (!token.IsCancellationRequested)
+            {
+                if (error.Message.Contains("no such module", StringComparison.OrdinalIgnoreCase)) reading.Compiled = false;
+                else reading.Tables[i] = reading.Tables[i] with { Problem = error.Message.Replace("SQLite Error 1: ", "") };
+            }
+        }
+        reading.Chosen = reading.Tables.FirstOrDefault(t => t.Name == table) ?? reading.Tables.FirstOrDefault();
+        if (reading.Chosen is not { Problem: "" } chosen || !reading.Compiled) return reading;
+        int dimensions = chosen.Dimensions.Count;
+        reading.X = Math.Clamp(x, 0, dimensions - 1);
+        reading.Y = dimensions < 2 ? 0 : Math.Clamp(y, 0, dimensions - 1) is var picked && picked != reading.X ? picked : (reading.X + 1) % dimensions;
+        var columns = string.Join(", ", new[] { chosen.Id }.Concat(chosen.Dimensions.SelectMany(d => new[] { d.Min, d.Max })).Select(Identifier));
+        using (var command = Command(database, $"SELECT {columns} FROM main.{Identifier(chosen.Name)} ORDER BY 1 LIMIT {SqliteRtree.EntryLimit + 1}"))
+        using (var rows = command.ExecuteReader())
+            while (rows.Read())
+            {
+                if (reading.Entries.Count == SqliteRtree.EntryLimit) { reading.Truncated = true; break; }
+                var min = new double[dimensions];
+                var max = new double[dimensions];
+                for (int d = 0; d < dimensions; d++) { min[d] = rows.GetDouble(1 + 2 * d); max[d] = rows.GetDouble(2 + 2 * d); }
+                reading.Entries.Add(new(rows.GetInt64(0), min, max));
+            }
+        return reading;
+    });
+
+    /// <summary>
+    /// Each table's traits (STRICT, WITHOUT ROWID, generated columns, AUTOINCREMENT) and each index's sqlite_stat1
+    /// statistics when ANALYZE has run (README, SQLite table traits).
+    /// </summary>
+    public SqliteTraits.Reading Traits(CancellationToken token) => Read(token, database =>
+    {
+        var reading = new SqliteTraits.Reading();
+        var sqlOf = TableSql(database);
+        var (tables, tableList) = TableKinds(database, sqlOf);
+        reading.TableList = tableList;
+        var internals = new HashSet<string>(StringComparer.Ordinal);
+        using (var command = Command(database, "SELECT name FROM main.sqlite_schema WHERE type = 'table' AND substr(name, 1, 7) = 'sqlite_'"))
+        using (var rows = command.ExecuteReader())
+            while (rows.Read()) internals.Add(rows.GetString(0));
+        var sequences = new Dictionary<string, long>(StringComparer.Ordinal);
+        if (internals.Contains("sqlite_sequence"))
+        {
+            using var command = Command(database, "SELECT name, seq FROM main.sqlite_sequence");
+            using var rows = command.ExecuteReader();
+            while (rows.Read()) if (!rows.IsDBNull(0)) sequences[rows.GetString(0)] = rows.IsDBNull(1) ? 0 : rows.GetInt64(1);
+        }
+        foreach (var (name, type, count, withoutRowid, strict) in tables)
+        {
+            token.ThrowIfCancellationRequested();
+            var generatedVirtual = new List<string>();
+            var generatedStored = new List<string>();
+            long columns = count;
+            if (type != "virtual")
+            {
+                columns = 0;
+                using var command = Command(database, $"PRAGMA main.table_xinfo({Identifier(name)})");
+                using var rows = command.ExecuteReader();
+                while (rows.Read())
+                {
+                    var hidden = rows.GetInt32(6);
+                    if (hidden == 1) continue;
+                    columns++;
+                    if (hidden == 2) generatedVirtual.Add(rows.GetString(1));
+                    if (hidden == 3) generatedStored.Add(rows.GetString(1));
+                }
+            }
+            var sql = sqlOf.TryGetValue(name, out var text) ? text : "";
+            bool autoincrement = type == "table" && (SqliteTraits.DeclaresAutoincrement(sql) || sequences.ContainsKey(name));
+            reading.Tables.Add(new(name, type, strict, withoutRowid, generatedVirtual, generatedStored, autoincrement,
+                sequences.TryGetValue(name, out var sequence) ? sequence : null, columns));
+        }
+        reading.Analyzed = internals.Contains("sqlite_stat1");
+        var stats = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (reading.Analyzed)
+        {
+            using var command = Command(database, "SELECT idx, stat FROM main.sqlite_stat1 WHERE idx IS NOT NULL");
+            using var rows = command.ExecuteReader();
+            while (rows.Read()) if (!rows.IsDBNull(0) && !rows.IsDBNull(1)) stats[rows.GetString(0)] = Convert.ToString(rows.GetValue(1), CultureInfo.InvariantCulture) ?? "";
+        }
+        var indexes = new List<(string Name, string Table)>();
+        using (var command = Command(database, "SELECT name, tbl_name FROM main.sqlite_schema WHERE type = 'index' ORDER BY tbl_name, name"))
+        using (var rows = command.ExecuteReader())
+            while (rows.Read()) indexes.Add((rows.GetString(0), rows.GetString(1)));
+        foreach (var (index, table) in indexes)
+        {
+            var terms = new List<string>();
+            using (var command = Command(database, $"PRAGMA main.index_info({Identifier(index)})"))
+            using (var rows = command.ExecuteReader())
+                while (rows.Read()) terms.Add(rows.IsDBNull(2) ? "(expression)" : rows.GetString(2));
+            var columns = string.Join(", ", terms);
+            if (stats.TryGetValue(index, out var stat))
+            {
+                var (count, perValue) = SqliteTraits.ParseStat(stat);
+                reading.Indexes.Add(new(table, index, columns, count, perValue));
+            }
+            else reading.Unanalyzed.Add((table, index, columns));
+        }
+        return reading;
+    });
+
+    sealed class ReadLog
+    {
+        public readonly List<(string Table, string Origin)> Reads = [];
+    }
+
+    static int CollectReads(object context, int action, string first, string second, string database, string origin)
+    {
+        if (action == SQLITE_READ) ((ReadLog)context).Reads.Add((first ?? "", origin ?? ""));
+        return action is SQLITE_SELECT or SQLITE_READ or SQLITE_RECURSIVE ||
+            (action == SQLITE_FUNCTION && !string.Equals(second, "load_extension", StringComparison.OrdinalIgnoreCase)) ? SQLITE_OK : SQLITE_DENY;
+    }
+
+    /// <summary>
+    /// Every trigger and view with its definition, and the tables each view reads: SQLite reports each table it would
+    /// read to the authorizer while preparing SELECT * from the view, which is never run (README, SQLite triggers and views).
+    /// </summary>
+    public SqliteTriggers.Reading TriggersAndViews(CancellationToken token) => Read(token, database =>
+    {
+        var reading = new SqliteTriggers.Reading();
+        var objects = new List<(string Type, string Name, string Table, string Sql)>();
+        using (var command = Command(database,
+            "SELECT type, name, tbl_name, coalesce(sql, '') FROM main.sqlite_schema WHERE type IN ('trigger', 'view', 'table') ORDER BY name COLLATE NOCASE, name"))
+        using (var rows = command.ExecuteReader())
+            while (rows.Read()) objects.Add((rows.GetString(0), rows.GetString(1), rows.GetString(2), rows.GetString(3)));
+        reading.Tables.AddRange(objects.Where(o => o.Type == "table" && !o.Name.StartsWith("sqlite_", StringComparison.Ordinal)).Select(o => o.Name));
+        var viewNames = objects.Where(o => o.Type == "view").Select(o => o.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var o in objects.Where(o => o.Type == "trigger")) reading.Triggers.Add(SqliteTriggers.ParseTrigger(o.Name, o.Table, o.Sql));
+        var log = new ReadLog();
+        if (sqlite3_set_authorizer(database.Handle!, (strdelegate_authorizer)CollectReads, log) != SQLITE_OK)
+            throw new InvalidOperationException("Could not watch what SQLite reads.");
+        foreach (var o in objects.Where(o => o.Type == "view"))
+        {
+            token.ThrowIfCancellationRequested();
+            log.Reads.Clear();
+            var problem = "";
+            var result = sqlite3_prepare_v2(database.Handle!, Encoding.UTF8.GetBytes($"SELECT * FROM main.{Identifier(o.Name)}"), out var statement, out _);
+            using (statement)
+                if (result != SQLITE_OK) problem = sqlite3_errmsg(database.Handle!).utf8_to_string();
+            var reads = log.Reads.Select(r => r.Table).Where(t => t.Length > 0 && !viewNames.Contains(t)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            var through = log.Reads.Select(r => r.Origin).Concat(log.Reads.Select(r => r.Table).Where(viewNames.Contains))
+                .Where(t => t.Length > 0 && !string.Equals(t, o.Name, StringComparison.OrdinalIgnoreCase)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            reading.Views.Add(new(o.Name, o.Sql, SqliteTriggers.ViewSelect(o.Sql), reads, through, problem));
+        }
+        return reading;
+    });
+
     public Result Query(string sql, bool explain, CancellationToken token) => Read(token, database =>
     {
         if (string.IsNullOrWhiteSpace(sql) || sql.Contains('\0'))
