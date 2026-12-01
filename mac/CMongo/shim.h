@@ -241,3 +241,91 @@ static inline uint32_t cowboy_mongo_error_code(mongoc_cursor_t *cursor) {
     bson_error_t error;
     return mongoc_cursor_error(cursor, &error) ? error.code : 0;
 }
+
+// ---- The change stream, time series, validation, GridFS and index health views (MongoExtras.swift). All read. ----
+
+static inline int64_t cowboy_bson_int64(const void *iter) { return bson_iter_as_int64(iter); }
+static inline bool cowboy_bson_bool(const void *iter) { return bson_iter_bool(iter); }
+static inline int64_t cowboy_bson_date(const void *iter) { return bson_iter_date_time(iter); }
+
+static inline int64_t cowboy_bson_timestamp_seconds(const void *iter) {
+    uint32_t seconds = 0, increment = 0;
+    bson_iter_timestamp(iter, &seconds, &increment);
+    return seconds;
+}
+
+// An ObjectId as 24 hex characters; text holds 25 bytes.
+static inline void cowboy_bson_oid_hex(const void *iter, char *text) { bson_oid_to_string(bson_iter_oid(iter), text); }
+
+// A Decimal128 as text; text holds BSON_DECIMAL128_STRING (43) bytes.
+static inline void cowboy_bson_decimal_text(const void *iter, char *text) {
+    bson_decimal128_t value;
+    bson_iter_decimal128(iter, &value);
+    bson_decimal128_to_string(&value, text);
+}
+
+static inline const char *cowboy_bson_utf8_length(const void *iter, uint32_t *length) { return bson_iter_utf8(iter, length); }
+
+static inline const uint8_t *cowboy_bson_binary(const void *iter, uint32_t *length) {
+    bson_subtype_t subtype;
+    const uint8_t *data = NULL;
+    *length = 0;
+    bson_iter_binary(iter, &subtype, length, &data);
+    return data;
+}
+
+// {"files_id": <the value at iter>} as canonical Extended JSON, to read a GridFS file's chunks. Free with bson_free.
+static inline char *cowboy_bson_files_filter(const void *iter) {
+    bson_t filter = BSON_INITIALIZER;
+    bson_append_iter(&filter, "files_id", -1, iter);
+    char *json = bson_as_canonical_extended_json(&filter, NULL);
+    bson_destroy(&filter);
+    return json;
+}
+
+// find with a filter and options given as JSON.
+static inline mongoc_cursor_t *cowboy_mongo_find(mongoc_collection_t *collection, const char *filter_json, const char *options_json) {
+    bson_t *filter = bson_new_from_json((const uint8_t *)filter_json, -1, NULL);
+    bson_t *options = bson_new_from_json((const uint8_t *)options_json, -1, NULL);
+    mongoc_cursor_t *cursor = filter && options ? mongoc_collection_find_with_opts(collection, filter, options, NULL) : NULL;
+    if (filter) bson_destroy(filter);
+    if (options) bson_destroy(options);
+    return cursor;
+}
+
+// listCollections with options (such as a filter) given as JSON.
+static inline mongoc_cursor_t *cowboy_mongo_catalog(mongoc_client_t *client, const char *name, const char *options_json) {
+    bson_t *options = bson_new_from_json((const uint8_t *)options_json, -1, NULL);
+    if (!options) return NULL;
+    mongoc_database_t *database = mongoc_client_get_database(client, name);
+    mongoc_cursor_t *cursor = mongoc_database_find_collections_with_opts(database, options);
+    mongoc_database_destroy(database);
+    bson_destroy(options);
+    return cursor;
+}
+
+// A change stream on one collection from now on, waiting up to a second for each batch.
+static inline mongoc_change_stream_t *cowboy_mongo_watch(mongoc_collection_t *collection) {
+    bson_t pipeline = BSON_INITIALIZER, options = BSON_INITIALIZER;
+    BSON_APPEND_INT64(&options, "maxAwaitTimeMS", 1000);
+    BSON_APPEND_INT32(&options, "batchSize", 100);
+    mongoc_change_stream_t *stream = mongoc_collection_watch(collection, &pipeline, &options);
+    bson_destroy(&pipeline);
+    bson_destroy(&options);
+    return stream;
+}
+
+static inline bool cowboy_change_next(mongoc_change_stream_t *stream, const void **document) {
+    const bson_t *change = NULL;
+    if (!mongoc_change_stream_next(stream, &change)) return false;
+    *document = change;
+    return true;
+}
+
+// The change stream's error as "code:message", or NULL when it has none. Free with bson_free.
+static inline char *cowboy_change_error(mongoc_change_stream_t *stream) {
+    bson_error_t error;
+    const bson_t *reply = NULL;
+    if (!mongoc_change_stream_error_document(stream, &error, &reply)) return NULL;
+    return bson_strdup_printf("%u:%s", error.code, error.message);
+}

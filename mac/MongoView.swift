@@ -304,6 +304,7 @@ struct MongoView: View {
                             .id(collection)
                     }
                 }
+                MongoExtrasMenu(session: session, collection: selectedCollection, isView: selectedSource?.isView == true)
                 EngineReadOnlyPill(engine: .mongodb)
             }
             TrailViewBar {
