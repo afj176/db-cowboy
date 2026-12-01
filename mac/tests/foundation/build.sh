@@ -38,7 +38,10 @@ case "$engine" in
     mongo)
         # CWriter is the harness's own writer for the change stream check; the app only reads.
         flags+=(-I "$mac/CMongo" -I "$here/mongo/CWriter" $(cflags libmongoc-1.0))
-        add Figures MongoSchema MongoSearch SearchHits ServerOverview MongoWorkspace MongoExtras MongoExtrasChecks ;;
+        add Figures MongoSchema MongoSearch SearchHits ServerOverview MongoWorkspace MongoExtras MongoExtrasChecks
+        # Reviewed document edits, and their checks (edits.swift, harness only).
+        add DocumentEdits MongoDocumentEdits
+        files+=("$here/mongo/edits.swift") ;;
     mysql)
         flags+=(-I "$mac/CMySql" $(cflags mysqlclient))
         add Figures MySqlHealth MySqlPlugins MySqlSearch MySqlExtras SearchHits ServerOverview EngineChanges MySqlWorkspace PlanSteps ;;
@@ -47,7 +50,10 @@ case "$engine" in
             RedisLatency RedisStreams RedisPubSub RedisTypes RedisConsole RedisCluster RedisLive RedisExtras RedisExtrasChecks ;;
     arango)
         add Figures ArangoGraph ArangoServices ArangoSearch SearchHits ServerOverview ArangoWorkspace ArangoCollections \
-            ArangoQueries PlanSteps AqlLanguage SQLLanguage ;;
+            ArangoQueries PlanSteps AqlLanguage SQLLanguage
+        # Reviewed document edits, and their checks (edits.swift, harness only).
+        add DocumentEdits ArangoDocumentEdits
+        files+=("$here/arango/edits.swift") ;;
     cql)
         driver=${CQL_DRIVER_BUILD:?Set CQL_DRIVER_BUILD to the Linux build directory}
         mkdir -p "$out/cql-lib"
@@ -62,7 +68,7 @@ esac
 files=("$here/$engine/main.swift" "${files[@]}")
 
 stamp=$( { printf '%s\n' "${flags[@]}"; cat "${files[@]}"; [[ $engine == cql ]] && cat "$out/cql-lib/libcassandra.a"; \
-           [[ $engine == mongo ]] && cat "$here/mongo/CWriter/"*; true; } | sha256sum | cut -d' ' -f1)
+           [[ $engine == mongo ]] && cat "$here/mongo/CWriter/"* "$mac/CMongo/"*; true; } | sha256sum | cut -d' ' -f1)
 # The stamp covers main.swift and every app source, so an edit to either rebuilds.
 if [[ -x "$out/$engine" && -f "$out/$engine.stamp" && "$(cat "$out/$engine.stamp")" == "$stamp" ]]; then
     echo "mac $engine harness is up to date"

@@ -502,7 +502,7 @@ checks_arango() {
         has_edition linux && step "Linux: --check-arango on $label" \
             envrun DBCOWBOY_TEST_EDITS=1 DBCOWBOY_TEST_ARANGO_URI="$(arango_uri $port)" linux check --check-arango
         has_edition mac && step "macOS: $label harness" \
-            envrun DBCOWBOY_TEST_ARANGO_URI="$(arango_uri $port)" mac run arango
+            envrun DBCOWBOY_TEST_EDITS=1 DBCOWBOY_TEST_ARANGO_URI="$(arango_uri $port)" mac run arango
     done
 }
 cql_pass() { # label uri [extra env...]

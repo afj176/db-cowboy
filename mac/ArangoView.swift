@@ -19,6 +19,8 @@ struct ArangoView: View {
     @Binding private var status: String
     @Binding private var operation: Task<Void, Never>?
     @Binding private var aql: AqlState
+    /// Reviewed document edits (README, ArangoDB): the toggle, the staged batch and the inspected collection.
+    @Binding private var edits: DocumentEdits.Session
     @Environment(\.trail) private var theme
     private let startup: EngineStartupProbe?
 
@@ -51,6 +53,7 @@ struct ArangoView: View {
         var status = "Enter an ArangoDB connection URI."
         var operation: Task<Void, Never>?
         var aql = AqlState()
+        var edits = DocumentEdits.Session()
     }
 
     init(state: Binding<WorkspaceState>, startup: EngineStartupProbe? = nil) {
@@ -71,6 +74,7 @@ struct ArangoView: View {
         _status = state.status
         _operation = state.operation
         _aql = state.aql
+        _edits = state.edits
     }
 
     var body: some View {
@@ -458,8 +462,27 @@ struct ArangoView: View {
                         .keyboardShortcut(.return, modifiers: .command)
                 }
             }
+            if collection != nil || !edits.batch.isEmpty {
+                DocumentEditsBar(edits: $edits, operation: $operation, status: $status, editor: session,
+                                 collection: aql.active ? nil : collection?.name, selectedKey: documentKey,
+                                 production: EngineConnectionLibrary.shared.isProduction(.arango),
+                                 reload: { browse(session, page: page) })
+                    .padding(.horizontal, 24).padding(.top, 12)
+            }
             browser(session).padding(.horizontal, 24).padding(.vertical, 12)
         }
+    }
+
+    /// The selected document's _key, for document edits.
+    private var documentKey: String? {
+        guard let document else { return nil }
+        return (try? DocumentEdits.JSON.parse(document.json))?.member("_key")?.stringValue
+    }
+
+    /// Document edits are off whenever a collection opens; a staged batch stays for review.
+    private func turnOffEdits() {
+        edits.enabled = false
+        edits.collection = nil
     }
 
     private func browser(_ session: ArangoWorkspace) -> some View {
@@ -566,6 +589,7 @@ struct ArangoView: View {
         if name != nil { aql.active = false }
         guard operation == nil, name != selectedCollection else { return }
         selectedCollection = name
+        turnOffEdits()
         clearPreview()
         guard let chosen = collections.first(where: { $0.id == name }) else { return }
         selectedGraph = nil
@@ -584,6 +608,7 @@ struct ArangoView: View {
                 status = "Document \(endpoint.identifier) is unavailable. The edge is still open."
                 return
             }
+            if selectedCollection != target.name { turnOffEdits() }
             selectedCollection = target.name
             selectedGraph = nil
             field = "_id"
@@ -603,12 +628,17 @@ struct ArangoView: View {
     }
 
     private func connect(_ address: String) {
+        guard edits.batch.isEmpty else {
+            status = "Apply or discard staged changes before switching or reconnecting."
+            return
+        }
         let source = address.trimmingCharacters(in: .whitespacesAndNewlines)
         work("Opening ArangoDB…", request: {
             let next = try ArangoWorkspace(address: source)
             return (next, try await next.collections())
         }) {
             session = $0.0
+            edits = DocumentEdits.Session()
             EngineConnectionLibrary.shared.recordConnected(.arango, address: source)
             endpoint = ""
             editingConnection = false
@@ -629,6 +659,7 @@ struct ArangoView: View {
     private func showCollections(_ data: [ArangoWorkspace.Collection]) {
         collections = data
         selectedCollection = nil
+        turnOffEdits()
         clearPreview()
         status = "\(data.count) collections."
     }
@@ -678,7 +709,12 @@ struct ArangoView: View {
     }
 
     private func disconnect() {
+        guard edits.batch.isEmpty else {
+            status = "Apply or discard staged changes before switching or reconnecting."
+            return
+        }
         session = nil
+        edits = DocumentEdits.Session()
         endpoint = ""
         editingConnection = false
         collections = []

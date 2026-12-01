@@ -44,6 +44,8 @@ struct MongoView: View {
     @Binding private var inspected: [MongoWorkspace.Field]
     @Binding private var operation: Task<Void, Never>?
     @Binding private var status: String
+    /// Reviewed document edits (README, MongoDB): the toggle, the staged batch and the inspected collection.
+    @Binding private var edits: DocumentEdits.Session
 
     struct WorkspaceState {
         var database = ""
@@ -66,6 +68,7 @@ struct MongoView: View {
         var inspected: [MongoWorkspace.Field] = []
         var operation: Task<Void, Never>?
         var status = ""
+        var edits = DocumentEdits.Session()
     }
 
     init(state: Binding<WorkspaceState>, startup: EngineStartupProbe? = nil) {
@@ -91,6 +94,7 @@ struct MongoView: View {
         _inspected = state.inspected
         _operation = state.operation
         _status = state.status
+        _edits = state.edits
     }
 
     var body: some View {
@@ -155,6 +159,9 @@ struct MongoView: View {
         }
         selectedCollection = "shipments"
         try await probe.wait("the initial document preview") { operation == nil && !preview.documents.isEmpty }
+        guard !edits.enabled, edits.batch.isEmpty, documentKey != nil else {
+            throw EngineStartupProbe.Failure("Document edits were not off when the collection opened.")
+        }
         mode = .aggregate
         try await probe.wait("the aggregation mode change") { preview.documents.isEmpty }
         pipeline = #"[{"$match":{"state":"received"}}]"#
@@ -333,6 +340,12 @@ struct MongoView: View {
             }
             .disabled(operation != nil)
             VStack(alignment: .leading, spacing: 10) {
+                if mode == .find || !edits.batch.isEmpty {
+                    DocumentEditsBar(edits: $edits, operation: $operation, status: $status, editor: session,
+                                     collection: mode == .find ? selectedCollection : nil, selectedKey: documentKey,
+                                     production: EngineConnectionLibrary.shared.isProduction(.mongodb),
+                                     reload: { run(session, pages: pageStarts.isEmpty ? nil : pageStarts) })
+                }
                 if mode.showsQuery {
                     TextEditor(text: mode == .find ? $filter : $pipeline)
                         .font(.trailMono(12.5)).frame(height: 76)
@@ -361,12 +374,16 @@ struct MongoView: View {
             .padding(.vertical, 12)
         }
             .onChange(of: selectedDocument) { _ in inspectDocument() }
-            .onChange(of: mode) { _ in clearPreview() }
+            .onChange(of: mode) { _ in
+                turnOffEdits()
+                clearPreview()
+            }
             .onChange(of: documentOrder) { _ in
                 guard mode == .find else { return }
                 run(session)
             }
             .onChange(of: selectedCollection) { name in
+                turnOffEdits()
                 clearPreview()
                 if selectedSource?.isView == true && !mode.showsQuery { mode = .find }
                 if name != nil { run(session) }
@@ -470,6 +487,18 @@ struct MongoView: View {
         preview.documents.first { $0.id == selectedDocument }
     }
 
+    /// The selected document's {"_id": …} key, in Documents mode, for document edits.
+    private var documentKey: String? {
+        guard mode == .find, let document else { return nil }
+        return MongoWorkspace.documentKey(document.json)
+    }
+
+    /// Document edits are off whenever a collection or view mode opens; a staged batch stays for review.
+    private func turnOffEdits() {
+        edits.enabled = false
+        edits.collection = nil
+    }
+
     private var matchesCurrentFind: Bool { appliedFilter == filter && appliedOrder == documentOrder }
 
     private var currentAggregation: AggregationRead {
@@ -487,6 +516,10 @@ struct MongoView: View {
     }
 
     private func connect() {
+        guard edits.batch.isEmpty else {
+            status = "Apply or discard staged changes before switching or reconnecting."
+            return
+        }
         let uri = address.trimmingCharacters(in: .whitespacesAndNewlines)
         let name = database.trimmingCharacters(in: .whitespacesAndNewlines)
         perform("Opening MongoDB…", work: {
@@ -495,6 +528,7 @@ struct MongoView: View {
         }) { result in
             let switching = session != nil
             session = result.0
+            edits = DocumentEdits.Session()
             EngineConnectionLibrary.shared.recordConnected(.mongodb, address: uri)
             address = ""
             database = ""
@@ -622,7 +656,12 @@ struct MongoView: View {
     }
 
     private func disconnect() {
+        guard edits.batch.isEmpty else {
+            status = "Apply or discard staged changes before switching or reconnecting."
+            return
+        }
         session = nil
+        edits = DocumentEdits.Session()
         address = ""
         database = ""
         editingConnection = false

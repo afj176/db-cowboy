@@ -68,7 +68,7 @@ struct ArangoWorkspace: Sendable {
         }
     }
 
-    private static let session: URLSession = {
+    static let session: URLSession = {
         let settings = URLSessionConfiguration.ephemeral
         settings.timeoutIntervalForRequest = 14
         settings.timeoutIntervalForResource = 15
@@ -79,9 +79,9 @@ struct ArangoWorkspace: Sendable {
     }()
 
     private static let pageSize = 50
-    private static let responseLimit = 16 * 1024 * 1024
-    private let root: URL
-    private let credentials: String
+    static let responseLimit = 16 * 1024 * 1024
+    let root: URL
+    let credentials: String
     let identity: String
 
     init(address: String) throws {
