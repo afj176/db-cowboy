@@ -374,20 +374,29 @@ if (Environment.GetEnvironmentVariable("DBCOWBOY_TEST_MYSQL_EXTRAS") == "1")
     }
     extras = ", extras";
 }
-// Replication on a real replica and its source (local only: a source and replica container pair with a monitoring account).
-if (Environment.GetEnvironmentVariable("DBCOWBOY_TEST_MYSQL_REPLICA_URI") is { } replicaUri && Environment.GetEnvironmentVariable("DBCOWBOY_TEST_MYSQL_SOURCE_URI") is { } sourceUri)
+// Replication on a real replica and on its source (local only: a source and replica container pair, read with an
+// account that has the monitoring privileges). Each is checked on its own, so each can run where it is reachable.
+if (Environment.GetEnvironmentVariable("DBCOWBOY_TEST_MYSQL_REPLICA_URI") is { } replicaUri)
 {
     using var replicaDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
     var onReplica = await new MySqlWorkspace(replicaUri).Replication(replicaDeadline.Token);
-    var onSource = await new MySqlWorkspace(sourceUri).Replication(replicaDeadline.Token);
     var replicaReport = MySqlExtras.ReplicationReport(onReplica);
     var link = onReplica.Channels?.SingleOrDefault();
     Require(link is { Io: "Yes", Sql: "Yes", Lag: "0", IoError: "", SqlError: "" } && link.Source.Length > 0 && link.Gtid.Contains("applied") &&
         MySqlExtras.Role(onReplica).StartsWith("Replica of " + link.Source, StringComparison.Ordinal) &&
         replicaReport.Facts.Any(f => f is { Name: "Read only", Value: "Yes" }) && replicaReport.Figure!.Marks.Any(m => m.Role == "teal") &&
-        onSource.Channels is { Count: 0 } && onSource.Replicas is { Rows.Count: 1 } && onSource.BinaryLog is { Rows.Count: 1 } &&
-        MySqlExtras.Role(onSource).Contains("Source for 1 replica") && MySqlExtras.ReplicationReport(onSource).Sections[1].Table.Rows.Count == 1,
-        $"Replication on a real replica was read wrongly: {MySqlExtras.Role(onReplica)} / {MySqlExtras.Role(onSource)} / {onReplica.ChannelNote} {onSource.ReplicaNote} {onSource.BinaryLogNote}");
+        replicaReport.Sections[0].Table.Rows.Count == 1,
+        $"Replication on a real replica was read wrongly: {MySqlExtras.Role(onReplica)} / {onReplica.ChannelNote}");
     extras += ", replication on a replica";
+}
+if (Environment.GetEnvironmentVariable("DBCOWBOY_TEST_MYSQL_SOURCE_URI") is { } sourceUri)
+{
+    using var sourceDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+    var onSource = await new MySqlWorkspace(sourceUri).Replication(sourceDeadline.Token);
+    Require(onSource.Channels is { Count: 0 } && onSource.Replicas is { Rows.Count: 1 } && onSource.BinaryLog is { Rows.Count: 1 } &&
+        MySqlExtras.Role(onSource).Contains("Source for 1 replica") && MySqlExtras.ReplicationReport(onSource).Sections[1].Table.Rows.Count == 1 &&
+        MySqlExtras.ReplicationReport(onSource).Figure!.Marks.Any(m => m.Role == "series:0"),
+        $"Replication on a source was read wrongly: {MySqlExtras.Role(onSource)} / {onSource.ReplicaNote} {onSource.BinaryLogNote}");
+    extras += ", replication on a source";
 }
 Console.WriteLine($"{expected} schema browsing, paging, generated columns, read-only SQL, query plans, server status, health, plugins, search{extras} passed.");

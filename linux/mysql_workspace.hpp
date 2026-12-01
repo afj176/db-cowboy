@@ -5,6 +5,7 @@
 #include "mysql_health.hpp"
 #include "mysql_plugins.hpp"
 #include "mysql_search.hpp"
+#include "mysql_extras.hpp"
 #include "system_ca.hpp"
 
 #include "database.hpp"
@@ -326,12 +327,9 @@ public:
         if (!read || depth != 0) throw invalid;
     }
 
-    History versionHistory(const Relation& relation, GCancellable* cancel) const {
-        if (!relation.hasVersionHistory()) throw std::invalid_argument("Select a MariaDB system-versioned table.");
-        Connection connection(*this, cancel);
-        const auto table = identifier(database) + "." + identifier(relation.name);
-        const auto predicate = " WHERE CAST(TABLE_SCHEMA AS BINARY) = CAST(DATABASE() AS BINARY) AND CAST(TABLE_NAME AS BINARY) = CAST(" +
-            connection.literal(relation.name) + " AS BINARY)";
+    // The system-period columns of a versioned table: from information_schema on MariaDB 11.4+, else from SHOW CREATE TABLE
+    // (ROW_START and ROW_END when the period is implicit). predicate selects the table's rows in information_schema.columns.
+    static std::pair<std::string, std::string> systemPeriod(const Connection& connection, const std::string& table, const std::string& predicate) {
         std::string start, end;
         try {
             const auto period = connection.rows("SELECT COLUMN_NAME, IS_SYSTEM_TIME_PERIOD_START, IS_SYSTEM_TIME_PERIOD_END "
@@ -377,6 +375,18 @@ public:
             start = explicitPeriod ? unquote(names[1].str()) : "ROW_START";
             end = explicitPeriod ? unquote(names[2].str()) : "ROW_END";
         }
+        return {start, end};
+    }
+
+    History versionHistory(const Relation& relation, GCancellable* cancel) const {
+        if (!relation.hasVersionHistory()) throw std::invalid_argument("Select a MariaDB system-versioned table.");
+        Connection connection(*this, cancel);
+        const auto table = identifier(database) + "." + identifier(relation.name);
+        const auto predicate = " WHERE CAST(TABLE_SCHEMA AS BINARY) = CAST(DATABASE() AS BINARY) AND CAST(TABLE_NAME AS BINARY) = CAST(" +
+            connection.literal(relation.name) + " AS BINARY)";
+        const auto systemPeriodNames = systemPeriod(connection, table, predicate);
+        const auto& start = systemPeriodNames.first;
+        const auto& end = systemPeriodNames.second;
         const auto columns = connection.rows("SELECT COLUMN_NAME FROM information_schema.columns" + predicate +
             " AND EXTRA NOT LIKE '%INVISIBLE%' ORDER BY ORDINAL_POSITION", 4096);
         std::vector<std::string> fields;
@@ -706,6 +716,281 @@ public:
         )SQL", 100);
         overview.note = "Connections running something now, longest first. Idle connections are hidden. Without the PROCESS privilege only this account's connections are listed.";
         return overview;
+    }
+
+    // ---- Extras (README, MySQL and MariaDB extras): histograms, time travel, replication, schema objects and activity.
+    // Every read runs in the read-only transaction; a part the account or server can't provide is noted with what it
+    // needs, and the rest is still read.
+
+    static bool denied(const StatementError& error) { return error.code == 1044 || error.code == 1142 || error.code == 1143 || error.code == 1227; }
+
+    static std::pair<std::string, bool> serverVersion(const Connection& connection) {
+        const auto version = connection.rows("SELECT VERSION()", 1).rows.at(0).at(0);
+        return {version, version.find("MariaDB") != std::string::npos};
+    }
+
+    // Column histograms: MySQL 8.0+ from information_schema.COLUMN_STATISTICS, MariaDB from mysql.column_stats, which
+    // needs SELECT on it. Columns without one are listed with the statement that would build it.
+    MySqlExtras::HistogramReading histograms(const std::string& chosen, GCancellable* cancel) const {
+        Connection connection(*this, cancel);
+        MySqlExtras::HistogramReading reading;
+        reading.chosen = chosen;
+        std::tie(reading.version, reading.mariaDb) = serverVersion(connection);
+        try {
+            if (reading.mariaDb) {
+                const auto share = ServerFacts::number(connection.rows("SELECT @@analyze_sample_percentage", 1).rows.at(0).at(0));
+                const std::string sampling = !share ? "" : *share == 0 ? "Chosen by the server (analyze_sample_percentage = 0)"
+                    : MySqlExtras::percent(*share / 100) + " of rows (analyze_sample_percentage)";
+                const auto result = connection.rows(MySqlExtras::mariaDbHistogramQuery, 1000, 4'000'000);
+                for (const auto& row : result.rows) {
+                    try {
+                        reading.histograms.push_back(MySqlExtras::parseMariaDb(row[0], row[1], row[2], row[3], row[4], row[5],
+                            ServerFacts::number(row[6]).value_or(0), sampling));
+                    } catch (const std::invalid_argument&) {}
+                }
+            } else if (MySqlExtras::versionNumber(reading.version).first < 8) {
+                reading.note = "Histograms need MySQL 8.0 or later; this server is MySQL " + reading.version + ".";
+            } else {
+                for (const auto& row : connection.rows(MySqlExtras::mySqlHistogramQuery, 1000, 4'000'000).rows) {
+                    try { reading.histograms.push_back(MySqlExtras::parseMySql(row[0], row[1], row[2])); }
+                    catch (const std::invalid_argument&) {}
+                }
+            }
+        } catch (const StatementError& error) {
+            if (denied(error))
+                reading.note = reading.mariaDb ? "Reading MariaDB's histograms needs SELECT on mysql.column_stats, which this account doesn't have."
+                    : std::string("This account can't read information_schema.COLUMN_STATISTICS: ") + error.what();
+            else if (error.code == 1109 || error.code == 1146)
+                reading.note = "This server keeps no column histograms; they need MySQL 8.0 or MariaDB 10.0 or later.";
+            else throw;
+        }
+        std::set<std::pair<std::string, std::string>> have;
+        for (const auto& h : reading.histograms) have.insert({h.table, h.column});
+        for (const auto& row : connection.rows(MySqlExtras::histogramColumnQuery, 2000).rows) {
+            std::string type = row[2];
+            for (auto& ch : type) ch = static_cast<char>(g_ascii_tolower(ch));
+            if (!have.contains({row[0], row[1]}) && MySqlExtras::histogrammable(reading.mariaDb, type)) reading.without.push_back({row[0], row[1], row[2]});
+        }
+        for (const auto& row : connection.rows(MySqlExtras::tableRowsQuery, 10'000).rows)
+            reading.tableRows[row[0]] = static_cast<long long>(ServerFacts::number(row[1]).value_or(0));
+        return reading;
+    }
+
+    // A system-versioned table as it was at a moment: FOR SYSTEM_TIME AS OF, at a slider position between the earliest
+    // row_start and now, or at one of the recorded changes (moment, when it is set).
+    MySqlExtras::TimeTravelReading timeTravel(const std::string& table, double fraction, const std::string& moment, GCancellable* cancel) const {
+        Connection connection(*this, cancel);
+        MySqlExtras::TimeTravelReading reading;
+        std::tie(reading.version, reading.mariaDb) = serverVersion(connection);
+        if (!reading.mariaDb) {
+            reading.note = "Time travel reads system-versioned tables (WITH SYSTEM VERSIONING), which MariaDB has and MySQL doesn't.";
+            return reading;
+        }
+        for (const auto& row : connection.rows("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() "
+            "AND TABLE_TYPE = 'SYSTEM VERSIONED' ORDER BY TABLE_NAME", 500).rows) reading.tables.push_back(row[0]);
+        if (reading.tables.empty()) {
+            reading.note = "This database has no system-versioned tables. A table keeps its history once it has ADD SYSTEM VERSIONING; DB Cowboy is read-only, so it doesn't add it.";
+            return reading;
+        }
+        reading.table = std::ranges::find(reading.tables, table) != reading.tables.end() ? table : reading.tables.front();
+        const auto name = identifier(database) + "." + identifier(reading.table);
+        const auto predicate = " WHERE CAST(TABLE_SCHEMA AS BINARY) = CAST(DATABASE() AS BINARY) AND CAST(TABLE_NAME AS BINARY) = CAST(" +
+            connection.literal(reading.table) + " AS BINARY)";
+        std::tie(reading.start, reading.end) = systemPeriod(connection, name, predicate);
+        const auto type = connection.rows("SELECT DATA_TYPE FROM information_schema.COLUMNS" + predicate + " AND COLUMN_NAME = " + connection.literal(reading.start), 1);
+        std::string startType = type.rows.empty() ? "" : type.rows[0][0];
+        for (auto& ch : startType) ch = static_cast<char>(g_ascii_tolower(ch));
+        if (MySqlExtras::contains(startType, "int")) {
+            reading.note = reading.table + " records its history by transaction id, not by time, so it has no moments to travel between.";
+            return reading;
+        }
+        const auto start = identifier(reading.start), end = identifier(reading.end);
+        const std::string format = std::string("'") + MySqlExtras::momentFormat + "'";
+        const auto range = connection.rows("SELECT DATE_FORMAT(MIN(" + start + "), " + format + "), DATE_FORMAT(NOW(6), " + format +
+            "), TIMESTAMPDIFF(MICROSECOND, MIN(" + start + "), NOW(6)) FROM " + name + " FOR SYSTEM_TIME ALL", 1);
+        if (range.rows.empty() || range.isNull(0, 0)) {
+            reading.note = reading.table + " has no rows and no history yet.";
+            return reading;
+        }
+        reading.earliest = range.rows[0][0];
+        reading.now = range.rows[0][1];
+        reading.span = std::stoll(range.rows[0][2]);
+        const auto earliest = connection.literal(reading.earliest);
+        for (const auto& row : connection.rows("SELECT DATE_FORMAT(m, " + format + "), TIMESTAMPDIFF(MICROSECOND, " + earliest + ", m) FROM (SELECT " + start +
+            " AS m FROM " + name + " FOR SYSTEM_TIME ALL UNION SELECT " + end + " FROM " + name + " FOR SYSTEM_TIME ALL) AS changes WHERE m <= NOW(6) ORDER BY m", 1000).rows)
+            reading.changes.push_back({row[0], std::stoll(row[1])});
+        if (!moment.empty() && MySqlExtras::isMoment(moment)) {
+            const auto at = connection.rows("SELECT DATE_FORMAT(" + connection.literal(moment) + ", " + format + "), TIMESTAMPDIFF(MICROSECOND, " + earliest + ", " +
+                connection.literal(moment) + ")", 1);
+            reading.moment = at.rows.at(0).at(0);
+            reading.fraction = reading.span > 0 ? std::clamp(static_cast<double>(std::stoll(at.rows[0][1])) / static_cast<double>(reading.span), 0.0, 1.0) : 1;
+        } else {
+            const auto offset = MySqlExtras::offset(fraction, reading.span);
+            reading.moment = connection.rows("SELECT DATE_FORMAT(TIMESTAMPADD(MICROSECOND, " + std::to_string(offset) + ", " + earliest + "), " + format + ")", 1).rows.at(0).at(0);
+            reading.fraction = reading.span > 0 ? static_cast<double>(offset) / static_cast<double>(reading.span) : 1;
+        }
+        if (!MySqlExtras::isMoment(reading.moment)) throw std::runtime_error("MariaDB returned an unexpected moment.");
+        const auto asOf = name + " FOR SYSTEM_TIME AS OF TIMESTAMP " + connection.literal(reading.moment);
+        reading.count = std::stoll(connection.rows("SELECT COUNT(*) FROM " + asOf, 1).rows.at(0).at(0));
+        reading.currentCount = std::stoll(connection.rows("SELECT COUNT(*) FROM " + name, 1).rows.at(0).at(0));
+        std::string order;
+        for (const auto& key : connection.rows("SELECT COLUMN_NAME FROM information_schema.STATISTICS" + predicate + " AND INDEX_NAME = 'PRIMARY' ORDER BY SEQ_IN_INDEX", 64).rows)
+            if (g_ascii_strcasecmp(key[0].c_str(), reading.end.c_str()) != 0) order += (order.empty() ? " ORDER BY " : ", ") + identifier(key[0]);
+        reading.rows = connection.rows("SELECT * FROM " + asOf + order + " LIMIT 201", 200);
+        return reading;
+    }
+
+    // Replication: the channels this server replicates from, the replicas reading from it, its binary log position and,
+    // on a Galera node, its wsrep status. Each part says which privilege it needs when the account lacks it.
+    MySqlExtras::ReplicationReading replication(GCancellable* cancel) const {
+        Connection connection(*this, cancel);
+        MySqlExtras::ReplicationReading reading;
+        std::tie(reading.version, reading.mariaDb) = serverVersion(connection);
+        const auto [major, minor] = MySqlExtras::versionNumber(reading.version);
+        int patch = 0;
+        if (std::smatch match; std::regex_search(reading.version, match, std::regex(R"(^\d+\.\d+\.(\d+))"))) patch = std::stoi(match[1].str());
+        const bool replicaWords = !reading.mariaDb && (major > 8 || (major == 8 && minor >= 1) || (major == 8 && minor == 0 && patch >= 22));
+        for (const auto& row : connection.rows("SHOW GLOBAL VARIABLES WHERE Variable_name IN ('server_id','log_bin','read_only','super_read_only','binlog_format',"
+            "'gtid_mode','gtid_executed','gtid_binlog_pos','gtid_current_pos','gtid_slave_pos','wsrep_on')", 50, 1'000'000).rows)
+            reading.variables[row[0]] = row[1];
+        if (reading.variables.contains("wsrep_on")) reading.wsrep["wsrep_on"] = reading.variables["wsrep_on"];
+        try {
+            reading.channels = MySqlExtras::channels(connection.rows(reading.mariaDb ? "SHOW ALL SLAVES STATUS" : replicaWords ? "SHOW REPLICA STATUS" : "SHOW SLAVE STATUS", 100, 1'000'000));
+        } catch (const StatementError& error) {
+            if (!denied(error)) throw;
+            reading.channelNote = reading.mariaDb
+                ? "Reading replication channels needs the SLAVE MONITOR privilege (also called REPLICA MONITOR), which this account doesn't have."
+                : "Reading replication channels needs the REPLICATION CLIENT privilege, which this account doesn't have.";
+        }
+        try { reading.replicas = connection.rows(replicaWords ? "SHOW REPLICAS" : "SHOW SLAVE HOSTS", 200); }
+        catch (const StatementError& error) {
+            if (!denied(error)) throw;
+            reading.replicaNote = reading.mariaDb
+                ? "Listing connected replicas needs the REPLICATION MASTER ADMIN privilege, which this account doesn't have."
+                : "Listing connected replicas needs the REPLICATION SLAVE privilege, which this account doesn't have.";
+        }
+        if (reading.get("log_bin") == "1" || reading.get("log_bin") == "ON") {
+            try {
+                const auto sql = reading.mariaDb ? "SHOW BINLOG STATUS" : major > 8 || (major == 8 && minor >= 2) ? "SHOW BINARY LOG STATUS" : "SHOW MASTER STATUS";
+                try { reading.binaryLog = connection.rows(sql, 10, 1'000'000); }
+                catch (const StatementError& error) {
+                    // MariaDB before 10.5.2 knows only SHOW MASTER STATUS.
+                    if (error.code != 1064) throw;
+                    reading.binaryLog = connection.rows("SHOW MASTER STATUS", 10, 1'000'000);
+                }
+            } catch (const StatementError& error) {
+                if (!denied(error)) throw;
+                reading.binaryLogNote = reading.mariaDb
+                    ? "Reading the binary log position needs the BINLOG MONITOR privilege, which this account doesn't have."
+                    : "Reading the binary log position needs the REPLICATION CLIENT privilege, which this account doesn't have.";
+            }
+        } else reading.binaryLogNote = "This server doesn't write a binary log (log_bin is off), so no replica can read from it.";
+        if (reading.galera())
+            for (const auto& row : connection.rows("SHOW GLOBAL STATUS LIKE 'wsrep\\_%'", 500).rows) reading.wsrep[row[0]] = row[1];
+        return reading;
+    }
+
+    // Routines with parameters and bodies, triggers, events with their schedule, MariaDB sequences, invisible indexes,
+    // generated columns and JSON columns in this database, each with its definition.
+    MySqlExtras::ObjectReading objects(GCancellable* cancel) const {
+        Connection connection(*this, cancel);
+        MySqlExtras::ObjectReading reading;
+        std::tie(reading.version, reading.mariaDb) = serverVersion(connection);
+        auto part = [&](const std::function<void()>& read) -> std::string {
+            try { read(); return ""; }
+            catch (const StatementError& error) { return denied(error) ? std::string("This account can't read it: ") + error.what() : std::string(error.what()); }
+        };
+        reading.routineNote = part([&] {
+            for (const auto& row : connection.rows(MySqlExtras::parameterQuery, 5000).rows)
+                reading.parameters.push_back({row[0], std::stoi(row[1]), row[2], row[3], row[4]});
+            auto table = Figures::table({"Name", "Kind", "Signature", "Deterministic", "Data access", "Security", "Definer", "Created", "Last altered", "Definition", "Comment"});
+            for (const auto& row : connection.rows(MySqlExtras::routineQuery, 1000, 1'000'000).rows) {
+                std::vector<MySqlExtras::Parameter> own;
+                for (const auto& p : reading.parameters) if (p.routine == row[0]) own.push_back(p);
+                const auto signature = MySqlExtras::signature(row[0], row[1], row[2], own);
+                Figures::addRow(table, {row[0], row[1], signature, row[4] == "YES" ? "Yes" : "No", row[5], row[6], row[7], row[8], row[9],
+                    row[3].empty() ? "Hidden: this account can't read the body" : "CREATE " + signature + "\n" + row[3], row[10]});
+            }
+            reading.routines = std::move(table);
+        });
+        reading.triggerNote = part([&] {
+            auto table = Figures::table({"Name", "Table", "Fires", "Order", "Definer", "Created", "Definition"});
+            for (const auto& row : connection.rows(MySqlExtras::triggerQuery, 1000, 1'000'000).rows)
+                Figures::addRow(table, {row[0], row[1], row[2] + " " + row[3], row[4], row[6], row[7],
+                    "CREATE TRIGGER " + MySqlExtras::ident(row[0]) + " " + row[2] + " " + row[3] + " ON " + MySqlExtras::ident(row[1]) + " FOR EACH ROW\n" + row[5]});
+            reading.triggers = std::move(table);
+        });
+        reading.eventNote = part([&] {
+            reading.scheduler = connection.rows("SELECT @@event_scheduler", 1).rows.at(0).at(0);
+            auto table = Figures::table({"Name", "Schedule", "Status", "On completion", "Last run", "Definer", "Time zone", "Definition"});
+            for (const auto& row : connection.rows(MySqlExtras::eventQuery, 1000, 1'000'000).rows) {
+                const auto schedule = MySqlExtras::schedule(row[1], row[2], row[3], row[4], row[5], row[6]);
+                const auto status = row[7] == "ENABLED" ? "ENABLE" : row[7] == "DISABLED" ? "DISABLE" : row[7];
+                Figures::addRow(table, {row[0], schedule, row[7], row[8], row[9].empty() ? "Never" : row[9], row[11], row[12],
+                    "CREATE EVENT " + MySqlExtras::ident(row[0]) + " ON SCHEDULE " + schedule + " " + status + "\nDO " + row[10]});
+            }
+            reading.events = std::move(table);
+        });
+        if (reading.mariaDb)
+            reading.sequenceNote = part([&] {
+                auto table = Figures::table({"Name", "Next value not cached", "Minimum", "Maximum", "Increment", "Cache", "Cycles", "Definition"});
+                for (const auto& row : connection.rows(MySqlExtras::sequenceListQuery, 200).rows) {
+                    const auto name = identifier(database) + "." + identifier(row[0]);
+                    const auto create = connection.rows("SHOW CREATE SEQUENCE " + name, 1, 1'000'000);
+                    const auto state = connection.rows("SELECT next_not_cached_value, minimum_value, maximum_value, increment, cache_size, cycle_option FROM " + name, 1);
+                    const auto s = state.rows.empty() ? std::vector<std::string>(6) : state.rows[0];
+                    Figures::addRow(table, {row[0], s[0], s[1], s[2], s[3], s[4], s[5] == "1" ? "Yes" : "No", create.rows.empty() ? "" : create.rows[0][1]});
+                }
+                reading.sequences = std::move(table);
+            });
+        reading.invisibleNote = part([&] {
+            auto table = connection.rows(reading.mariaDb ? MySqlExtras::mariaDbInvisibleQuery : MySqlExtras::mySqlInvisibleQuery, 1000);
+            table.columns.push_back("To use it again");
+            for (size_t i = 0; i < table.rows.size(); ++i) {
+                auto& row = table.rows[i];
+                row[3] = row[3] == "1" ? "Yes" : "No";
+                row.push_back("ALTER TABLE " + MySqlExtras::ident(row[0]) + " ALTER INDEX " + MySqlExtras::ident(row[1]) + (reading.mariaDb ? " NOT IGNORED;" : " VISIBLE;"));
+                table.nullColumns[i].push_back(false);
+            }
+            reading.invisible = std::move(table);
+        });
+        if (reading.mariaDb && reading.invisibleNote.find("IGNORED") != std::string::npos) reading.invisibleNote = "Ignored indexes need MariaDB 10.6 or later.";
+        reading.generatedNote = part([&] { reading.generated = connection.rows(MySqlExtras::generatedQuery, 2000); });
+        reading.jsonNote = part([&] { reading.json = connection.rows(reading.mariaDb ? MySqlExtras::mariaDbJsonQuery : MySqlExtras::mySqlJsonQuery, 2000); });
+        return reading;
+    }
+
+    // What each connection is running, for how long and in what state: from performance_schema.threads when the account
+    // may read it, which lists every connection, else from information_schema.PROCESSLIST, which without the PROCESS
+    // privilege lists only this account's.
+    MySqlExtras::ActivityReading activity(bool hideSleeping, GCancellable* cancel) const {
+        Connection connection(*this, cancel);
+        MySqlExtras::ActivityReading reading;
+        reading.hideSleeping = hideSleeping;
+        reading.version = serverVersion(connection).first;
+        reading.self = std::stoll(connection.rows("SELECT CONNECTION_ID()", 1).rows.at(0).at(0));
+        std::string why;
+        std::optional<Result> rows;
+        const auto enabled = connection.rows("SELECT @@performance_schema", 1).rows.at(0).at(0);
+        if (enabled == "1" || enabled == "ON") {
+            try {
+                rows = connection.rows(MySqlExtras::threadQuery, 1000);
+                reading.source = "performance_schema.threads";
+                reading.note = "Every client connection and server thread, from performance_schema.threads.";
+            } catch (const StatementError& error) {
+                if (!denied(error)) throw;
+                why = "Reading performance_schema.threads needs SELECT on it, so this list comes from information_schema.PROCESSLIST.";
+            }
+        } else why = "performance_schema is off, so this list comes from information_schema.PROCESSLIST.";
+        if (!rows) {
+            rows = connection.rows(MySqlExtras::processListQuery, 1000);
+            reading.source = "information_schema.PROCESSLIST";
+            reading.note = why + " Without the PROCESS privilege it lists only this account's connections.";
+        }
+        for (const auto& row : rows->rows)
+            reading.connections.push_back({std::stoll(row[0]), row[1], row[2], row[3], row[4],
+                static_cast<long long>(ServerFacts::number(row[5]).value_or(0)), row[6], row[7], row[8]});
+        return reading;
     }
 
     Result query(const std::string& sql, bool plan, GCancellable* cancel) const {

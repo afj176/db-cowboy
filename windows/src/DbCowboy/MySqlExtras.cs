@@ -61,7 +61,7 @@ internal static partial class MySqlExtras
         "WHERE SCHEMA_NAME = DATABASE() ORDER BY TABLE_NAME, COLUMN_NAME LIMIT 1000";
     /// <summary>MariaDB's histograms; the older binary types come back as hex so they survive the text protocol.</summary>
     public const string MariaDbHistogramQuery =
-        "SELECT table_name, column_name, COALESCE(hist_type, ''), IF(hist_type = 'JSON_HB', histogram, HEX(histogram)), " +
+        "SELECT table_name, column_name, COALESCE(hist_type, ''), IF(hist_type = 'JSON_HB', CONVERT(histogram USING utf8mb4), HEX(histogram)), " +
         "COALESCE(min_value, ''), COALESCE(max_value, ''), COALESCE(nulls_ratio, 0), COALESCE(hist_size, 0) " +
         "FROM mysql.column_stats WHERE db_name = DATABASE() ORDER BY table_name, column_name LIMIT 1000";
     public const string HistogramColumnQuery =

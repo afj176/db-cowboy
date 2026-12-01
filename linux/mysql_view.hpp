@@ -11,6 +11,7 @@
 #include "sql_language.hpp"
 
 #include "mysql_workspace.hpp"
+#include "mysql_extras_view.hpp"
 #include "relational_grid.hpp"
 
 #include <functional>
@@ -412,6 +413,38 @@ public:
                     return entry.front().find("shipments") != std::string::npos && entry.front().find('?') != std::string::npos;
                 })) return false;
         }
+        // The extras windows (README, MySQL and MariaDB extras) open, read and show their first section.
+        const auto readIn = [&](const std::shared_ptr<InsightWindow::State>& state) {
+            return awaitOperation([&] { return state->pending != nullptr; }) && !state->report.sections.empty();
+        };
+        const auto opened = [&](const std::shared_ptr<InsightWindow::State>& state, const char* section) {
+            const bool read = readIn(state) && state->report.sections.front().title == section;
+            gtk_window_destroy(GTK_WINDOW(state->window));
+            return read;
+        };
+        if (!opened(MySqlExtrasView::openHistograms(window, session), "Buckets") ||
+            !opened(MySqlExtrasView::openReplication(window, session), "Channels") ||
+            !opened(MySqlExtrasView::openObjects(window, session), "Routines") ||
+            !opened(MySqlExtrasView::openActivity(window, session), "Connections")) return false;
+        // Time travel: MariaDB's fixture tables have history, and a tick on the line shows the table at that change.
+        auto travel = MySqlExtrasView::openTimeTravel(window, session);
+        bool travelled = readIn(travel);
+        if (travelled && mariaDB) {
+            const auto fact = [&](const char* name) {
+                const auto found = std::ranges::find(travel->report.facts, name, &ServerFact::name);
+                return found == travel->report.facts.end() ? std::string() : found->value;
+            };
+            // temporal_implicit sorts first; its one row was inserted, then updated.
+            travelled = fact("Table") == "temporal_implicit" && travel->report.figure && fact("Rows then") == "1" &&
+                travel->report.sections.front().table.rows.at(0).at(1) == "Current value";
+            if (travelled) {
+                travel->picked(travel, "change:0");
+                travelled = readIn(travel) && fact("Rows then") == "1" && fact("As of") == fact("History from") &&
+                    travel->report.sections.front().table.rows.at(0).at(1) == "Initial value";
+            }
+        } else if (travelled) travelled = !travel->report.figure && travel->report.caption.find("MariaDB") != std::string::npos;
+        gtk_window_destroy(GTK_WINDOW(travel->window));
+        if (!travelled) return false;
         return click(disconnect) && !session;
     }
 
@@ -555,6 +588,8 @@ public:
                     set(view->notice, "Statement copied into the editor. Replace each ? with a value before running or explaining it.");
                 });
         }), this);
+        // Histograms, time travel, replication, schema objects and activity (README, MySQL and MariaDB extras).
+        gtk_box_append(GTK_BOX(schemaTools), MySqlExtrasView::menu(GTK_WINDOW(window), [this] { return session; }));
         gtk_box_append(GTK_BOX(explorer), schemaTools);
         sidebarRoot = explorer;
 
