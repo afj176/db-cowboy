@@ -216,7 +216,15 @@ jobs:
           docker exec "$REDISCONTAINER" redis-cli CONFIG SET requirepass cowboy-redis-fixture-root
           docker cp .github/fixtures/redis.sh "$REDISCONTAINER:/tmp/cowboy-redis-fixture.sh"
           docker exec "$REDISCONTAINER" sh /tmp/cowboy-redis-fixture.sh
+          # A one-node Redis Cluster for the Cluster view. The node announces 127.0.0.1:37001, so the host port must match.
+          docker run --detach --rm --name cowboy-redis-cluster --publish 127.0.0.1:37001:37001 redis:8.0 redis-server --port 37001 \
+            --cluster-enabled yes --cluster-config-file nodes-37001.conf --cluster-announce-ip 127.0.0.1 \
+            --requirepass cowboy-redis-fixture-root --save '' --appendonly no
+          until docker exec cowboy-redis-cluster redis-cli -p 37001 -a cowboy-redis-fixture-root --no-auth-warning ping | grep -q PONG; do sleep 1; done
+          docker cp .github/fixtures/redis-cluster.sh cowboy-redis-cluster:/tmp/cowboy-redis-cluster.sh
+          docker exec cowboy-redis-cluster sh /tmp/cowboy-redis-cluster.sh
           DBCOWBOY_TEST_REDIS_URI="redis://cowboy_reader:cowboy-redis-fixture@127.0.0.1:$REDISPORT/3" \
+            DBCOWBOY_TEST_REDIS_CLUSTER_URI="redis://cowboy_reader:cowboy-redis-fixture@127.0.0.1:37001" \
             dotnet run --project $tests/DbCowboy.RedisChecks -c Release -p:RestoreLockedMode=true
           docker cp .github/fixtures/mysql.sql "$MYSQLCONTAINER:/tmp/cowboy-fixture.sql"
           docker cp .github/fixtures/mysql.sql "$MARIACONTAINER:/tmp/cowboy-fixture.sql"
@@ -384,7 +392,7 @@ jobs:
           brew install redis
           fixture_dir="$(mktemp -d)"
           export DBCOWBOY_FIXTURE_REDIS_PORT=55496
-          trap 'if [[ -s "$fixture_dir/server.pid" ]]; then kill "$(cat "$fixture_dir/server.pid")" || true; fi' EXIT
+          trap 'for pid in server cluster; do if [[ -s "$fixture_dir/$pid.pid" ]]; then kill "$(cat "$fixture_dir/$pid.pid")" || true; fi; done' EXIT
           redis-server --bind 127.0.0.1 --port "$DBCOWBOY_FIXTURE_REDIS_PORT" \
             --dir "$fixture_dir" --logfile "$fixture_dir/redis.log" --pidfile "$fixture_dir/server.pid" \
             --daemonize yes --save "" --appendonly no --requirepass cowboy-redis-fixture-root
@@ -394,7 +402,16 @@ jobs:
             sleep 1
           done
           sh .github/fixtures/redis.sh
+          redis-server --bind 127.0.0.1 --port 37001 --cluster-enabled yes --cluster-config-file "$fixture_dir/nodes-37001.conf" \
+            --cluster-announce-ip 127.0.0.1 --dir "$fixture_dir" --daemonize yes --save "" --appendonly no \
+            --requirepass cowboy-redis-fixture-root --logfile "$fixture_dir/cluster.log" --pidfile "$fixture_dir/cluster.pid"
+          for attempt in {1..25}; do
+            if [[ "$(redis-cli -h 127.0.0.1 -p 37001 ping 2>/dev/null)" == PONG ]]; then break; fi
+            sleep 1
+          done
+          DBCOWBOY_FIXTURE_REDIS_CLUSTER_PORT=37001 sh .github/fixtures/redis-cluster.sh
           export DBCOWBOY_TEST_REDIS_URI='redis://cowboy_reader:cowboy-redis-fixture@127.0.0.1:55496/3'
+          export DBCOWBOY_TEST_REDIS_CLUSTER_URI='redis://cowboy_reader:cowboy-redis-fixture@127.0.0.1:37001'
           "$MAC_APP" --check-redis
           DBCOWBOY_STARTUP_REDIS_URI="$DBCOWBOY_TEST_REDIS_URI" \
             python3 -c 'import os, subprocess; subprocess.run([os.environ["MAC_APP"], "--startup-check"], check=True, timeout=75)'
@@ -572,8 +589,15 @@ jobs:
           docker exec "$REDISCONTAINER" redis-cli CONFIG SET requirepass cowboy-redis-fixture-root
           docker cp .github/fixtures/redis.sh "$REDISCONTAINER:/tmp/cowboy-redis-fixture.sh"
           docker exec "$REDISCONTAINER" sh /tmp/cowboy-redis-fixture.sh
+          # A one-node Redis Cluster for the Cluster view. The node announces 127.0.0.1:37001, so the host port must match.
+          docker run --detach --rm --name cowboy-redis-cluster --publish 127.0.0.1:37001:37001 redis:8.0 redis-server --port 37001 \
+            --cluster-enabled yes --cluster-config-file nodes-37001.conf --cluster-announce-ip 127.0.0.1 \
+            --requirepass cowboy-redis-fixture-root --save '' --appendonly no
+          until docker exec cowboy-redis-cluster redis-cli -p 37001 -a cowboy-redis-fixture-root --no-auth-warning ping | grep -q PONG; do sleep 1; done
+          docker cp .github/fixtures/redis-cluster.sh cowboy-redis-cluster:/tmp/cowboy-redis-cluster.sh
+          docker exec cowboy-redis-cluster sh /tmp/cowboy-redis-cluster.sh
           export DBCOWBOY_TEST_REDIS_URI="redis://cowboy_reader:cowboy-redis-fixture@127.0.0.1:$REDISPORT/3"
-          linux/artifacts/dbcowboy --check-redis
+          DBCOWBOY_TEST_REDIS_CLUSTER_URI="redis://cowboy_reader:cowboy-redis-fixture@127.0.0.1:37001" linux/artifacts/dbcowboy --check-redis
           sqlite_dir="$(mktemp -d)"
           export DBCOWBOY_TEST_SQLITE_FILE="$sqlite_dir/shipments.db"
           sqlite3 "$DBCOWBOY_TEST_SQLITE_FILE" < .github/fixtures/sqlite.sql
