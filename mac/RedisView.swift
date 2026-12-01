@@ -24,8 +24,23 @@ struct RedisView: View {
     @Binding private var operation: Task<Void, Never>?
     @Binding private var keyStarts: [String]
     @Binding private var entryStarts: [String]
+    /// Reviewed typed edits (README, Redis): the staged batch and the "Enable edits" toggle of the selected key.
+    @Binding private var edits: RedisEditBatch
+    @Binding private var editsEnabled: Bool
+    @State private var editRequest: RedisEditRequest?
+    @State private var reviewingEdits = false
+    @State private var editCluster = false
+    @State private var editNotice: EditNotice?
+
+    struct EditNotice: Identifiable {
+        let id = UUID()
+        let title: String
+        let message: String
+    }
 
     struct WorkspaceState {
+        var edits = RedisEditBatch()
+        var editsEnabled = false
         var session: RedisWorkspace?
         var keys = RedisWorkspace.Keys()
         var keyGroups: [RedisWorkspace.KeyGroup] = []
@@ -62,6 +77,8 @@ struct RedisView: View {
         _operation = state.operation
         _keyStarts = state.keyStarts
         _entryStarts = state.entryStarts
+        _edits = state.edits
+        _editsEnabled = state.editsEnabled
     }
 
     var body: some View {
@@ -77,6 +94,15 @@ struct RedisView: View {
             if let session, selectedKey != nil { keyInspector(session) }
         }
         .frame(minWidth: 810, minHeight: 560)
+            .sheet(item: $editRequest) { request in
+                RedisEditSheet(request: request) { draft in
+                    if let session { stageEdit(draft, session: session) }
+                }
+            }
+            .sheet(isPresented: $reviewingEdits) { editReview }
+            .alert(item: $editNotice) { notice in
+                Alert(title: Text(notice.title), message: Text(notice.message), dismissButton: .default(Text("OK")))
+            }
             .onDisappear { operation?.cancel() }
             .task { @MainActor in
                 if let startup { await startup.run { try await verifyStartup(startup) } }
@@ -147,6 +173,18 @@ struct RedisView: View {
         try await probe.wait("the hash inspector") { operation == nil && detail != nil }
         guard let displayed = detail, displayed.type == "hash", displayed.ttl > 0, displayed.entries.count == 4 else {
             throw EngineStartupProbe.Failure("The hash inspector did not show all fields and the key TTL.")
+        }
+        // Reviewed edits, read-only: off when the key opened; on offers the hash's actions; off again stages nothing.
+        guard !editsEnabled, edits.isEmpty, editActions.isEmpty else {
+            throw EngineStartupProbe.Failure("Redis edits were not off when shipment:2048 opened.")
+        }
+        setEdits(true, session: session)
+        guard editsEnabled, status.hasPrefix("Edits on for shipment:2048"), editActions.map(\.title).contains("Set field…") else {
+            throw EngineStartupProbe.Failure("Turning Redis edits on did not offer the hash's edits.")
+        }
+        setEdits(false, session: session)
+        guard !editsEnabled, edits.isEmpty, editActions.isEmpty else {
+            throw EngineStartupProbe.Failure("Redis edits did not turn off.")
         }
 
         fieldPattern = "dest*"
@@ -287,6 +325,8 @@ struct RedisView: View {
             }
         }
             .onChange(of: selection) { selected in
+                // Edits are off whenever another key opens; a batch staged on another key stays for review.
+                editsEnabled = false
                 detail = nil
                 chosenEntry = nil
                 entryStarts = ["0"]
@@ -341,7 +381,7 @@ struct RedisView: View {
                               })
                 // Live server, slow log and latency, streams, Pub/Sub, console and cluster (README, Redis).
                 RedisExtraButtons(session: session)
-                EngineReadOnlyPill(engine: .redis)
+                EngineReadOnlyPill(engine: .redis, keyEdits: editsEnabled)
             }
             if let selection, keys.values.indices.contains(selection) {
                 TrailViewBar {
@@ -361,6 +401,7 @@ struct RedisView: View {
                                   title: "Show the shape of this key", subtitle: "Key shape",
                                   load: { [session, key = keys.values[selection]] in RedisTypes.report(try await session.shape(key)) })
                 }
+                editsBar(session).padding(.horizontal, 24).padding(.top, 10)
                 VStack(alignment: .leading, spacing: 10) {
                     if let detail {
                         if detail.type == "none" {
@@ -393,6 +434,7 @@ struct RedisView: View {
                 .padding(.horizontal, 24)
                 .padding(.vertical, 12)
             } else {
+                if !edits.isEmpty { editsBar(session).padding(.horizontal, 24).padding(.top, 10) }
                 TrailEmptyState(text: "Select a key to inspect its type, TTL and value.")
             }
         }
@@ -486,6 +528,7 @@ struct RedisView: View {
     }
 
     private func connect() {
+        if blockedByEdits() { return }
         let address = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         let pattern = keyPattern
         run("Opening Redis…", work: {
@@ -493,6 +536,7 @@ struct RedisView: View {
             return (session, try await session.scan(pattern, cursor: "0", verifyStandalone: true))
         }) {
             session = $0.0
+            editsEnabled = false
             EngineConnectionLibrary.shared.recordConnected(.redis, address: address)
             endpoint = ""
             editingConnection = false
@@ -576,8 +620,164 @@ struct RedisView: View {
         }
     }
 
+    // MARK: Reviewed edits (README, Redis)
+
+    /// The selected key's actions while edits are on; none while they are off.
+    private var editActions: [RedisEdits.Action] {
+        guard editsEnabled, selectedKey != nil, let detail, detail.type != "none" else { return [] }
+        return RedisEdits.actions(for: detail.type)
+    }
+
+    private var chosenDetailEntry: RedisWorkspace.Entry? {
+        guard let chosenEntry, let detail else { return nil }
+        return detail.entries.first { $0.id == chosenEntry }
+    }
+
+    private func editsBar(_ session: RedisWorkspace) -> some View {
+        RedisEditsBar(enabled: Binding(get: { editsEnabled }, set: { setEdits($0, session: session) }),
+                      canEnable: selectedKey != nil && detail != nil, actions: editActions, entrySelected: chosenDetailEntry != nil,
+                      summary: edits.summary, pending: edits.changes.count, busy: operation != nil,
+                      newKey: { editRequest = RedisEditRequest(kind: .create, key: Data()) },
+                      act: { beginEdit($0, session: session) },
+                      discard: {
+                          edits.clear()
+                          status = "Changes discarded"
+                      },
+                      review: { reviewingEdits = true })
+    }
+
+    private func setEdits(_ on: Bool, session: RedisWorkspace) {
+        editsEnabled = on && selectedKey != nil
+        guard editsEnabled, let key = selectedKey else { return }
+        status = "Edits on for \(RedisWorkspace.display(key)) · nothing is written until you review and apply"
+        Task { @MainActor in editCluster = (try? await session.clusterMode()) ?? false }
+    }
+
+    /// Says that staged changes must be applied or discarded before switching or reconnecting, when there are some.
+    private func blockedByEdits() -> Bool {
+        guard !edits.isEmpty else { return false }
+        status = "Apply or discard staged changes before switching or reconnecting."
+        editNotice = EditNotice(title: "Pending changes", message: status)
+        return true
+    }
+
+    private func beginEdit(_ action: RedisEdits.Action, session: RedisWorkspace) {
+        guard editsEnabled, operation == nil, let key = selectedKey else { return }
+        let entry = chosenDetailEntry
+        if action.needsEntry && entry == nil {
+            status = "Select an entry first."
+            return
+        }
+        var part = ""
+        var index: Int64 = 0
+        switch action.kind {
+        case .hashSet, .hashDelete, .zsetAdd, .zsetRemove, .streamDelete, .jsonSet: part = entry?.name ?? ""
+        case .setRemove: part = entry?.value ?? ""
+        case .listSet, .listRemove: index = (Int64(entry?.name ?? "") ?? 1) - 1
+        default: break
+        }
+        if !action.dialog {
+            var draft = RedisChange(action.kind, key)
+            draft.part = Data(part.utf8)
+            draft.index = index
+            stageEdit(draft, session: session)
+            return
+        }
+        let request = RedisEditRequest(kind: action.kind, key: key, part: part, index: index)
+        let byPart: [RedisEditKind] = [.hashSet, .zsetAdd, .jsonSet]
+        let always: [RedisEditKind] = [.stringSet, .listSet]
+        let reads = always.contains(action.kind) || (!part.isEmpty && byPart.contains(action.kind))
+        guard reads else {
+            editRequest = request
+            return
+        }
+        let kind = action.kind
+        let partData = Data(part.utf8)
+        let position = index
+        run("Reading the key…", work: { try await session.editText(kind, key: key, part: partData, index: position) }) { text in
+            var prefilled = request
+            prefilled.value = text ?? ""
+            if text == nil { prefilled.note = "The current value isn't text under 1 MB; enter the new value." }
+            editRequest = prefilled
+            status = "Review the values before staging."
+        }
+    }
+
+    /// Checks a change against the key as it is now and adds it to the batch, or says why it can't be staged.
+    private func stageEdit(_ draft: RedisChange, session: RedisWorkspace) {
+        guard operation == nil else { return }
+        status = "Reading the key…"
+        let cluster = editCluster
+        operation = Task { @MainActor in
+            defer { operation = nil }
+            do {
+                let change = try await session.stageEdit(draft)
+                if let refused = edits.add(change, cluster: cluster) {
+                    status = refused
+                    editNotice = EditNotice(title: "Change not staged", message: refused)
+                    return
+                }
+                status = "Changes staged locally · review and apply to commit"
+            } catch {
+                status = error.localizedDescription
+                editNotice = EditNotice(title: "Change not staged", message: error.localizedDescription)
+            }
+        }
+    }
+
+    @ViewBuilder private var editReview: some View {
+        if let session {
+            RedisEditReview(batch: $edits, connection: "Redis · \(session.identity)",
+                            production: EngineConnectionLibrary.shared.isProduction(.redis), enabled: editsEnabled,
+                            cluster: editCluster, apply: { applyEdits(session) })
+        }
+    }
+
+    /// Applies the batch in one MULTI … EXEC, then clears it and reads the keys again; on failure the batch stays staged
+    /// (less any changes a partly failed transaction did write).
+    private func applyEdits(_ session: RedisWorkspace) {
+        guard operation == nil, editsEnabled, !edits.isEmpty else { return }
+        let changes = edits.changes
+        let structural = changes.contains { $0.kind == .create || $0.kind == .rename || $0.kind == .delete }
+        let key = selectedKey
+        let pattern = scannedPattern
+        let filter = inspectedPattern
+        let noun = changes.count == 1 ? "change" : "changes"
+        status = "Applying \(changes.count) \(noun)…"
+        operation = Task { @MainActor in
+            defer { operation = nil }
+            do {
+                try await session.applyEdits(changes)
+            } catch let partial as RedisPartialApply {
+                edits.remove(ids: partial.written)
+                editsFailed(partial.errorDescription ?? "")
+                return
+            } catch {
+                editsFailed(error.localizedDescription)
+                return
+            }
+            edits.clear()
+            if structural {
+                if let page = try? await session.scan(pattern, cursor: "0") { showKeys(page, pattern: pattern, starts: ["0"]) }
+            } else if let key, let read = try? await session.inspect(key, filter: filter, cursor: "0") {
+                detail = read
+                entryStarts = ["0"]
+                chosenEntry = read.entries.first?.id
+            }
+            status = "Committed \(changes.count) \(noun)"
+        }
+    }
+
+    private func editsFailed(_ message: String) {
+        status = message + " The staged changes are kept."
+        editNotice = EditNotice(title: "Changes not applied",
+                                message: message + "\n\nThe staged changes are kept, so you can fix them and apply again, or discard them.")
+    }
+
     private func disconnect() {
+        if blockedByEdits() { return }
         session = nil
+        editsEnabled = false
         endpoint = ""
         editingConnection = false
         keys = RedisWorkspace.Keys()
