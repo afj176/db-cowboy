@@ -1208,6 +1208,8 @@ extension SqliteWorkspace {
         } else if primary.count == 1, primary[0].type.uppercased() == "INTEGER" {
             key = [primary[0].name]
             keyLabel = "Primary key (\(primary[0].name)), the rowid"
+            // An INTEGER PRIMARY KEY is the rowid: SQLite assigns it when an insert leaves it out.
+            if let index = columns.firstIndex(where: { $0.name == primary[0].name }) { columns[index].autoIncrement = true }
         } else if let alias = rowidNames.first(where: { alias in !columns.contains { $0.name.lowercased() == alias } }) {
             key = [alias]
             keyLabel = "rowid"
@@ -1321,9 +1323,12 @@ extension SqliteWorkspace {
         try requireOriginalFile()
         let path = file.path
         guard Self.writable(path) else { throw Failure("The SQLite file isn't writable, so the batch can't be applied. Nothing was written.") }
-        guard Self.writable(file.deletingLastPathComponent().path) else {
+        // SQLite writes its journal next to the file, so a probe file must be creatable in the folder.
+        let probe = file.deletingLastPathComponent().appendingPathComponent(".dbcowboy-probe-\(UUID().uuidString)")
+        guard FileManager.default.createFile(atPath: probe.path, contents: nil) else {
             throw Failure("The folder holding the SQLite file isn't writable, so SQLite can't keep its journal. Nothing was written.")
         }
+        try? FileManager.default.removeItem(at: probe)
         var handle: OpaquePointer?
         let opened = sqlite3_open_v2(path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, nil)
         guard opened == SQLITE_OK, let handle else {
@@ -1342,6 +1347,15 @@ extension SqliteWorkspace {
         if began == SQLITE_BUSY { throw Failure("Another program is writing to the file. Nothing was written; try again in a moment.") }
         guard began == SQLITE_OK else { throw Failure(writer.message + " Nothing was written.") }
         do {
+            // With the write lock held nobody else can change the schema; each table is inspected again under it.
+            let inspector = try openConnection()
+            for (name, staged) in session.tables {
+                let schema = try inspector.read("SELECT type, coalesce(sql, '') FROM main.sqlite_schema WHERE name = ?1",
+                                                limit: 2, textLimit: .max, bindings: [name])
+                guard schema.rows.count == 1 else { throw EngineChanges.changedTable(name) }
+                let object = Object(name: name, kind: schema.rows[0][0], definition: schema.rows[0][1])
+                guard try Self.editTable(inspector, object) == staged else { throw EngineChanges.changedTable(name) }
+            }
             for step in plan {
                 for statement in step.statements {
                     let changed = try Self.run(statement, writer)
@@ -1543,6 +1557,23 @@ extension SqliteWorkspace {
         } catch let error as EngineChanges.Failure where error.errorDescription?.contains("a row may have changed; the entire batch was rolled back") == true {}
         guard try Data(contentsOf: file) == changed else { throw Failure("A rolled-back SQLite batch changed the file.") }
 
+        // A table whose columns changed after staging is inspected again inside the transaction and stops the batch.
+        var altered = EngineChanges.Session()
+        altered.enabled = true
+        try altered.stage(Change(table: "notes", kind: .insert, values: [Value(name: "body", text: "after alter")]), in: notes)
+        try writeForCheck(file.path, "ALTER TABLE notes ADD COLUMN extra TEXT")
+        let alteredFile = try Data(contentsOf: file)
+        do {
+            _ = try workspace.apply(altered)
+            throw Failure("SQLite applied a batch to a table that changed.")
+        } catch let error as EngineChanges.Failure where error.errorDescription?.contains("changed since the batch was staged") == true {}
+        guard try Data(contentsOf: file) == alteredFile else { throw Failure("A refused SQLite batch changed the file.") }
+        do {
+            try session.stage(Change(table: "crates", kind: .update, values: [Value(name: "id", text: "9")], original: saddle.fields, key: [.integer(9)]), in: crates)
+            throw Failure("SQLite staged an edit to a key column.")
+        } catch let error as EngineChanges.Failure where error.errorDescription?.contains("part of the key") == true {}
+        guard crates.column("id")?.autoIncrement == true else { throw Failure("SQLite's INTEGER PRIMARY KEY wasn't auto-assigned.") }
+
         // A file replaced on disk is not the file the workspace opened: the batch is refused.
         let kept = directory.appendingPathComponent("edits-kept.db")
         try manager.linkItem(at: file, to: kept)
@@ -1552,7 +1583,7 @@ extension SqliteWorkspace {
             _ = try workspace.apply(stale)
             throw Failure("SQLite applied a batch to a replaced file.")
         } catch let error where error.localizedDescription.contains("Reopen it to continue") {}
-        guard try Data(contentsOf: file) == changed else { throw Failure("The refused batch changed the replacement file.") }
+        guard try Data(contentsOf: file) == alteredFile else { throw Failure("The refused batch changed the replacement file.") }
         guard literalCell("'it''s'") == .text("it's"), literalCell("'it's'") == nil, literalCell("X'0A'") == .blob([10]),
               literalCell("'trunc…") == nil, literalCell("2.5") == .real(2.5) else {
             throw Failure("SQLite key literals were read wrongly.")

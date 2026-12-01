@@ -608,10 +608,14 @@ struct MySqlView: View {
 
     private func setRowEdits(_ on: Bool, session: MySqlWorkspace) {
         edits.enabled = on
-        guard on, let relation, currentEditTable == nil else { return }
+        guard on, let relation else { return }
+        if let table = currentEditTable {
+            status = EngineChanges.enabledStatus(table)
+            return
+        }
         work("Reading the table's columns and key…", operation: { try session.editTable(relation) }) { table in
             editTable = table
-            status = table.readOnly ?? table.keyNote ?? "Row edits are on. Changes stay local until you review and apply them."
+            status = EngineChanges.enabledStatus(table)
         }
     }
 

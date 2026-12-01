@@ -1424,7 +1424,7 @@ extension MySqlWorkspace {
     /// A column in the form staging reads and compares it: server text, or hex for binary columns.
     private static func textForm(_ column: EngineChanges.Column) -> String {
         let name = "t." + identifier(column.name)
-        return column.binary ? "HEX(\(name))" : "CAST(\(name) AS CHAR)"
+        return column.binary ? "HEX(\(name))" : "CAST(\(name) AS CHAR CHARACTER SET utf8mb4)"
     }
 
     private static func splitKeys(_ result: inout QueryResult, count: Int) {
@@ -1519,7 +1519,7 @@ extension MySqlWorkspace {
                 if column.binary {
                     terms.append("\(field) = UNHEX(\(literal))")
                 } else {
-                    terms.append("\(field) = \(literal) AND CAST(CAST(\(field) AS CHAR) AS BINARY) = CAST(\(literal) AS BINARY)")
+                    terms.append("\(field) = \(literal) AND CAST(\(field) AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_bin = \(literal)")
                 }
             }
             let projection = table.columns.map { Self.textForm($0) }.joined(separator: ", ")
@@ -1574,7 +1574,7 @@ extension MySqlWorkspace {
         for field in change.original {
             guard let column = table.column(field.name) else { throw Failure("\(table.name) has no column \(field.name) any more.") }
             let name = identifier(field.name)
-            terms.append(column.binary ? "HEX(\(name)) <=> ?" : "CAST(CAST(\(name) AS CHAR) AS BINARY) <=> CAST(? AS BINARY)")
+            terms.append(column.binary ? "HEX(\(name)) <=> ?" : "CAST(\(name) AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_bin <=> ?")
             parameters.append(field.value)
         }
         let predicate = terms.joined(separator: " AND ")
@@ -1602,6 +1602,12 @@ extension MySqlWorkspace {
             try connection.statement("START TRANSACTION")
             var current = ""
             do {
+                // Each table is inspected again inside the transaction; one that changed since staging stops the batch.
+                for (name, staged) in session.tables {
+                    current = name
+                    let now = try Self.editTable(connection, database: endpoint.database, name: name)
+                    guard now == staged else { throw EngineChanges.changedTable(name) }
+                }
                 for step in plan {
                     current = step.change.table
                     for statement in step.statements {
@@ -1630,7 +1636,7 @@ extension MySqlWorkspace {
         guard let failure = error as? Failure else { return error }
         let message = failure.errorDescription ?? "The server refused a statement."
         // 1044, 1142, 1143: no access to the database, table or column; 1227: a missing privilege.
-        if [1044, 1142, 1143, 1227].contains(failure.code ?? 0) { return EngineChanges.permission(table, message) }
+        if [1044, 1045, 1142, 1143, 1227].contains(failure.code ?? 0) { return EngineChanges.permission(table, message) }
         return Failure(message + " The entire batch was rolled back.")
     }
 
@@ -1732,7 +1738,9 @@ extension MySqlWorkspace {
         let view = Change(table: "parcel_labels", kind: .insert, values: [Value(name: "label", text: "x")])
         let refusals: [(Change, EngineChanges.Table, String)] = [
             (generated, parcels, "generated column"), (twice, parcels, "already has a pending change"),
-            (keyless, loose, "no primary key"), (myisam, archive, "MyISAM"), (view, labels, "is a view")
+            (keyless, loose, "no primary key"), (myisam, archive, "MyISAM"), (view, labels, "is a view"),
+            (Change(table: "parcels", kind: .insert, values: [Value(name: "label", text: "X"), Value(name: "tag", text: "XYZ")]), parcels, "hexadecimal digits"),
+            (Change(table: "routes", kind: .update, values: [Value(name: "zone", text: "9")], original: northEast.fields, key: [.text("2"), .text("1")]), routes, "part of the key")
         ]
         for (change, target, expected) in refusals {
             do {

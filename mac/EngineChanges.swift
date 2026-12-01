@@ -69,7 +69,7 @@ enum EngineChanges {
             if autoIncrement { notes.append("Auto-increment") }
             if !nullable && !generated { notes.append("Required") }
             if hasDefault && !autoIncrement && !generated { notes.append("Has a default") }
-            if binary { notes.append("Hex bytes") }
+            if binary { notes.append("Hexadecimal") }
             return notes
         }
     }
@@ -199,6 +199,12 @@ enum EngineChanges {
                 guard named.insert(value.name).inserted else { throw Failure("\(value.name) is assigned twice.") }
                 if column.generated { throw Failure("\(value.name) is a generated column, so its value can't be set.") }
                 if value.text == nil && !column.nullable { throw Failure("\(value.name) can't be NULL.") }
+                if change.kind == .update && table.key.contains(value.name) {
+                    throw Failure("\(value.name) is part of the key that finds the row, so an edit can't change it.")
+                }
+                if column.binary, let text = value.text, !Self.isHex(text) {
+                    throw Failure("\(value.name) takes hexadecimal digits, two for each byte.")
+                }
             }
             if change.kind == .update && change.values.isEmpty { throw Failure("There are no changed column values to stage.") }
             if change.kind == .delete && !change.values.isEmpty { throw Failure("A delete assigns no values.") }
@@ -227,6 +233,10 @@ enum EngineChanges {
             return nil
         }
 
+        static func isHex(_ text: String) -> Bool {
+            text.utf8.count % 2 == 0 && text.utf8.allSatisfy { (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }
+        }
+
         static func applyTitle(_ count: Int) -> String { count == 1 ? "Apply 1 change" : "Apply \(count) changes" }
         static func committed(_ count: Int) -> String { count == 1 ? "Committed 1 change" : "Committed \(count) changes" }
     }
@@ -237,6 +247,17 @@ enum EngineChanges {
     }
 
     static func permission(_ table: String, _ detail: String) -> Failure {
-        Failure("This account can't write to the table \(table): \(detail) The entire batch was rolled back.")
+        Failure("This account can't write to the table \(table) (\(detail)); the entire batch was rolled back.")
+    }
+
+    /// The status when "Enable row edits" turns on: "Row edits on for parcels", with why the table can't be edited.
+    static func enabledStatus(_ table: Table) -> String {
+        let reason = table.readOnly ?? table.keyNote
+        return "Row edits on for \(table.name)" + (reason.map { " · " + $0 } ?? "")
+    }
+
+    /// A table whose columns or key changed between staging and apply.
+    static func changedTable(_ table: String) -> Failure {
+        Failure("\(table) changed since the batch was staged; the entire batch was rolled back. Discard the staged changes and reload the table.")
     }
 }

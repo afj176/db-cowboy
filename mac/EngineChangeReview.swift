@@ -29,8 +29,8 @@ struct EngineChangesBar: View {
                 Toggle("Enable row edits", isOn: $enabled).toggleStyle(.switch).disabled(busy)
                     .help("Stage inserts, edits and deletes for this table; nothing is written until you review and apply them.")
                 Spacer()
-                Button("Insert row…", action: insert).disabled(!canInsert || busy)
-                Button("Edit selected row…", action: edit).disabled(!canEdit || busy)
+                Button("Insert row", action: insert).disabled(!canInsert || busy)
+                Button("Edit selected row", action: edit).disabled(!canEdit || busy)
                 Button("Delete selected rows", action: delete).disabled(!canDelete || busy)
             }
             if let note {
@@ -40,8 +40,8 @@ struct EngineChangesBar: View {
                 Image(systemName: pending == 0 ? "info.circle" : "tray.full").foregroundStyle(theme.ink2).accessibilityHidden(true)
                 Text(summary).font(.trail(13).monospacedDigit()).foregroundStyle(theme.ink)
                 Spacer()
-                Button("Discard…") { confirmingDiscard = true }.disabled(pending == 0 || busy)
-                Button("Review and apply…", action: review).buttonStyle(.trailPrimary).disabled(pending == 0 || busy)
+                Button("Discard") { confirmingDiscard = true }.disabled(pending == 0 || busy)
+                Button(enabled ? "Review and apply" : "Review changes", action: review).buttonStyle(.trailPrimary).disabled(pending == 0 || busy)
             }
         }
         .buttonStyle(.trail)
@@ -91,7 +91,9 @@ struct EngineRowEditor: View {
         self.engine = engine
         self.stage = stage
         let insert = request.kind == .insert
-        _fields = State(initialValue: request.table.assignable.map { column in
+        // An edit can't change the key that finds its row.
+        let settable = request.table.assignable.filter { insert || !request.table.key.contains($0.name) }
+        _fields = State(initialValue: settable.map { column in
             let original = request.original.first { $0.name == column.name }?.value
             let text = original?.editText
             // A required column without a default needs a value to insert.
@@ -215,7 +217,7 @@ struct EngineChangeReview: View {
             .frame(minHeight: 300)
             HStack {
                 Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Discard batch…", role: .destructive) { confirmingDiscard = true }.disabled(session.isEmpty)
+                Button("Discard", role: .destructive) { confirmingDiscard = true }.disabled(session.isEmpty)
                 Spacer()
                 Button(EngineChanges.Session.applyTitle(session.changes.count)) {
                     dismiss()
