@@ -12,6 +12,8 @@
     <Compile Include="../../src/DbCowboy/PlanSteps.cs" Link="PlanSteps.cs" />
     <Compile Include="../../src/DbCowboy/SqliteSpace.cs" Link="SqliteSpace.cs" />
     <Compile Include="../../src/DbCowboy/SqliteCapabilities.cs" Link="SqliteCapabilities.cs" />
+    <Compile Include="../../src/DbCowboy/SqliteSearch.cs" Link="SqliteSearch.cs" />
+    <Compile Include="../../src/DbCowboy/SearchHits.cs" Link="SearchHits.cs" />
     <Compile Include="../../src/DbCowboy/Figures.cs" Link="Figures.cs" />
     <Compile Include="../../src/DbCowboy/ServerOverview.cs" Link="ServerOverview.cs" />
   </ItemGroup>

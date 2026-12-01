@@ -105,6 +105,67 @@ AUDIT_EDGE = {"id": "routes/audit", "from": "shipments/001", "to": "warehouses/w
 DANGLING_EDGE = {"id": "routes/dangling", "from": "shipments/001", "to": "warehouses/missing"}
 SCAN = "FOR s IN shipments FILTER s.state == 'received' RETURN s"
 
+# Search (arango-search.js): its own database with an ArangoSearch view on a custom analyzer and a search-alias view
+# on an inverted index. The packaged check has no vector index, so it sees the --vector-index note.
+SEARCH = "/_db/cowboy_search/_api"
+NOTES_INDEXES = {"indexes": [{"name": "primary", "type": "primary", "fields": ["_key"]},
+                             {"name": "notes_inverted", "type": "inverted", "fields": [{"name": "title"}, {"name": "body"}],
+                              "analyzer": "text_en"}]}
+TEXT_EN = {"name": "text_en", "type": "text", "features": ["frequency", "norm", "position"],
+           "properties": {"locale": "en", "case": "lower", "stemming": True, "stopwords": []}}
+CARGO_WORDS = {"name": "cowboy_search::cargo_words", "type": "text", "features": ["frequency", "norm", "position"],
+               "properties": {"locale": "en", "case": "lower", "stemming": True, "stopwords": []}}
+STEMMED = ("FOR d IN @@view SEARCH ANALYZER(d.`body` IN TOKENS(@words, @a0), @a0) OR ANALYZER(d.`title` IN TOKENS(@words, @a0), @a0) "
+           "LET __score = BM25(d) SORT __score DESC LIMIT @limit RETURN MERGE(d, { __score })")
+ALIASED = ("FOR d IN @@view SEARCH d.`title` IN TOKENS(@words, @a0) OR d.`body` IN TOKENS(@words, @a0) "
+           "LET __score = BM25(d) SORT __score DESC LIMIT @limit RETURN MERGE(d, { __score })")
+TOKENS = "RETURN TOKENS(@text, @analyzer)"
+
+
+def note(key, title, body, score):
+    return {"_key": key, "_id": f"notes/{key}", "_rev": "_r", "title": title, "body": body, "__score": score}
+
+
+CUSTOMS = ("customs", "Customs", "Customs cleared the parcel shipment after a shipment check and a parcel check.")
+HARBOUR = ("harbour", "Harbour delay", "The parcel shipment waits at the harbour for customs.")
+RAIL = ("rail", "Rail freight", "A shipment of parcels left by rail; the parcel count matched.")
+
+
+def search_cursor(query, bindings, rows):
+    request = cursor(query, bindings, rows)
+    return (request[0], request[1].replace(PREFIX, SEARCH), *request[2:])
+
+
+def search_parse(query, parameters):
+    request = parse(query, ["notes"] if "@@view" in query else [], parameters)
+    return (request[0], request[1].replace(PREFIX, SEARCH), *request[2:])
+
+
+SEARCH_REQUESTS = [
+    ("GET", f"{SEARCH}/view", None, 200, {"error": False, "code": 200, "result": [
+        {"name": "notes_view", "type": "arangosearch", "id": "101"}, {"name": "notes_alias", "type": "search-alias", "id": "102"}]}),
+    ("GET", f"{SEARCH}/view/notes_view/properties", None, 200,
+     {"name": "notes_view", "type": "arangosearch", "links": {"notes": {
+         "analyzers": ["identity"], "includeAllFields": False,
+         "fields": {"body": {"analyzers": ["cargo_words"]}, "title": {"analyzers": ["cargo_words"]}}}}}),
+    ("GET", f"{SEARCH}/view/notes_alias/properties", None, 200,
+     {"name": "notes_alias", "type": "search-alias", "indexes": [{"collection": "notes", "index": "notes_inverted"}]}),
+    ("GET", f"{SEARCH}/index?collection=notes", None, 200, NOTES_INDEXES),
+    ("GET", f"{SEARCH}/analyzer", None, 200, {"error": False, "code": 200, "result": [TEXT_EN, CARGO_WORDS]}),
+    ("GET", f"{SEARCH}/collection?excludeSystem=true", None, 200,
+     {"result": [{"name": "notes", "type": 2}, {"name": "cargo", "type": 2}]}),
+    ("GET", f"{SEARCH}/index?collection=cargo", None, 200, {"indexes": [{"name": "primary", "type": "primary", "fields": ["_key"]}]}),
+    ("GET", f"{SEARCH}/index?collection=notes", None, 200, NOTES_INDEXES),
+    search_parse(STEMMED, ["@view", "words", "a0", "limit"]),
+    search_cursor(STEMMED, {"@view": "notes_view", "words": "parcel shipment", "a0": "cargo_words", "limit": 10},
+                  [note(*CUSTOMS, 1.9), note(*RAIL, 1.2), note(*HARBOUR, 0.9)]),
+    search_parse(ALIASED, ["@view", "words", "a0", "limit"]),
+    search_cursor(ALIASED, {"@view": "notes_alias", "words": "customs", "a0": "text_en", "limit": 10},
+                  [note(*CUSTOMS, 1.1), note(*HARBOUR, 0.6)]),
+    search_parse(TOKENS, ["text", "analyzer"]),
+    search_cursor(TOKENS, {"text": "Parcels Shipped", "analyzer": "text_en"}, [["parcel", "ship"]]),
+]
+
 
 def requests(mode):
     catalogue = [
@@ -170,7 +231,7 @@ def requests(mode):
         parse(PATH, [], ["start", "target", "graph"]),
         cursor(PATH, {"start": "shipments/001", "target": "warehouses/western", "graph": "registry"},
                [{"start": SHIPMENT_VERTEX, "hops": [{"v": SHIPMENT_VERTEX, "e": None}, {"v": WAREHOUSE_VERTEX, "e": AUDIT_EDGE}]}]),
-    ]
+    ] + SEARCH_REQUESTS
 
 
 def run(mode, executable):

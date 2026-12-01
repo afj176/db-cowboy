@@ -140,7 +140,45 @@ int runMongoCheck() {
                 price->types.at("null") != 1 || MongoSchema::filterFor(*price) != R"({ "price": { "$type": "string" } })" ||
                 tags == mixed.fields.end() || tags->types.size() != 2 || MongoSchema::report("mixed", mixed, 4).sections.at(1).table.rows.size() != 2)
                 throw std::runtime_error("MongoDB mixed-type analysis failed.");
-            std::cout << "MongoDB discovery, BSON inspection, filtering, aggregation, indexes, validation, server status and schema sampling passed.\n";
+            // Search: the fixture server has no mongot, so the view says what search needs instead of failing.
+            auto require = [](bool condition, const std::string& error) { if (!condition) throw std::runtime_error(error); };
+            const auto noSearch = mongo.searchIndexes("shipments");
+            require(noSearch.note == MongoSearch::unavailable && noSearch.indexes.empty() &&
+                MongoSearch::report(noSearch, nullptr, "").caption.find("mongot") != std::string::npos,
+                "A MongoDB server without search was reported wrongly: " + noSearch.note);
+            try { (void)mongo.searchIndexes("shipment_summary"); throw std::logic_error("A view listed search indexes."); }
+            catch (const std::invalid_argument&) {}
+            // With a search-capable server (MongoDB Atlas local: mongod and mongot), the fixture's cargo collection is searched for real.
+            if (const auto searchUri = g_getenv("DBCOWBOY_MONGO_SEARCH_URI"); searchUri && *searchUri) {
+                MongoWorkspace searching(searchUri, "cowboy_search");
+                const auto reading = searching.searchIndexes("cargo");
+                require(reading.note.empty() && reading.indexes.size() == 2 &&
+                    std::ranges::all_of(reading.indexes, [](const auto& i) { return i.queryable && i.status == "READY"; }) &&
+                    reading.indexes[0].name == "cargo_text" && reading.indexes[0].type == "search" && reading.indexes[0].vectors.empty() &&
+                    reading.indexes[1].name == "cargo_vectors" && reading.indexes[1].type == "vectorSearch" && reading.indexes[1].vectors.size() == 1 &&
+                    reading.indexes[1].vectors[0].path == "embedding" && reading.indexes[1].vectors[0].dimensions == 3 && reading.indexes[1].vectors[0].similarity == "cosine",
+                    "MongoDB search indexes were read wrongly.");
+                const auto words = searching.search("cargo", reading.indexes[0], "cold", 10);
+                const auto near = searching.search("cargo", reading.indexes[1], "[0, 1, 0]", 3);
+                const auto nearReport = MongoSearch::report(reading, &near, "");
+                std::vector<std::string> nearLabels;
+                for (const auto& hit : near.hits) nearLabels.push_back(hit.label);
+                require(words.kind == "Text" && words.measure == "searchScore" && words.hits.size() == 2 &&
+                    std::ranges::all_of(words.hits, [](const auto& h) { return h.score > 0 && (h.label == "north" || h.label == "northeast"); }) &&
+                    near.kind == "Vector" && !near.lowerIsCloser && nearLabels == std::vector<std::string>{"east", "northeast", "north"} &&
+                    std::ranges::all_of(near.hits, [](const auto& h) {
+                        return std::ranges::none_of(h.fields, [](const auto& f) { return f.first == "embedding"; }) &&
+                            std::ranges::any_of(h.fields, [](const auto& f) { return f.first == "title"; });
+                    }) && near.hits[0].score > near.hits[2].score &&
+                    nearReport.sections.at(0).table.rows.size() == 3 && nearReport.sections.at(1).table.rows.size() == 2,
+                    "MongoDB search was wrong.");
+                for (const auto& [which, text] : std::initializer_list<std::pair<size_t, const char*>>{{1, "[1, 0]"}, {1, "cold"}, {0, "[1, 0, 0]"}}) {
+                    try { (void)searching.search("cargo", reading.indexes[which], text, 3); throw std::logic_error(std::string("MongoDB accepted a mismatched search: ") + text); }
+                    catch (const std::invalid_argument&) {}
+                }
+                std::cout << "MongoDB Atlas Search and Vector Search checks passed.\n";
+            }
+            std::cout << "MongoDB discovery, BSON inspection, filtering, aggregation, indexes, validation, server status, schema sampling and search passed.\n";
             return 0;
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';

@@ -516,6 +516,119 @@ internal sealed class MySqlWorkspace
         return reading;
     });
 
+    /// <summary>FULLTEXT indexes, VECTOR columns with their vector index and distance, and primary keys for labels (README, MySQL search).</summary>
+    public Task<MySqlSearch.Reading> SearchTargets(CancellationToken token) => Read(token, async (connection, transaction) =>
+    {
+        var reading = new MySqlSearch.Reading();
+        await using (var read = Command(connection, transaction, "SELECT VERSION()"))
+            reading.Version = Convert.ToString(await read.ExecuteScalarAsync(token).ConfigureAwait(false), CultureInfo.InvariantCulture) ?? "";
+        reading.MariaDb = reading.Version.Contains("MariaDB", StringComparison.OrdinalIgnoreCase);
+        reading.VectorNote = MySqlSearch.VectorSupport(reading.Version, reading.MariaDb);
+        await using (var read = Command(connection, transaction, MySqlSearch.FullTextQuery))
+        await using (var reader = await read.ExecuteReaderAsync(token).ConfigureAwait(false))
+            while (await reader.ReadAsync(token).ConfigureAwait(false) && reading.FullTexts.Count < 200)
+                reading.FullTexts.Add(new(reader.GetString(0), reader.GetString(1), reader.GetString(2).Split('\n')));
+        var vectors = new List<(string Table, string Column, string Type, string Index)>();
+        await using (var read = Command(connection, transaction, MySqlSearch.VectorQuery))
+        await using (var reader = await read.ExecuteReaderAsync(token).ConfigureAwait(false))
+            while (await reader.ReadAsync(token).ConfigureAwait(false) && vectors.Count < 200)
+                vectors.Add((reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3)));
+        var created = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var (table, column, type, index) in vectors)
+        {
+            var distance = "";
+            if (index.Length > 0)
+            {
+                if (!created.TryGetValue(table, out var definition))
+                {
+                    await using var show = Command(connection, transaction, $"SHOW CREATE TABLE {Quote(table)}");
+                    await using var reader = await show.ExecuteReaderAsync(token).ConfigureAwait(false);
+                    created[table] = definition = await reader.ReadAsync(token).ConfigureAwait(false) ? reader.GetString(1) : "";
+                }
+                distance = MySqlSearch.IndexDistance(definition, index);
+            }
+            reading.Vectors.Add(new(table, column, MySqlSearch.Dimensions(type), index, distance));
+        }
+        await using (var read = Command(connection, transaction, MySqlSearch.KeyQuery))
+        await using (var reader = await read.ExecuteReaderAsync(token).ConfigureAwait(false))
+            while (await reader.ReadAsync(token).ConfigureAwait(false))
+                reading.Keys[reader.GetString(0)] = reader.GetString(1).Split('\n');
+        return reading;
+    });
+
+    /// <summary>
+    /// MATCH … AGAINST on a FULLTEXT index, most relevant first, in natural language mode, or boolean mode when the
+    /// search uses its operators (README, MySQL search). The search text is a parameter.
+    /// </summary>
+    public Task<SearchHits.Search> SearchFullText(MySqlSearch.FullText target, IReadOnlyList<string> key, string text, int limit, CancellationToken token) => Read(token, async (connection, transaction) =>
+    {
+        var query = text.Trim();
+        if (query.Length == 0) throw new ArgumentException("Enter words to search for.");
+        var match = $"MATCH({string.Join(", ", target.Columns.Select(Quote))}) AGAINST (@query {MySqlSearch.Mode(query)})";
+        var labels = key.Count > 0 ? key : [target.Columns[0]];
+        var shown = target.Columns.Concat(key).Distinct(StringComparer.Ordinal).Take(6).ToList();
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        await using var read = Command(connection, transaction,
+            $"SELECT {match} AS `__score`, {string.Join(", ", shown.Concat(labels).Select(Quote))} FROM {Quote(target.Table)} WHERE {match} ORDER BY `__score` DESC LIMIT {Math.Clamp(limit, 1, 200)}");
+        read.Parameters.AddWithValue("@query", query);
+        var hits = new List<SearchHits.Hit>();
+        try
+        {
+            await using var reader = await read.ExecuteReaderAsync(token).ConfigureAwait(false);
+            while (await reader.ReadAsync(token).ConfigureAwait(false))
+                hits.Add(Hit(reader, shown, labels.Count, Convert.ToDouble(reader.GetValue(0), CultureInfo.InvariantCulture)));
+        }
+        catch (MySqlException error) when (!token.IsCancellationRequested && error.Number is 1064 or 1191 or 1214)
+        {
+            throw new ArgumentException($"The server couldn't run that search: {error.Message}");
+        }
+        return new SearchHits.Search("Text", $"{target.Table} ({target.Index})", query, "relevance", false, hits, watch.Elapsed.TotalMilliseconds);
+    });
+
+    /// <summary>
+    /// The rows nearest a vector on MariaDB, by VEC_DISTANCE_COSINE or VEC_DISTANCE_EUCLIDEAN as the column's vector
+    /// index uses (cosine when it has none), closest first (README, MySQL search).
+    /// </summary>
+    public Task<SearchHits.Search> SearchVector(MySqlSearch.Reading reading, MySqlSearch.VectorColumn target, string text, int limit, CancellationToken token) => Read(token, async (connection, transaction) =>
+    {
+        if (reading.VectorNote.Length > 0) throw new ArgumentException(reading.VectorNote);
+        var values = SearchHits.ParseVector(text);
+        if (target.Dimensions > 0 && values.Length != target.Dimensions)
+            throw new ArgumentException($"{target.Column} holds vectors of {target.Dimensions:N0} numbers; this one has {values.Length:N0}.");
+        var distance = target.Index.Length > 0 ? target.Distance : "cosine";
+        var key = reading.Keys.TryGetValue(target.Table, out var primary) ? primary : [];
+        var others = new List<string>();
+        await using (var columns = Command(connection, transaction,
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = @table AND DATA_TYPE NOT IN ('vector', 'blob', 'longblob', 'mediumblob') ORDER BY ORDINAL_POSITION LIMIT 8"))
+        {
+            columns.Parameters.AddWithValue("@table", target.Table);
+            await using var reader = await columns.ExecuteReaderAsync(token).ConfigureAwait(false);
+            while (await reader.ReadAsync(token).ConfigureAwait(false)) others.Add(reader.GetString(0));
+        }
+        var labels = key.Count > 0 ? key : others.Take(1).ToList();
+        var shown = others.Take(6).ToList();
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        await using var read = Command(connection, transaction,
+            $"SELECT {MySqlSearch.DistanceFunction(distance)}({Quote(target.Column)}, VEC_FromText(@vector)) AS `__distance`" +
+            $"{string.Concat(shown.Concat(labels).Select(c => ", " + Quote(c)))} FROM {Quote(target.Table)} WHERE {Quote(target.Column)} IS NOT NULL " +
+            $"ORDER BY `__distance` LIMIT {Math.Clamp(limit, 1, 200)}");
+        read.Parameters.AddWithValue("@vector", SearchHits.VectorText(values));
+        var hits = new List<SearchHits.Hit>();
+        await using (var reader = await read.ExecuteReaderAsync(token).ConfigureAwait(false))
+            while (await reader.ReadAsync(token).ConfigureAwait(false))
+                hits.Add(Hit(reader, shown, labels.Count, Convert.ToDouble(reader.GetValue(0), CultureInfo.InvariantCulture)));
+        return new SearchHits.Search("Vector", $"{target.Table}.{target.Column}", text.Trim(), distance + " distance", true, hits, watch.Elapsed.TotalMilliseconds);
+    });
+
+    /// <summary>A hit from a search row: the score first, then the shown columns, then the label columns.</summary>
+    static SearchHits.Hit Hit(MySqlDataReader reader, IReadOnlyList<string> shown, int labelCount, double score)
+    {
+        static string Value(MySqlDataReader reader, int i) => reader.IsDBNull(i) ? "" : Convert.ToString(reader.GetValue(i), CultureInfo.InvariantCulture) ?? "";
+        var fields = shown.Select((name, i) => (name, Value(reader, 1 + i))).Select(f => (f.name, f.Item2.Length > 160 ? f.Item2[..160] + "…" : f.Item2)).ToList();
+        var label = string.Join(" · ", Enumerable.Range(1 + shown.Count, labelCount).Select(i => Value(reader, i)));
+        return new(label.Length > 60 ? label[..60] + "…" : label, score, "", fields, label);
+    }
+
     async Task<T> Read<T>(CancellationToken token, Func<MySqlConnection, MySqlTransaction, Task<T>> action)
     {
         var options = new MySqlConnectionStringBuilder

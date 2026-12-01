@@ -38,12 +38,21 @@ public sealed partial class MainWindow
             "The partition key, the clustering order, and the queries this table can answer");
         var trace = new InsightPane(model.Over(), "Trace", "Run the query with tracing and show each step on a timeline",
             "Runs the query once with tracing on and draws every step the coordinator and replicas recorded");
+        // Search: SAI indexes and vector columns, nearest rows with ANN OF (README, Cassandra search).
+        var searchColumn = new ComboBox { Header = "Vector column", MinWidth = 240 };
+        var searchVector = new TextBox { Header = "Vector", PlaceholderText = "[0.1, 0.2, 0.3]", MinWidth = 300 };
+        var runSearch = Button("Search", accent: true);
+        runSearch.VerticalAlignment = VerticalAlignment.Bottom;
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(runSearch, "Find the nearest rows");
+        var search = new InsightPane(trace.Over(), "Search", "Show this keyspace's indexes and vector columns, and find the nearest rows",
+            "Secondary and storage-attached indexes, vector columns, and nearest neighbours with ANN OF on Cassandra 5",
+            Row(searchColumn, searchVector, runSearch));
         var traceQuery = Button("Trace");
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(traceQuery, "Run the query with tracing");
         ToolTipService.SetToolTip(traceQuery, "Runs the query once with tracing on and draws every step the coordinator and replicas recorded");
         var models = new Dictionary<string, CqlModel.Model>(StringComparer.Ordinal);
         output.ViewChanged += () => { if (server.Showing && cqlOperation is not null) server.Hide(); };
-        output.ViewChanged += () => { if (cqlOperation is not null) { model.Hide(); trace.Hide(); } };
+        output.ViewChanged += () => { if (cqlOperation is not null) { model.Hide(); trace.Hide(); search.Hide(); } };
         var connect = Button("Connect", accent: true);
         var disconnect = Button("Disconnect");
         var refresh = Button("Refresh schema");
@@ -77,6 +86,7 @@ public sealed partial class MainWindow
             disconnect.IsEnabled = refresh.IsEnabled = tables.IsEnabled = idle && connected;
             server.Open.IsEnabled = idle && connected;
             model.Open.IsEnabled = model.Refresh.IsEnabled = idle && connected && selected;
+            search.Open.IsEnabled = search.Refresh.IsEnabled = runSearch.IsEnabled = idle && connected;
             traceQuery.IsEnabled = trace.Refresh.IsEnabled = idle && connected && !string.IsNullOrWhiteSpace(editor.Text);
             editor.IsEnabled = idle && connected;
             rows.IsEnabled = columns.IsEnabled = indexes.IsEnabled = idle && connected && selected;
@@ -233,6 +243,26 @@ public sealed partial class MainWindow
             notice.Text = $"{table.Name}: {read.Partition.Count:N0} partition key and {read.Clustering.Count:N0} clustering columns";
         });
         model.Open.Click += async (_, _) => await ReadModel();
+        Task RunSearch(bool run) => Work(run ? "Searching…" : "Reading indexes and vector columns…", async token =>
+        {
+            if (cqlSession is not { } current) return;
+            var reading = await current.SearchTargets(token);
+            token.ThrowIfCancellationRequested();
+            var chosen = searchColumn.SelectedItem as string;
+            var names = reading.Vectors.Select(CqlSearch.TargetName).ToList();
+            searchColumn.ItemsSource = names;
+            searchColumn.SelectedItem = names.Contains(chosen ?? "") ? chosen : names.FirstOrDefault();
+            SearchHits.Search? found = null;
+            if (run && reading.Vectors.FirstOrDefault(v => CqlSearch.TargetName(v) == searchColumn.SelectedItem as string) is { } column && !string.IsNullOrWhiteSpace(searchVector.Text))
+                found = await current.SearchVector(reading, column, searchVector.Text, SearchHits.DefaultLimit, token);
+            token.ThrowIfCancellationRequested();
+            search.Show(CqlSearch.Report(reading, found, ""));
+            notice.Text = found is null ? $"{reading.Indexes.Count:N0} indexes · {reading.Vectors.Count:N0} vector columns" : $"{found.Hits.Count:N0} nearest rows in {found.Target}";
+        });
+        search.Open.Click += async (_, _) => await RunSearch(false);
+        search.RefreshRequested += async () => await RunSearch(!string.IsNullOrWhiteSpace(searchVector.Text));
+        runSearch.Click += async (_, _) => await RunSearch(true);
+        searchVector.KeyDown += async (_, e) => { if (e.Key == Windows.System.VirtualKey.Enter) { e.Handled = true; await RunSearch(true); } };
         model.RefreshRequested += async () => await ReadModel();
         model.Figure.Picked += key =>
         {
@@ -336,10 +366,10 @@ public sealed partial class MainWindow
         var strip = Surface(ScrollTools(Row(saved.Picker, endpoint, connect, disconnect, saved.Save, saved.Remove, saved.Badge)), 12);
         engineConnectionStrips[CqlRoute] = strip;
         var views = SegmentedButtons(0, rows, columns, indexes);
-        var modeRow = CommandRow([views], [model.Open, chartToggle, previous, next, copyCsv, export]);
+        var modeRow = CommandRow([views], [model.Open, search.Open, chartToggle, previous, next, copyCsv, export]);
         var queryCard = Surface(Stack(editor.Editor, CommandRow([run, traceQuery, server.Open, cancel], [editor.Library])), 14);
         heading.Visibility = details.Visibility = Visibility.Collapsed;
-        var layout = EnginePage(strip, header.Root, modeRow, queryCard, notice, trace.Over());
+        var layout = EnginePage(strip, header.Root, modeRow, queryCard, notice, search.Over());
         UpdateControls();
         return layout;
     }

@@ -30,6 +30,7 @@
 #include <pango/pangocairo.h>
 #include <pango/pangofc-fontmap.h>
 
+#include <fstream>
 #include <functional>
 #include <future>
 #include <filesystem>

@@ -80,5 +80,7 @@ if [[ ! -s "$directory/log/system.log" || ! -d "$directory/system-data" ]]; then
 fi
 admin -f "$fixture"
 admin -e "GRANT SELECT ON KEYSPACE system_traces TO cowboy_reader"
+# Storage-attached indexes and vectors for the Search view (Cassandra 5.0+).
+admin -f "$(dirname "$fixture")/cql-search.cql"
 export DBCOWBOY_TEST_CQL_URI='cassandra://cowboy_reader:cowboy-cql-fixture@127.0.0.1:55497/cowboy_cql_fixture'
 "$@"

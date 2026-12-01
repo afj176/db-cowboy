@@ -155,8 +155,8 @@ public sealed partial class MainWindow
 
         var header = ObjectHeader("mongodb");
         ServerPane server = null!;
-        Button? schemaOpen = null;
-        Action? hideSchema = null;
+        Button? schemaOpen = null, searchOpen = null;
+        Action? hideSchema = null, hideSearch = null;
         var modeButtons = operations.Select(option => new Button { Content = option.Content }).ToArray();
         for (int i = 0; i < modeButtons.Length; i++) { int index = i; modeButtons[i].Click += (_, _) => mode.SelectedIndex = index; Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(modeButtons[i], operations[i].Content + " view"); }
         var modeSegments = SegmentedButtons(0, modeButtons);
@@ -218,6 +218,7 @@ public sealed partial class MainWindow
             bool available = mongoOperation is null;
             if (server is not null) server.Open.IsEnabled = available && mongoSession is not null;
             if (schemaOpen is not null) schemaOpen.IsEnabled = available && mongoSession is not null && collections.SelectedItem is MongoWorkspace.Source;
+            if (searchOpen is not null) searchOpen.IsEnabled = available && mongoSession is not null && collections.SelectedItem is MongoWorkspace.Source { IsView: false };
             address.IsEnabled = database.IsEnabled = available;
             connectMongo.Content = mongoSession is null ? "Connect" : "Switch connection";
             connectMongo.IsEnabled = available && !string.IsNullOrWhiteSpace(address.Password);
@@ -414,6 +415,7 @@ public sealed partial class MainWindow
         {
             if (repopulating) return;
             hideSchema?.Invoke();
+            hideSearch?.Invoke();
             var selected = collections.SelectedItem as MongoWorkspace.Source;
             if (selected?.IsView == true && queryMode >= 2) mode.SelectedIndex = 0;
             ClearDocuments();
@@ -514,6 +516,39 @@ public sealed partial class MainWindow
             await ReadMongo();
         };
         execute.Click += (_, _) => schema.Hide();
+        // Search: Atlas Search and Vector Search indexes, $search and $vectorSearch (README, MongoDB search).
+        var searchIndex = new ComboBox { Header = "Search index", MinWidth = 220 };
+        var searchText = new TextBox { Header = "Words or vector", PlaceholderText = "cold crate   or   [0.1, 0.2, 0.3]", MinWidth = 300 };
+        var runSearch = Button("Search", accent: true);
+        runSearch.VerticalAlignment = VerticalAlignment.Bottom;
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(runSearch, "Run the search");
+        var search = new InsightPane(schema.Over(), "Search", "Search this collection with its Atlas Search or Vector Search indexes",
+            "This collection's search and vector indexes, a $search for words or a $vectorSearch from a vector",
+            Row(searchIndex, searchText, runSearch));
+        modeTools.Children.Insert(1, search.Open);
+        searchOpen = search.Open;
+        hideSearch = search.Hide;
+        Task RunSearch(bool run) => Work(run ? "Searching…" : "Reading search indexes…", async token =>
+        {
+            if (mongoSession is not { } current || collections.SelectedItem is not MongoWorkspace.Source source) return;
+            var reading = await current.SearchIndexes(source.Name, token);
+            token.ThrowIfCancellationRequested();
+            var chosen = searchIndex.SelectedItem as string;
+            var names = reading.Indexes.Select(i => i.Name).ToList();
+            searchIndex.ItemsSource = names;
+            searchIndex.SelectedItem = names.Contains(chosen ?? "") ? chosen : names.FirstOrDefault();
+            SearchHits.Search? found = null;
+            if (run && reading.Indexes.FirstOrDefault(i => i.Name == searchIndex.SelectedItem as string) is { } index && !string.IsNullOrWhiteSpace(searchText.Text))
+                found = await current.Search(source.Name, index, searchText.Text, SearchHits.DefaultLimit, token);
+            token.ThrowIfCancellationRequested();
+            search.Show(MongoSearch.Report(reading, found, ""));
+            notice.Text = found is null ? $"{reading.Indexes.Count:N0} search indexes on {source.Name}" : $"{found.Hits.Count:N0} results from {found.Target}";
+        });
+        search.Open.Click += async (_, _) => await RunSearch(false);
+        search.RefreshRequested += async () => await RunSearch(!string.IsNullOrWhiteSpace(searchText.Text));
+        runSearch.Click += async (_, _) => await RunSearch(true);
+        searchText.KeyDown += async (_, e) => { if (e.Key == Windows.System.VirtualKey.Enter) { e.Handled = true; await RunSearch(true); } };
+        execute.Click += (_, _) => search.Hide();
 
         var page = new Grid { RowSpacing = 12 };
         foreach (var height in new[] { GridLength.Auto, GridLength.Auto, GridLength.Auto, GridLength.Auto, GridLength.Auto, new GridLength(1, GridUnitType.Star) })
@@ -523,7 +558,7 @@ public sealed partial class MainWindow
         Grid.SetRow(modeRow, 2); page.Children.Add(modeRow);
         Grid.SetRow(filterRow, 3); page.Children.Add(filterRow);
         Grid.SetRow(notice, 4); page.Children.Add(notice);
-        var cardHost = schema.Over();
+        var cardHost = search.Over();
         Grid.SetRow(cardHost, 5); page.Children.Add(cardHost);
         RenderMongoInspector();
         UpdateControls();

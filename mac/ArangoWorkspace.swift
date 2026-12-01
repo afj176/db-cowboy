@@ -513,6 +513,160 @@ struct ArangoWorkspace: Sendable {
         return reading
     }
 
+    /// A name for a URL path or query, with only RFC 3986's unreserved characters left as they are.
+    private static func escaped(_ name: String) -> String {
+        name.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")) ?? ""
+    }
+
+    private static func milliseconds(since start: ContinuousClock.Instant) -> Double {
+        let elapsed = start.duration(to: .now)
+        return Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15
+    }
+
+    /// Views with the fields and analyzers they index, the analyzers, and every collection's vector indexes (README,
+    /// ArangoDB search). A link that indexes all fields is described by the string fields of a sample of 20 documents.
+    func searchTargets() async throws -> ArangoSearch.Reading {
+        var reading = ArangoSearch.Reading()
+        let listed = try await request("_api/view")
+        for view in (listed["result"] as? [[String: Any]] ?? []).prefix(100) {
+            let name = ArangoSearch.text(view, "name"), type = ArangoSearch.text(view, "type")
+            let properties = try await request("_api/view/\(Self.escaped(name))/properties")
+            var fields: [ArangoSearch.Field] = []
+            var collections: [String] = []
+            if type == "arangosearch", let links = properties["links"] as? [String: Any] {
+                for collection in links.keys.sorted() {
+                    let link = links[collection] as? [String: Any] ?? [:]
+                    collections.append(collection)
+                    var linked = ArangoSearch.linkFields(collection, link)
+                    if linked.isEmpty, link["includeAllFields"] as? Bool == true {
+                        let analyzer = (link["analyzers"] as? [String])?.first { $0 != "identity" } ?? "identity"
+                        let sampled = try await runAql("FOR d IN @@c LIMIT 20 FOR a IN ATTRIBUTES(d, true) FILTER IS_STRING(d[a]) RETURN DISTINCT a",
+                                                       parameters: ArangoSearch.json(["@c": collection]))
+                        linked += sampled.rows.compactMap { (try? JSONSerialization.jsonObject(with: Data($0.json.utf8), options: .fragmentsAllowed)) as? String }
+                            .filter { !$0.isEmpty }.prefix(20).map { ArangoSearch.Field(collection: collection, path: $0, analyzer: analyzer) }
+                    }
+                    fields += linked
+                }
+            } else if type == "search-alias", let indexes = properties["indexes"] as? [[String: Any]] {
+                for entry in indexes {
+                    let collection = ArangoSearch.text(entry, "collection"), indexName = ArangoSearch.text(entry, "index")
+                    collections.append(collection)
+                    let found = try await request("_api/index?collection=\(Self.escaped(collection))")
+                    for index in found["indexes"] as? [[String: Any]] ?? [] where ArangoSearch.text(index, "name") == indexName {
+                        fields += ArangoSearch.invertedFields(collection, index)
+                    }
+                }
+            }
+            reading.views.append(ArangoSearch.View(name: name, type: type, fields: fields, collections: collections))
+        }
+        let analyzers = try await request("_api/analyzer")
+        reading.analyzers = (analyzers["result"] as? [[String: Any]] ?? []).prefix(500).map(ArangoSearch.readAnalyzer)
+        for collection in try await collections().prefix(200) {
+            let found = try await request("_api/index?collection=\(Self.escaped(collection.name))")
+            reading.vectors += (found["indexes"] as? [[String: Any]] ?? []).compactMap { ArangoSearch.readVector(collection.name, $0) }
+        }
+        if reading.vectors.isEmpty { reading.vectorNote = ArangoSearch.vectorFlag }
+        reading.views.sort { $0.name < $1.name }
+        return reading
+    }
+
+    /// A view searched for words, best BM25 first (README, ArangoDB search).
+    func searchView(_ view: ArangoSearch.View, words: String, limit: Int) async throws -> SearchHits.Search {
+        let words = words.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !words.isEmpty else { throw Failure("Enter words to search for.") }
+        let request = try ArangoSearch.textQuery(view, words: words, limit: min(max(limit, 1), 100))
+        let started = ContinuousClock.now
+        let result = try await runAql(request.query, parameters: request.parameters)
+        return SearchHits.Search(kind: "Text", target: view.name, query: words, measure: "BM25", lowerIsCloser: false,
+                                 hits: result.rows.map { ArangoSearch.hit($0.json) }, milliseconds: Self.milliseconds(since: started))
+    }
+
+    /// The documents nearest a vector by a vector index, by its metric (README, ArangoDB search).
+    func searchVector(_ index: ArangoSearch.VectorIndex, text: String, limit: Int) async throws -> SearchHits.Search {
+        let request = try ArangoSearch.vectorQuery(index, vector: try SearchHits.parseVector(text), limit: min(max(limit, 1), 100))
+        let (_, lower, measure) = ArangoSearch.metric(index.metric)
+        let started = ContinuousClock.now
+        let result = try await runAql(request.query, parameters: request.parameters)
+        return SearchHits.Search(kind: "Vector", target: "\(index.collection).\(index.field)", query: text.trimmingCharacters(in: .whitespacesAndNewlines),
+                                 measure: measure, lowerIsCloser: lower, hits: result.rows.map { ArangoSearch.hit($0.json) }, milliseconds: Self.milliseconds(since: started))
+    }
+
+    /// How an analyzer splits a text, from TOKENS() (README, ArangoDB search).
+    func tokens(analyzer: String, text: String) async throws -> [String] {
+        guard !text.isEmpty else { throw Failure("Enter some text to split.") }
+        guard text.count <= 10_000 else { throw Failure("Try an analyzer on at most 10,000 characters.") }
+        let result = try await runAql("RETURN TOKENS(@text, @analyzer)", parameters: ArangoSearch.json(["text": text, "analyzer": analyzer]))
+        guard let first = result.rows.first, let tokens = (try? JSONSerialization.jsonObject(with: Data(first.json.utf8))) as? [Any] else { return [] }
+        return tokens.prefix(500).map { $0 as? String ?? ArangoSearch.json($0) }
+    }
+
+    /// The Search sheet's read: views, vector indexes and analyzers, and a search or a TOKENS try-out of the chosen one.
+    func search(target: String, text: String) async throws -> SearchRead {
+        let reading = try await searchTargets()
+        let names = reading.views.map(ArangoSearch.targetName) + reading.vectors.map(ArangoSearch.targetName) + reading.analyzers.map(ArangoSearch.targetName)
+        let chosen = SearchHits.chosen(names, target)
+        var found: SearchHits.Search?
+        var tried: ArangoSearch.Analyzer?
+        var split: [String]?
+        if let chosen, !text.isEmpty {
+            if let view = reading.views.first(where: { ArangoSearch.targetName($0) == chosen }) {
+                found = try await searchView(view, words: text, limit: SearchHits.defaultLimit)
+            } else if let index = reading.vectors.first(where: { ArangoSearch.targetName($0) == chosen }) {
+                found = try await searchVector(index, text: text, limit: SearchHits.defaultLimit)
+            } else if let analyzer = reading.analyzers.first(where: { ArangoSearch.targetName($0) == chosen }) {
+                tried = analyzer
+                split = try await tokens(analyzer: analyzer.name, text: text)
+            }
+        }
+        return SearchRead(targets: names, target: chosen ?? "", report: ArangoSearch.report(reading, search: found, note: "", tried: tried, tokens: split))
+    }
+
+    /// Search: the cowboy_search database (arango-search.js) with an ArangoSearch view on a custom analyzer, a
+    /// search-alias view on an inverted index, and a cosine vector index when the server runs with --vector-index.
+    static func checkSearch(_ endpoint: String) async throws {
+        let searching = try ArangoWorkspace(address: endpoint.replacingOccurrences(of: "/cowboy_arango_fixture", with: "/cowboy_search"))
+        let targets = try await searching.searchTargets()
+        guard targets.views.count == 2, targets.views[0].name == "notes_alias", targets.views[0].type == "search-alias",
+              targets.views[1].name == "notes_view", targets.views[1].type == "arangosearch",
+              targets.views[1].fields.map({ "\($0.path):\($0.analyzer)" }).sorted() == ["body:cargo_words", "title:cargo_words"],
+              targets.views[0].fields.map({ "\($0.path):\($0.analyzer)" }).sorted() == ["body:text_en", "title:text_en"],
+              targets.analyzers.contains(where: { $0.name == "cowboy_search::cargo_words" && $0.type == "text" }),
+              targets.analyzers.contains(where: { $0.name == "text_en" }) else {
+            throw Failure("ArangoDB search views were read wrongly: \(targets.views.map { "\($0.name):\($0.type):\($0.fields.map { $0.path + ":" + $0.analyzer })" })")
+        }
+        let stemmed = try await searching.searchView(targets.views[1], words: "parcel shipment", limit: 10)
+        let aliased = try await searching.searchView(targets.views[0], words: "customs", limit: 10)
+        let split = try await searching.tokens(analyzer: "text_en", text: "Parcels Shipped")
+        let tokensReport = ArangoSearch.report(targets, search: nil, note: "", tried: targets.analyzers.first { $0.name == "text_en" }, tokens: split)
+        guard stemmed.kind == "Text", stemmed.measure == "BM25", stemmed.hits.count == 3, stemmed.hits[0].label == "notes/customs",
+              stemmed.hits.allSatisfy({ $0.score > 0 }), zip(stemmed.hits, stemmed.hits.dropFirst()).allSatisfy({ $0.score >= $1.score }),
+              stemmed.hits[0].fields.contains(where: { $0.name == "title" && $0.value == "Customs" }),
+              aliased.hits.map(\.label).sorted() == ["notes/customs", "notes/harbour"],
+              split == ["parcel", "ship"], tokensReport.sections[0].title == "Tokens", tokensReport.sections[0].table.rows.count == 2 else {
+            throw Failure("ArangoDB view search was wrong: \(stemmed.hits.map { "\($0.label)=\($0.score)" }) / \(aliased.hits.map(\.label)) / \(split)")
+        }
+        if let vectors = targets.vectors.first {
+            let near = try await searching.searchVector(vectors, text: "[0, 1, 0]", limit: 3)
+            guard targets.vectors == [ArangoSearch.VectorIndex(collection: "cargo", name: "cargo_embedding", field: "embedding", metric: "cosine", dimensions: 3)],
+                  near.kind == "Vector", near.measure == "cosine similarity", !near.lowerIsCloser,
+                  near.hits.map(\.label) == ["cargo/east", "cargo/northeast", "cargo/north"],
+                  !near.hits.contains(where: { $0.fields.contains { $0.name == "embedding" } }), abs(near.hits[0].score - 1) < 1e-3 else {
+                throw Failure("ArangoDB vector search was wrong: \(near.hits.map { "\($0.label)=\($0.score)" })")
+            }
+            do {
+                _ = try await searching.searchVector(vectors, text: "[1, 0]", limit: 3)
+                throw Failure("A 2-number vector searched a 3-dimensional index.")
+            } catch let error as SearchHits.Failure where error.message.contains("3 numbers") {}
+            print("ArangoDB vector search passed.")
+        } else if targets.vectorNote != ArangoSearch.vectorFlag {
+            throw Failure("ArangoDB without vector indexes wasn't explained.")
+        }
+        guard try ArangoSearch.access("d", "a.b") == "d.`a`.`b`", ArangoSearch.metric("l2") == ("APPROX_NEAR_L2", true, "L2 distance"),
+              (try? ArangoSearch.access("d", "a`b")) == nil else {
+            throw Failure("ArangoDB search helpers were wrong.")
+        }
+    }
+
     static func checkAqlHelpers() throws {
         func json(_ text: String) -> Any? { try? JSONSerialization.jsonObject(with: Data(text.utf8)) }
         guard !modifies(json(#"[{"type":"root","subNodes":[{"type":"for","subNodes":[{"type":"collection"}]},{"type":"return"}]}]"#)),
@@ -672,5 +826,6 @@ struct ArangoWorkspace: Sendable {
               placed.values.allSatisfy({ (0...1).contains($0.x) && (0...1).contains($0.y) }) else {
             throw Failure("The graph layout moved its centre or left its bounds.")
         }
+        try await checkSearch(endpoint)
     }
 }

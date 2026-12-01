@@ -182,7 +182,57 @@ int runMySqlCheck() {
             const auto status = mysql.serverStatus(nullptr);
             require(hasFact(status, "Version") && hasFact(status, "Connections") && !status.activity.rows.empty() &&
                 std::ranges::find(status.activity.columns, "Statement") != status.activity.columns.end(), "MySQL or MariaDB server status failed.");
-            std::cout << expected << " schema browsing, paging, generated columns, read-only SQL, query plans, server status, health and plugins passed.\n";
+            // Search: the cowboy_search database (mysql-search.sql) has a FULLTEXT index; MariaDB 11.7+ also has vector tables
+            // (mariadb-vectors.sql), and anything older says what vectors need.
+            {
+                std::string searchAddress = address;
+                const auto slash = searchAddress.rfind("/cowboy_fixture");
+                require(slash != std::string::npos, "The MySQL fixture URI doesn't name cowboy_fixture.");
+                searchAddress.replace(slash, std::string("/cowboy_fixture").size(), "/cowboy_search");
+                const MySqlWorkspace searching(searchAddress);
+                const auto targets = searching.searchTargets(nullptr);
+                auto labels = [](const SearchHits::Search& search) {
+                    std::vector<std::string> names;
+                    for (const auto& hit : search.hits) names.push_back(hit.label);
+                    return names;
+                };
+                require(targets.fullTexts.size() == 1 && targets.fullTexts[0].table == "notes" && targets.fullTexts[0].index == "notes_text" &&
+                    targets.fullTexts[0].columns == std::vector<std::string>{"title", "body"} && targets.keys.contains("notes") &&
+                    targets.keys.at("notes") == std::vector<std::string>{"id"}, "FULLTEXT indexes were read wrongly.");
+                const auto words = searching.searchFullText(targets.fullTexts[0], targets.keys.at("notes"), "parcel shipment", 10, nullptr);
+                const auto must = searching.searchFullText(targets.fullTexts[0], targets.keys.at("notes"), "+customs -harbour", 10, nullptr);
+                require(words.kind == "Text" && words.measure == "relevance" && words.hits.size() == 3 && words.hits[0].label == "4" &&
+                    std::ranges::all_of(words.hits, [](const auto& h) { return h.score > 0; }) &&
+                    words.hits[0].score >= words.hits[1].score && words.hits[1].score >= words.hits[2].score &&
+                    std::ranges::any_of(words.hits[0].fields, [](const auto& f) { return f.first == "title" && f.second == "Customs"; }) &&
+                    labels(must) == std::vector<std::string>{"4"} && MySqlSearch::mode("+a -b") == "IN BOOLEAN MODE" &&
+                    MySqlSearch::mode("plain words") == "IN NATURAL LANGUAGE MODE", "Full-text search was wrong.");
+                if (targets.vectorNote.empty()) {
+                    require(targets.vectors.size() == 2 && targets.vectors[0].table == "cargo" && targets.vectors[0].column == "embedding" &&
+                        targets.vectors[0].dimensions == 3 && targets.vectors[0].index == "cargo_embedding" && targets.vectors[0].distance == "cosine" &&
+                        targets.vectors[1].table == "loose" && targets.vectors[1].dimensions == 2 && targets.vectors[1].index.empty(),
+                        "Vector columns were read wrongly.");
+                    const auto near = searching.searchVector(targets, targets.vectors[0], "[0, 1, 0]", 3, nullptr);
+                    const auto loose = searching.searchVector(targets, targets.vectors[1], "[1, 0.1]", 5, nullptr);
+                    const auto searchReport = MySqlSearch::report(targets, &near, "");
+                    require(near.kind == "Vector" && near.measure == "cosine distance" && near.lowerIsCloser &&
+                        labels(near) == std::vector<std::string>{"east", "northeast", "north"} && std::abs(near.hits[0].score) < 1e-6 &&
+                        std::ranges::all_of(near.hits, [](const auto& h) {
+                            return std::ranges::any_of(h.fields, [](const auto& f) { return f.first == "title"; }) &&
+                                std::ranges::none_of(h.fields, [](const auto& f) { return f.first == "embedding"; });
+                        }) &&
+                        labels(loose) == std::vector<std::string>{"1", "2"} && searchReport.sections.at(0).table.rows.size() == 3 &&
+                        searchReport.sections.at(2).table.rows.size() == 2, "Vector search was wrong.");
+                    try { (void)searching.searchVector(targets, targets.vectors[0], "[1, 0]", 3, nullptr); throw std::logic_error("A 2-number vector searched a 3-dimensional column."); }
+                    catch (const std::invalid_argument& error) { require(std::string_view(error.what()).find("3 numbers") != std::string_view::npos, "The column's dimensions weren't explained."); }
+                } else require(targets.vectors.empty() && targets.vectorNote.find(expected == "MariaDB" ? "MariaDB 11.7" : "MySQL") != std::string::npos,
+                    "A server without vectors was reported wrongly.");
+                require(MySqlSearch::dimensions("vector(768)") == 768 && MySqlSearch::indexDistance("  VECTOR KEY `v` (`e`) `DISTANCE`='cosine'", "v") == "cosine" &&
+                    MySqlSearch::indexDistance("  VECTOR KEY `v` (`e`) `M`=8", "v") == "euclidean" && MySqlSearch::vectorSupport("11.8.2-MariaDB", true).empty() &&
+                    MySqlSearch::vectorSupport("11.4.5-MariaDB", true).find("11.7") != std::string::npos &&
+                    MySqlSearch::vectorSupport("9.1.0", false).find("HeatWave") != std::string::npos, "MySQL vector metadata was read wrongly.");
+            }
+            std::cout << expected << " schema browsing, paging, generated columns, read-only SQL, query plans, server status, health, plugins and search passed.\n";
             return 0;
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';

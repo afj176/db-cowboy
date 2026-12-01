@@ -205,6 +205,38 @@ static inline bool cowboy_mongo_next(mongoc_cursor_t *cursor, const void **docum
     return true;
 }
 
+// The Search view's aggregation (README, MongoDB search): a pipeline DB Cowboy builds, given as {"pipeline": [...]} JSON.
+static inline mongoc_cursor_t *cowboy_mongo_pipeline(mongoc_collection_t *collection, const char *json, int32_t max_ms, int32_t batch) {
+    bson_t *pipeline = bson_new_from_json((const uint8_t *)json, -1, NULL);
+    if (!pipeline) return NULL;
+    bson_t options = BSON_INITIALIZER;
+    BSON_APPEND_INT32(&options, "maxTimeMS", max_ms);
+    BSON_APPEND_INT32(&options, "batchSize", batch);
+    mongoc_cursor_t *cursor = mongoc_collection_aggregate(collection, MONGOC_QUERY_NONE, pipeline, &options, NULL);
+    bson_destroy(&options);
+    bson_destroy(pipeline);
+    return cursor;
+}
+
+// The cursor's error as "code:message", or NULL when it has none. Free with bson_free.
+static inline char *cowboy_mongo_error_text(mongoc_cursor_t *cursor) {
+    bson_error_t error;
+    if (!mongoc_cursor_error(cursor, &error)) return NULL;
+    return bson_strdup_printf("%u:%s", error.code, error.message);
+}
+
+static inline char *cowboy_bson_relaxed_json(const void *document) { return bson_as_relaxed_extended_json(document, NULL); }
+
+static inline char *cowboy_bson_relaxed_value(const void *iter) {
+    bson_t value = BSON_INITIALIZER;
+    bson_append_iter(&value, "value", -1, iter);
+    char *json = bson_as_relaxed_extended_json(&value, NULL);
+    bson_destroy(&value);
+    return json;
+}
+
+static inline double cowboy_bson_as_double(const void *iter) { return bson_iter_as_double(iter); }
+
 static inline uint32_t cowboy_mongo_error_code(mongoc_cursor_t *cursor) {
     bson_error_t error;
     return mongoc_cursor_error(cursor, &error) ? error.code : 0;

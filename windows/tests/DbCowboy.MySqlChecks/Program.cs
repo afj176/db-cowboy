@@ -208,4 +208,41 @@ Require(serverStatus.Facts.Any(fact => fact.Name == "Version" && fact.Value.Leng
     serverStatus.Facts.Any(fact => fact.Name == "Connections") &&
     serverStatus.Activity.Columns.Contains("Statement") && serverStatus.Activity.Rows.Count >= 1,
     "MySQL or MariaDB server status or activity failed.");
-Console.WriteLine($"{expected} schema browsing, paging, generated columns, read-only SQL, query plans, server status, health and plugins passed.");
+// Search: the cowboy_search database (mysql-search.sql) has a FULLTEXT index; MariaDB 11.7+ also has vector tables
+// (mariadb-vectors.sql), and anything older says what vectors need.
+using (var searchDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(30)))
+{
+    var searchSession = new MySqlWorkspace(fixture.Replace("/cowboy_fixture", "/cowboy_search", StringComparison.Ordinal));
+    var targets = await searchSession.SearchTargets(searchDeadline.Token);
+    var noteIndex = targets.FullTexts.SingleOrDefault();
+    Require(noteIndex is { Table: "notes", Index: "notes_text" } && noteIndex.Columns.SequenceEqual(["title", "body"]) && targets.Keys["notes"].SequenceEqual(["id"]),
+        $"{expected} FULLTEXT indexes were read wrongly: {string.Join(" / ", targets.FullTexts.Select(f => $"{f.Table}.{f.Index}"))}");
+    var words = await searchSession.SearchFullText(noteIndex!, targets.Keys["notes"], "parcel shipment", 10, searchDeadline.Token);
+    var must = await searchSession.SearchFullText(noteIndex!, targets.Keys["notes"], "+customs -harbour", 10, searchDeadline.Token);
+    Require(words is { Kind: "Text", Measure: "relevance" } && words.Hits.Count == 3 && words.Hits[0].Label == "4" && words.Hits.All(h => h.Score > 0) &&
+        words.Hits.Zip(words.Hits.Skip(1)).All(p => p.First.Score >= p.Second.Score) && words.Hits[0].Fields.Any(f => f is ("title", "Customs")) &&
+        must.Hits is [{ Label: "4" }] && MySqlSearch.Mode("+a -b") == "IN BOOLEAN MODE" && MySqlSearch.Mode("plain words") == "IN NATURAL LANGUAGE MODE",
+        $"{expected} full-text search was wrong: {string.Join(", ", words.Hits.Select(h => $"{h.Label}={h.Score}"))} / {string.Join(", ", must.Hits.Select(h => h.Label))}");
+    if (targets.VectorNote.Length == 0)
+    {
+        Require(targets.Vectors.Count == 2 && targets.Vectors[0] is { Table: "cargo", Column: "embedding", Dimensions: 3, Index: "cargo_embedding", Distance: "cosine" } &&
+            targets.Vectors[1] is { Table: "loose", Dimensions: 2, Index: "" },
+            $"{expected} vector columns were read wrongly: {string.Join(" / ", targets.Vectors.Select(v => $"{v.Table}.{v.Column}:{v.Dimensions}:{v.Index}:{v.Distance}"))}");
+        var near = await searchSession.SearchVector(targets, targets.Vectors[0], "[0, 1, 0]", 3, searchDeadline.Token);
+        var loose = await searchSession.SearchVector(targets, targets.Vectors[1], "[1, 0.1]", 5, searchDeadline.Token);
+        var report = MySqlSearch.Report(targets, near, "");
+        Require(near is { Kind: "Vector", Measure: "cosine distance", LowerIsCloser: true } && near.Hits.Select(h => h.Label).SequenceEqual(["east", "northeast", "north"]) &&
+            Math.Abs(near.Hits[0].Score) < 1e-6 && near.Hits.All(h => h.Fields.Any(f => f.Name == "title") && !h.Fields.Any(f => f.Name == "embedding")) &&
+            loose.Hits.Select(h => h.Label).SequenceEqual(["1", "2"]) && report.Sections[0].Table.Rows.Count == 3 && report.Sections[2].Table.Rows.Count == 2,
+            $"{expected} vector search was wrong: {string.Join(", ", near.Hits.Select(h => $"{h.Label}={h.Score}"))} / {string.Join(", ", loose.Hits.Select(h => h.Label))}");
+        try { await searchSession.SearchVector(targets, targets.Vectors[0], "[1, 0]", 3, searchDeadline.Token); throw new InvalidOperationException("A 2-number vector searched a 3-dimensional column."); }
+        catch (ArgumentException error) when (error.Message.Contains("3 numbers")) { }
+    }
+    else Require(targets.Vectors.Count == 0 && targets.VectorNote.Contains(expected == "MariaDB" ? "MariaDB 11.7" : "MySQL"),
+        $"{expected} without vectors was reported wrongly: {targets.VectorNote}");
+    Require(MySqlSearch.Dimensions("vector(768)") == 768 && MySqlSearch.IndexDistance("  VECTOR KEY `v` (`e`) `DISTANCE`='cosine'", "v") == "cosine" &&
+        MySqlSearch.IndexDistance("  VECTOR KEY `v` (`e`) `M`=8", "v") == "euclidean" && MySqlSearch.VectorSupport("11.8.2-MariaDB", true) == "" &&
+        MySqlSearch.VectorSupport("11.4.5-MariaDB", true).Contains("11.7") && MySqlSearch.VectorSupport("9.1.0", false).Contains("HeatWave"),
+        "MySQL vector metadata was read wrongly.");
+}
+Console.WriteLine($"{expected} schema browsing, paging, generated columns, read-only SQL, query plans, server status, health, plugins and search passed.");

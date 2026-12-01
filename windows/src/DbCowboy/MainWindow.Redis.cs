@@ -109,8 +109,8 @@ public sealed partial class MainWindow
         }
 
         ServerPane server = null!;
-        Button? memoryOpen = null, modulesOpen = null;
-        Action? hideModules = null;
+        Button? memoryOpen = null, modulesOpen = null, searchOpen = null;
+        Action? hideModules = null, hideSearch = null;
         Action? hidePanes = null;
 
         void UpdateControls()
@@ -120,6 +120,7 @@ public sealed partial class MainWindow
             if (server is not null) server.Open.IsEnabled = idle && connected;
             if (memoryOpen is not null) memoryOpen.IsEnabled = idle && connected;
             if (modulesOpen is not null) modulesOpen.IsEnabled = idle && connected;
+            if (searchOpen is not null) searchOpen.IsEnabled = idle && connected;
             address.IsEnabled = idle;
             connectRedis.Content = connected ? "Switch connection" : "Connect";
             connectRedis.IsEnabled = idle && !string.IsNullOrWhiteSpace(address.Password);
@@ -431,7 +432,7 @@ public sealed partial class MainWindow
         var memory = new InsightPane(server.Over(), "Memory", "Show where this Redis database's memory goes",
             "A treemap of key prefixes by memory, the biggest keys, and their encodings, from a sample of keys");
         memoryOpen = memory.Open;
-        hidePanes = () => { memory.Hide(); server.Hide(); hideModules?.Invoke(); };
+        hidePanes = () => { memory.Hide(); server.Hide(); hideModules?.Invoke(); hideSearch?.Invoke(); };
         Task ReadMemory() => Work("Measuring keys…", async token =>
         {
             if (redisSession is not { } current) return;
@@ -465,10 +466,46 @@ public sealed partial class MainWindow
         modules.Open.Click += async (_, _) => await ReadModules();
         modules.RefreshRequested += async () => await ReadModules();
         hideModules = modules.Hide;
-        var hintRow = Row(server.Open, memory.Open, modules.Open, commandHint);
+        // Search: Search indexes with FT.SEARCH and KNN, and vector sets with VSIM (README, Redis search).
+        var searchTarget = new ComboBox { Header = "Index or vector set", MinWidth = 240 };
+        var searchText = new TextBox { Header = "Query or vector", PlaceholderText = "cold @kind:{fresh}   or   [0.1, 0.2, 0.3]", MinWidth = 300 };
+        var runSearch = Button("Search", accent: true);
+        runSearch.VerticalAlignment = VerticalAlignment.Bottom;
+        AutomationProperties.SetName(runSearch, "Run the search");
+        var search = new InsightPane(modules.Over(), "Search", "Search this Redis server's Search indexes and vector sets",
+            "Search indexes and vector sets: full-text queries with FT.SEARCH, nearest neighbours with KNN and VSIM",
+            Row(searchTarget, searchText, runSearch));
+        searchOpen = search.Open;
+        hideSearch = search.Hide;
+        Task RunSearch(bool run) => Work(run ? "Searching…" : "Reading Search indexes and vector sets…", async token =>
+        {
+            if (redisSession is not { } current) return;
+            var reading = await current.SearchTargets(token);
+            token.ThrowIfCancellationRequested();
+            var chosen = searchTarget.SelectedItem as string;
+            var names = reading.Indexes.Select(RedisSearch.TargetName).Concat(reading.Sets.Select(RedisSearch.TargetName)).ToList();
+            searchTarget.ItemsSource = names;
+            searchTarget.SelectedItem = names.Contains(chosen ?? "") ? chosen : names.FirstOrDefault();
+            SearchHits.Search? found = null;
+            if (run && searchTarget.SelectedItem is string target && !string.IsNullOrWhiteSpace(searchText.Text))
+            {
+                if (reading.Indexes.FirstOrDefault(i => RedisSearch.TargetName(i) == target) is { } index)
+                    found = await current.SearchIndex(index, searchText.Text, SearchHits.DefaultLimit, token);
+                else if (reading.Sets.FirstOrDefault(v => RedisSearch.TargetName(v) == target) is { } set)
+                    found = await current.SearchVectorSet(set, searchText.Text, SearchHits.DefaultLimit, token);
+            }
+            token.ThrowIfCancellationRequested();
+            search.Show(RedisSearch.Report(reading, found, ""));
+            notice.Text = found is null ? $"{reading.Indexes.Count:N0} Search indexes · {reading.Sets.Count:N0} vector sets" : $"{found.Hits.Count:N0} results from {found.Target}";
+        }, seconds: 45);
+        search.Open.Click += async (_, _) => await RunSearch(false);
+        search.RefreshRequested += async () => await RunSearch(!string.IsNullOrWhiteSpace(searchText.Text));
+        runSearch.Click += async (_, _) => await RunSearch(true);
+        searchText.KeyDown += async (_, e) => { if (e.Key == Windows.System.VirtualKey.Enter) { e.Handled = true; await RunSearch(true); } };
+        var hintRow = Row(server.Open, memory.Open, modules.Open, search.Open, commandHint);
         Grid.SetColumn(hintRow, 1); viewRow.Children.Add(hintRow);
         details.Visibility = Visibility.Collapsed;
-        var page = EnginePage(strip, header.Root, viewRow, notice, modules.Over());
+        var page = EnginePage(strip, header.Root, viewRow, notice, search.Over());
         RenderRedisInspector();
         UpdateControls();
         return page;

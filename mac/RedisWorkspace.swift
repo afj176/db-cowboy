@@ -305,7 +305,8 @@ struct RedisWorkspace: Sendable {
         return Endpoint(host: host, port: port, database: database, user: user, password: uri.password, tls: scheme == "rediss")
     }
 
-    private func withConnection<T: Sendable>(verifyStandalone: Bool = false,
+    /// Runs an action on a fresh connection to the workspace's database, or to `database` when one is given.
+    private func withConnection<T: Sendable>(verifyStandalone: Bool = false, database: Int? = nil,
         _ action: @escaping @Sendable (RedisWire) async throws -> T) async throws -> T {
         let transport = try makeTransport(settings)
         return try await withThrowingTaskGroup(of: T.self) { group in
@@ -328,7 +329,8 @@ struct RedisWorkspace: Sendable {
                             }
                         }
                     }
-                    if settings.database != 0 { _ = try await wire.command("SELECT", String(settings.database)) }
+                    let selected = database ?? settings.database
+                    if selected != 0 { _ = try await wire.command("SELECT", String(selected)) }
                     return try await action(wire)
                 } onCancel: {
                     transport.cancel()
@@ -646,6 +648,195 @@ struct RedisWorkspace: Sendable {
         }
     }
 
+    private static func denied(_ detail: String) -> Bool { detail.hasPrefix("NOPERM") || detail.lowercased().contains("permission") }
+
+    private static func milliseconds(since start: ContinuousClock.Instant) -> Double {
+        let elapsed = start.duration(to: .now)
+        return Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15
+    }
+
+    /// Search indexes with their fields and vector fields, and the vector sets among a sample of up to 2,000 keys
+    /// (README, Redis search). Vector set commands need their own permissions; without them the sets say so.
+    func searchTargets() async throws -> RedisSearch.Reading {
+        try await withConnection { wire in
+            var reading = RedisSearch.Reading()
+            let info = ServerFacts.parseInfo(Self.text(try await wire.command("INFO", "server"), raw: true))
+            if let version = info["redis_version"] { reading.server = "Redis \(version)" }
+            let modules = RedisModules.parseModules(Self.text(try await wire.command("INFO", "modules"), raw: true))
+            if modules.contains(where: { $0.name == "search" }) {
+                var listed = false
+                if case .array(let list) = try await wire.command("FT._LIST", allowUnavailable: true) {
+                    listed = true
+                    for name in list.map({ Self.text($0, raw: true) }).sorted().prefix(100) {
+                        guard case .array(let details) = try await wire.command("FT.INFO", allowUnavailable: true, name) else { listed = false; break }
+                        var index = RedisSearch.Index(name: name, on: "", prefixes: "", documents: 0, fields: "", vectors: [])
+                        for i in stride(from: 0, to: details.count - 1, by: 2) {
+                            switch Self.text(details[i], raw: true) {
+                            case "index_definition":
+                                for (key, value) in Self.pairs(details[i + 1]) {
+                                    if key == "key_type" { index.on = value } else if key == "prefixes" { index.prefixes = value.trimmingCharacters(in: CharacterSet(charactersIn: "[]")) }
+                                }
+                            case "attributes":
+                                if case .array(let attributes) = details[i + 1] {
+                                    (index.fields, index.vectors) = RedisSearch.readAttributes(attributes.map { attribute in
+                                        if case .array(let parts) = attribute { return parts.map { Self.text($0, raw: true) } }
+                                        return []
+                                    })
+                                }
+                            case "num_docs":
+                                index.documents = Int64(Double(Self.text(details[i + 1], raw: true)) ?? 0)
+                            default: break
+                            }
+                        }
+                        reading.indexes.append(index)
+                    }
+                }
+                if !listed {
+                    reading.indexes = []
+                    reading.indexNote = "Listing Search indexes needs the FT._LIST and FT.INFO permissions for this account."
+                }
+            } else {
+                reading.indexNote = "The Search module isn't loaded, so this server has no Search indexes."
+            }
+            var seen = Set<Data>()
+            var keys: [Data] = []
+            var cursor = "0"
+            var rounds = 0
+            repeat {
+                let (next, members) = try Self.scanParts(try await wire.command("SCAN", cursor, "COUNT", "1000"))
+                for member in members {
+                    let key = try member.bytes()
+                    if keys.count < RedisMemory.sampleSize, seen.insert(key).inserted { keys.append(key) }
+                }
+                cursor = next
+                rounds += 1
+            } while cursor != "0" && keys.count < RedisMemory.sampleSize && rounds < 200
+            reading.sampled = keys.count
+            let types = keys.isEmpty ? [] : try await wire.pipeline(keys.map { [Data("TYPE".utf8), $0] })
+            for (key, type) in zip(keys, types) where Self.text(type, raw: true) == "vectorset" && reading.sets.count < 100 {
+                let replies = try await wire.pipeline([[Data("VCARD".utf8), key], [Data("VDIM".utf8), key], [Data("VINFO".utf8), key]])
+                if replies.contains(where: { if case .failure(let detail) = $0 { return Self.denied(detail) }; return false }) {
+                    reading.sets = []
+                    reading.setNote = "Reading vector sets needs the VCARD, VDIM, VINFO and VSIM permissions for this account."
+                    break
+                }
+                func number(_ reply: RedisReply) -> Int64 { if case .number(let value) = reply { return value }; return 0 }
+                reading.sets.append(RedisSearch.VectorSet(key: Self.display(key), size: number(replies[0]), dimensions: number(replies[1]),
+                                                          quantization: Self.pairs(replies[2]).first { $0.0 == "quant-type" }?.1 ?? "", raw: key))
+            }
+            reading.sets.sort { $0.key.utf8.lexicographicallyPrecedes($1.key.utf8) }
+            return reading
+        }
+    }
+
+    /// FT.SEARCH on a Search index (README, Redis search). Text is a Search query ranked by relevance; a vector in
+    /// brackets finds the nearest documents by the index's first VECTOR field, closest first.
+    func searchIndex(_ index: RedisSearch.Index, _ text: String, limit: Int) async throws -> SearchHits.Search {
+        let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { throw RedisFailure("Enter a Search query, or a vector like [0.1, 0.2].") }
+        let limit = min(max(limit, 1), 100)
+        let vector = query.hasPrefix("[")
+        var field: RedisSearch.VectorField?
+        var parts: [Data]
+        if vector {
+            guard let first = index.vectors.first else { throw RedisFailure("\(index.name) has no vector field; search it with words instead.") }
+            field = first
+            let blob = try RedisSearch.blob(first, try SearchHits.parseVector(query))
+            parts = ["FT.SEARCH", index.name, try RedisSearch.knn(first, limit: limit), "PARAMS", "2", "vector"].map { Data($0.utf8) } + [blob]
+                + ["SORTBY", "__distance", "ASC", "LIMIT", "0", String(limit), "DIALECT", "2"].map { Data($0.utf8) }
+        } else {
+            parts = ["FT.SEARCH", index.name, query, "WITHSCORES", "LIMIT", "0", String(limit), "DIALECT", "2"].map { Data($0.utf8) }
+        }
+        let hidden = Set(index.vectors.map(\.name))
+        let started = ContinuousClock.now
+        let command = parts
+        // Search indexes cover database 0, and FT.SEARCH run from another database looks its documents up there, misses
+        // them and leaves the index returning them without fields afterwards. So it always runs on database 0.
+        let hits: [SearchHits.Hit] = try await withConnection(database: 0) { wire in
+            let reply = try await wire.pipeline([command])[0]
+            if case .failure(let detail) = reply {
+                if Self.denied(detail) { throw RedisFailure("Searching needs the FT.SEARCH permission for this account.") }
+                throw RedisFailure("Redis couldn't run that search: \(detail)")
+            }
+            guard case .array(let items) = reply else { throw RedisFailure("Redis returned an unexpected search reply.") }
+            var hits: [SearchHits.Hit] = []
+            var i = 1
+            while i < items.count {
+                let key = Self.text(items[i])
+                i += 1
+                var score = 0.0
+                if !vector && i < items.count { score = Double(Self.text(items[i], raw: true)) ?? 0; i += 1 }
+                var fields: [(name: String, value: String)] = []
+                if i < items.count, case .array(let values) = items[i] {
+                    i += 1
+                    for j in stride(from: 0, to: values.count - 1, by: 2) {
+                        let name = Self.text(values[j], raw: true)
+                        if name == "__distance" { score = Double(Self.text(values[j + 1], raw: true)) ?? 0 }
+                        else if !hidden.contains(name) { fields.append((name, SearchHits.clipped(Self.text(values[j + 1])))) }
+                    }
+                }
+                hits.append(SearchHits.Hit(label: key, score: score, fields: fields, key: key))
+            }
+            return hits
+        }
+        return SearchHits.Search(kind: vector ? "Vector" : "Text", target: index.name, query: query,
+                                 measure: field.map { RedisSearch.measure($0.metric) } ?? "relevance", lowerIsCloser: vector,
+                                 hits: hits, milliseconds: Self.milliseconds(since: started))
+    }
+
+    /// VSIM on a vector set (README, Redis search): the elements most similar to a vector in brackets, or to one of the
+    /// set's own elements by name, with their attributes when they have any.
+    func searchVectorSet(_ set: RedisSearch.VectorSet, _ text: String, limit: Int) async throws -> SearchHits.Search {
+        let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { throw RedisFailure("Enter a vector like [0.1, 0.2], or the name of an element in the set.") }
+        let limit = min(max(limit, 1), 100)
+        var parts = [Data("VSIM".utf8), set.raw]
+        if query.hasPrefix("[") {
+            let values = try SearchHits.parseVector(query)
+            if set.dimensions > 0 && Int64(values.count) != set.dimensions {
+                throw RedisFailure("\(set.key) holds vectors of \(SearchHits.grouped(Int(set.dimensions))) numbers; this one has \(SearchHits.grouped(values.count)).")
+            }
+            parts += (["VALUES", String(values.count)] + values.map { "\($0)" }).map { Data($0.utf8) }
+        } else {
+            parts += [Data("ELE".utf8), Data(query.utf8)]
+        }
+        parts += ["WITHSCORES", "COUNT", String(limit)].map { Data($0.utf8) }
+        let started = ContinuousClock.now
+        let command = parts, key = set.raw
+        let hits: [SearchHits.Hit] = try await withConnection { wire in
+            let reply = try await wire.pipeline([command])[0]
+            if case .failure(let detail) = reply {
+                if Self.denied(detail) { throw RedisFailure("Searching vector sets needs the VSIM permission for this account.") }
+                throw RedisFailure("Redis couldn't run that search: \(detail)")
+            }
+            let found = Self.pairs(reply)
+            let attributes = found.isEmpty ? [] : try await wire.pipeline(found.map { [Data("VGETATTR".utf8), key, Data($0.0.utf8)] })
+            return zip(found, attributes).map { pair, attribute in
+                var fields: [(name: String, value: String)] = []
+                if case .data = attribute { fields.append(("attributes", Self.text(attribute))) }
+                return SearchHits.Hit(label: pair.0, score: Double(pair.1) ?? 0, fields: fields, key: pair.0)
+            }
+        }
+        return SearchHits.Search(kind: "Vector", target: set.key, query: query, measure: "similarity", lowerIsCloser: false,
+                                 hits: hits, milliseconds: Self.milliseconds(since: started))
+    }
+
+    /// The Search sheet's read: indexes and vector sets, and a search of the chosen one when there's text.
+    func search(target: String, text: String) async throws -> SearchRead {
+        let reading = try await searchTargets()
+        let names = reading.indexes.map(RedisSearch.targetName) + reading.sets.map(RedisSearch.targetName)
+        let chosen = SearchHits.chosen(names, target)
+        var found: SearchHits.Search?
+        if let chosen, !text.isEmpty {
+            if let index = reading.indexes.first(where: { RedisSearch.targetName($0) == chosen }) {
+                found = try await searchIndex(index, text, limit: SearchHits.defaultLimit)
+            } else if let set = reading.sets.first(where: { RedisSearch.targetName($0) == chosen }) {
+                found = try await searchVectorSet(set, text, limit: SearchHits.defaultLimit)
+            }
+        }
+        return SearchRead(targets: names, target: chosen ?? "", report: RedisSearch.report(reading, search: found, note: ""))
+    }
+
     private static func entryContinuation(type: String, cursor: String) throws -> String {
         if cursor == "0" { return cursor }
         guard let separator = cursor.firstIndex(of: ":") else {
@@ -732,6 +923,71 @@ struct RedisWorkspace: Sendable {
             return text + (length < data.count ? "…" : "")
         }
         return "0x" + data.prefix(120).map { String(format: "%02X", $0) }.joined() + (data.count > 120 ? "…" : "")
+    }
+
+    /// Search: the fixture's cargo_index (text, tag and a 3-dimensional cosine vector field) and vectors:cargo.
+    private static func checkSearch(_ session: RedisWorkspace, hasSearch: Bool, moduleVectorSets: Bool) async throws {
+        let targets = try await session.searchTargets()
+        if let set = targets.sets.first {
+            guard targets.sets.count == 1, set.key == "vectors:cargo", set.size == 3, set.dimensions == 3, !set.quantization.isEmpty, targets.setNote.isEmpty else {
+                throw RedisFailure("Redis vector sets were read wrongly: \(targets.sets.map { "\($0.key):\($0.size):\($0.dimensions)" }) \(targets.setNote)")
+            }
+            let near = try await session.searchVectorSet(set, "[1, 0.1, 0]", limit: 5)
+            let byName = try await session.searchVectorSet(set, "north", limit: 2)
+            guard near.kind == "Vector", near.measure == "similarity", !near.lowerIsCloser, near.hits.map(\.label) == ["north", "northeast", "east"],
+                  near.hits[0].fields.contains(where: { $0.name == "attributes" && $0.value.contains("cold") }),
+                  zip(near.hits, near.hits.dropFirst()).allSatisfy({ $0.score >= $1.score }), byName.hits.map(\.label) == ["north", "northeast"] else {
+                throw RedisFailure("Redis vector set search was wrong: \(near.hits.map { "\($0.label)=\($0.score)" })")
+            }
+            do {
+                _ = try await session.searchVectorSet(set, "[1, 0]", limit: 5)
+                throw RedisFailure("A 2-number vector searched a 3-dimensional set.")
+            } catch let error as RedisFailure where error.errorDescription?.contains("3 numbers") == true {}
+        } else if !targets.setNote.isEmpty || moduleVectorSets {
+            throw RedisFailure("Redis vector sets were missed: \(targets.setNote)")
+        }
+        if hasSearch {
+            guard let cargo = targets.indexes.first(where: { $0.name == "cargo_index" }), cargo.on == "HASH", cargo.documents == 3,
+                  cargo.vectors == [RedisSearch.VectorField(name: "embedding", dataType: "FLOAT32", dimensions: 3, metric: "COSINE", algorithm: "FLAT")],
+                  cargo.fields.contains("title TEXT"), cargo.fields.contains("kind TAG"),
+                  targets.indexes.contains(where: { $0.name == "module_index" && $0.vectors.isEmpty }) else {
+                throw RedisFailure("Redis Search indexes were read wrongly: \(targets.indexes.map { "\($0.name):\($0.on):\($0.documents):\($0.fields)" })")
+            }
+            let words = try await session.searchIndex(cargo, "cold", limit: 10)
+            let tagged = try await session.searchIndex(cargo, "@kind:{dry}", limit: 10)
+            let knn = try await session.searchIndex(cargo, "[0, 1, 0]", limit: 3)
+            let report = RedisSearch.report(targets, search: knn, note: "")
+            guard words.kind == "Text", words.measure == "relevance", words.hits.count == 2,
+                  words.hits.allSatisfy({ $0.score > 0 && $0.label.hasPrefix("cargo:") && $0.fields.contains { $0.name == "title" } && !$0.fields.contains { $0.name == "embedding" } }),
+                  tagged.hits.map(\.label) == ["cargo:east"],
+                  knn.kind == "Vector", knn.measure == "cosine distance", knn.lowerIsCloser, knn.hits.map(\.label) == ["cargo:east", "cargo:northeast", "cargo:north"],
+                  abs(knn.hits[0].score) < 1e-6, abs(knn.hits[2].score - 1) < 1e-6,
+                  report.sections[0].title == "Neighbours", report.sections[0].table.rows.count == 3, report.sections[1].table.rows.count == targets.indexes.count,
+                  report.figure?.marks.filter({ $0.kind == "Rect" && $0.role == "accent" }).count == 1 else {
+                throw RedisFailure("Redis Search was wrong: \(knn.hits.map { "\($0.label)=\($0.score)" }) / \(words.hits.map(\.label))")
+            }
+            for bad in ["[1, 2]", "@kind:{"] {
+                if (try? await session.searchIndex(cargo, bad, limit: 3)) != nil { throw RedisFailure("Redis accepted a bad search: \(bad)") }
+            }
+            if let plain = targets.indexes.first(where: { $0.name == "module_index" }) {
+                do {
+                    _ = try await session.searchIndex(plain, "[1, 2, 3]", limit: 3)
+                    throw RedisFailure("A vector searched an index without vectors.")
+                } catch let error as RedisFailure where error.errorDescription?.contains("no vector field") == true {}
+            }
+            // The fields still come back after searching, so the index wasn't touched from another database.
+            guard try await session.searchIndex(cargo, "cold", limit: 10).hits.allSatisfy({ $0.fields.contains { $0.name == "title" } }) else {
+                throw RedisFailure("Searching left the Redis index without its fields.")
+            }
+        } else if !targets.indexNote.contains("isn't loaded") || !targets.indexes.isEmpty {
+            throw RedisFailure("A server without Search listed Search indexes.")
+        }
+        let read = RedisSearch.readAttributes([["identifier", "t", "attribute", "t", "type", "TEXT", "WEIGHT", "1", "SORTABLE"],
+                                               ["identifier", "v", "attribute", "v", "type", "VECTOR", "algorithm", "HNSW", "data_type", "FLOAT64", "dim", "4", "distance_metric", "L2"]])
+        guard read.fields == "t TEXT, v VECTOR", read.vectors == [RedisSearch.VectorField(name: "v", dataType: "FLOAT64", dimensions: 4, metric: "L2", algorithm: "HNSW")],
+              try RedisSearch.blob(read.vectors[0], [1, 2, 3, 4]).count == 32, RedisSearch.measure("IP") == "inner product distance" else {
+            throw RedisFailure("Redis Search attributes were read wrongly.")
+        }
     }
 
     private static func checkInspectionChanges() async throws {
@@ -887,7 +1143,7 @@ struct RedisWorkspace: Sendable {
         let modulesReport = RedisModules.report(modules)
         if modules.modules.contains(where: { $0.name == "ReJSON" }) {
             guard modules.modules.contains(where: { $0.name == "search" && $0.uses.contains("ReJSON") }),
-                  let index = modules.indexes?.first, modules.indexes?.count == 1, index.name == "module_index", index.on == "JSON", index.documents == 1,
+                  let index = modules.indexes?.first(where: { $0.name == "module_index" }), index.on == "JSON", index.documents == 1,
                   index.fields.contains("name"), modules.keys.contains(where: { $0.key == "module:json" && $0.summary == "Root object" }),
                   modules.keys.contains(where: { $0.key == "module:temps" && $0.summary.contains("totalSamples 2") }),
                   modules.keys.contains(where: { $0.key == "module:seen" && $0.summary.contains("Number of items inserted 1") }),
@@ -903,8 +1159,8 @@ struct RedisWorkspace: Sendable {
                 throw RedisFailure("Redis module keys did not open in the inspector.")
             }
         } else {
-            // Without JSON (Homebrew Redis loads only vector sets, Redis 7 loads nothing) the fixture adds no module keys.
-            guard modules.keys.isEmpty, (modules.indexes ?? []).isEmpty, !modules.modules.isEmpty || modulesReport.caption.contains("no modules") else {
+            // Without JSON (Homebrew Redis loads only vector sets, Redis 7 loads nothing) the fixture adds no module keys but a vector set.
+            guard modules.keys.allSatisfy({ $0.type == "vectorset" }), (modules.indexes ?? []).isEmpty, !modules.modules.isEmpty || modulesReport.caption.contains("no modules") else {
                 throw RedisFailure("A server without JSON reported module keys.")
             }
         }
@@ -913,6 +1169,8 @@ struct RedisWorkspace: Sendable {
               try RedisModules.flattenJson(#"[{"a b":[],"c":{}}]"#, limit: 10).leaves.map({ "\($0.path)=\($0.value)" }) == [#"$["a b"]=[]"#, "$.c={}"] else {
             throw RedisFailure("Redis module lines or JSON paths were read wrongly.")
         }
+        try await checkSearch(session, hasSearch: modules.modules.contains(where: { $0.name == "search" }),
+                              moduleVectorSets: modules.keys.contains(where: { $0.type == "vectorset" }))
         // Memory: every key in the fixture database is measured, grouped by prefix, with its type, encoding and expiry.
         let memory = try await session.memory()
         let memoryReport = RedisMemory.report(memory)

@@ -40,6 +40,9 @@ for engine in cassandra scylla; do
         if [[ "$engine" == cassandra ]]; then
             # The Server view lists connected clients from this virtual table (ScyllaDB has system.clients instead).
             docker exec "$container" cqlsh 127.0.0.1 -u cassandra -p cassandra                 -e 'GRANT SELECT ON TABLE system_views.clients TO cowboy_reader'
+            # Storage-attached indexes and vectors for the Search view (Cassandra 5.0+; ScyllaDB 6 has neither).
+            docker cp "$(dirname "$fixture")/cql-search.cql" "$container:/tmp/cowboy-search.cql"
+            docker exec "$container" cqlsh 127.0.0.1 -u cassandra -p cassandra -f /tmp/cowboy-search.cql
         fi
         # Tracing reads back what the server recorded; ScyllaDB doesn't open system_traces to every role.
         docker exec "$container" cqlsh 127.0.0.1 -u cassandra -p cassandra             -e 'GRANT SELECT ON KEYSPACE system_traces TO cowboy_reader'

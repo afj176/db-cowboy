@@ -4,6 +4,7 @@
 #include "server_overview.hpp"
 #include "mysql_health.hpp"
 #include "mysql_plugins.hpp"
+#include "mysql_search.hpp"
 #include "system_ca.hpp"
 
 #include "database.hpp"
@@ -558,6 +559,106 @@ public:
             }
         }
         return reading;
+    }
+
+    // FULLTEXT indexes, VECTOR columns with their vector index and distance, and primary keys for labels (README, MySQL search).
+    MySqlSearch::Reading searchTargets(GCancellable* cancel) const {
+        Connection connection(*this, cancel);
+        MySqlSearch::Reading reading;
+        const auto version = connection.rows("SELECT VERSION()", 1);
+        reading.version = version.rows.empty() ? "" : version.rows[0][0];
+        reading.mariaDb = reading.version.find("MariaDB") != std::string::npos;
+        reading.vectorNote = MySqlSearch::vectorSupport(reading.version, reading.mariaDb);
+        for (const auto& row : connection.rows(MySqlSearch::fullTextQuery, 200).rows) reading.fullTexts.push_back({row[0], row[1], MySqlSearch::lines(row[2])});
+        std::map<std::string, std::string> created;
+        for (const auto& row : connection.rows(MySqlSearch::vectorQuery, 200).rows) {
+            std::string distance;
+            if (!row[3].empty()) {
+                if (!created.contains(row[0])) {
+                    const auto shown = connection.rows("SHOW CREATE TABLE " + identifier(row[0]), 1, 1'000'000);
+                    created[row[0]] = shown.rows.empty() || shown.rows[0].size() < 2 ? "" : shown.rows[0][1];
+                }
+                distance = MySqlSearch::indexDistance(created[row[0]], row[3]);
+            }
+            reading.vectors.push_back({row[0], row[1], MySqlSearch::dimensions(row[2]), row[3], distance});
+        }
+        for (const auto& row : connection.rows(MySqlSearch::keyQuery, 10000).rows) reading.keys[row[0]] = MySqlSearch::lines(row[1]);
+        return reading;
+    }
+
+    // A hit from a search row: the score first, then the shown columns, then the label columns.
+    static SearchHits::Hit searchHit(const Result& rows, size_t row, size_t shown, size_t labels, const std::vector<std::string>& names) {
+        SearchHits::Hit hit;
+        const auto& values = rows.rows[row];
+        hit.score = g_ascii_strtod(values[0].c_str(), nullptr);
+        for (size_t i = 0; i < shown; ++i) hit.fields.emplace_back(names[i], rows.isNull(row, 1 + i) ? "" : SearchHits::clip(values[1 + i], 160));
+        std::string label;
+        for (size_t i = 0; i < labels; ++i) label += (i ? " · " : "") + (rows.isNull(row, 1 + shown + i) ? std::string() : values[1 + shown + i]);
+        hit.key = label;
+        hit.label = SearchHits::clip(label, 60);
+        return hit;
+    }
+
+    // MATCH … AGAINST on a FULLTEXT index, most relevant first, in natural language mode, or boolean mode when the search
+    // uses its operators (README, MySQL search). The search text is escaped as a string literal.
+    SearchHits::Search searchFullText(const MySqlSearch::FullText& target, const std::vector<std::string>& key, const std::string& input, int limit, GCancellable* cancel) const {
+        const auto first = input.find_first_not_of(" \t\r\n"), last = input.find_last_not_of(" \t\r\n");
+        const auto query = first == std::string::npos ? "" : input.substr(first, last - first + 1);
+        if (query.empty()) throw std::invalid_argument("Enter words to search for.");
+        Connection connection(*this, cancel);
+        std::string columns;
+        for (const auto& c : target.columns) columns += (columns.empty() ? "" : ", ") + identifier(c);
+        const auto match = "MATCH(" + columns + ") AGAINST (" + connection.literal(query) + " " + MySqlSearch::mode(query) + ")";
+        const auto labels = key.empty() ? std::vector<std::string>{target.columns.front()} : key;
+        std::vector<std::string> shown;
+        for (const auto& c : target.columns) if (shown.size() < 6 && std::ranges::find(shown, c) == shown.end()) shown.push_back(c);
+        for (const auto& c : key) if (shown.size() < 6 && std::ranges::find(shown, c) == shown.end()) shown.push_back(c);
+        std::string select = "SELECT " + match + " AS `__score`";
+        for (const auto& c : shown) select += ", " + identifier(c);
+        for (const auto& c : labels) select += ", " + identifier(c);
+        select += " FROM " + identifier(target.table) + " WHERE " + match + " ORDER BY `__score` DESC LIMIT " + std::to_string(std::clamp(limit, 1, 200));
+        const auto started = g_get_monotonic_time();
+        Result rows;
+        try { rows = connection.rows(select, 200); }
+        catch (const StatementError& error) {
+            if (error.code == 1064 || error.code == 1191 || error.code == 1214) throw std::invalid_argument(std::string("The server couldn't run that search: ") + error.what());
+            throw;
+        }
+        SearchHits::Search search{"Text", target.table + " (" + target.index + ")", query, "relevance", false, {}, 0};
+        for (size_t i = 0; i < rows.rows.size(); ++i) search.hits.push_back(searchHit(rows, i, shown.size(), labels.size(), shown));
+        search.milliseconds = SearchHits::since(started);
+        return search;
+    }
+
+    // The rows nearest a vector on MariaDB, by VEC_DISTANCE_COSINE or VEC_DISTANCE_EUCLIDEAN as the column's vector index
+    // uses (cosine when it has none), closest first (README, MySQL search).
+    SearchHits::Search searchVector(const MySqlSearch::Reading& reading, const MySqlSearch::VectorColumn& target, const std::string& input, int limit, GCancellable* cancel) const {
+        if (!reading.vectorNote.empty()) throw std::invalid_argument(reading.vectorNote);
+        const auto values = SearchHits::parseVector(input);
+        if (target.dimensions > 0 && static_cast<int>(values.size()) != target.dimensions)
+            throw std::invalid_argument(target.column + " holds vectors of " + std::to_string(target.dimensions) + " numbers; this one has " + std::to_string(values.size()) + ".");
+        const auto distance = target.index.empty() ? std::string("cosine") : target.distance;
+        const auto key = reading.keys.contains(target.table) ? reading.keys.at(target.table) : std::vector<std::string>{};
+        Connection connection(*this, cancel);
+        std::vector<std::string> others;
+        for (const auto& row : connection.rows("SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = " +
+                connection.literal(target.table) + " AND DATA_TYPE NOT IN ('vector', 'blob', 'longblob', 'mediumblob') ORDER BY ORDINAL_POSITION LIMIT 8", 8).rows)
+            others.push_back(row[0]);
+        const auto labels = !key.empty() ? key : others.empty() ? std::vector<std::string>{} : std::vector<std::string>{others.front()};
+        const std::vector<std::string> shown(others.begin(), others.begin() + static_cast<long>(std::min<size_t>(6, others.size())));
+        std::string select = "SELECT " + MySqlSearch::distanceFunction(distance) + "(" + identifier(target.column) + ", VEC_FromText(" +
+            connection.literal(SearchHits::vectorText(values)) + ")) AS `__distance`";
+        for (const auto& c : shown) select += ", " + identifier(c);
+        for (const auto& c : labels) select += ", " + identifier(c);
+        select += " FROM " + identifier(target.table) + " WHERE " + identifier(target.column) + " IS NOT NULL ORDER BY `__distance` LIMIT " + std::to_string(std::clamp(limit, 1, 200));
+        const auto started = g_get_monotonic_time();
+        const auto rows = connection.rows(select, 200);
+        const auto first = input.find_first_not_of(" \t\r\n"), last = input.find_last_not_of(" \t\r\n");
+        SearchHits::Search search{"Vector", target.table + "." + target.column, first == std::string::npos ? "" : input.substr(first, last - first + 1),
+            distance + " distance", true, {}, 0};
+        for (size_t i = 0; i < rows.rows.size(); ++i) search.hits.push_back(searchHit(rows, i, shown.size(), labels.size(), shown));
+        search.milliseconds = SearchHits::since(started);
+        return search;
     }
 
     // Version, uptime, connections, query rate and InnoDB buffer pool hit rate, and the connections running something

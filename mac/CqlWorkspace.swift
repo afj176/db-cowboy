@@ -346,6 +346,132 @@ struct CqlWorkspace: Sendable {
         }
     }
 
+    /// Every row of a system table query, following the paging state.
+    private static func all(_ session: OpaquePointer, _ source: String, bindings: [String]) throws -> [[String]] {
+        var rows: [[String]] = []
+        var token: Data?
+        repeat {
+            let page = try execute(session, source, bindings: bindings, token: token)
+            rows += page.rows.rows
+            token = page.next
+        } while token != nil && rows.count < 100_000
+        return rows
+    }
+
+    /// The keyspace's indexes and vector columns, with each table's key for labels (README, Cassandra search).
+    func searchTargets() throws -> CqlSearch.Reading {
+        try connect { session in
+            var reading = CqlSearch.Reading(keyspace: keyspace)
+            let columns = try Self.all(session, "SELECT table_name, column_name, kind, position, type FROM system_schema.columns WHERE keyspace_name = ?", bindings: [keyspace])
+            for row in try Self.all(session, "SELECT table_name, index_name, kind, options FROM system_schema.indexes WHERE keyspace_name = ?", bindings: [keyspace]) {
+                let options = CqlSearch.options(row[3])
+                reading.indexes.append(CqlSearch.Index(table: row[0], name: row[1], kind: row[2],
+                                                       target: options.first { $0.0 == "target" }.map { CqlModel.indexTarget($0.1) } ?? "",
+                                                       className: options.first { $0.0 == "class_name" }?.1 ?? "",
+                                                       options: options.filter { $0.0 != "target" && $0.0 != "class_name" }.sorted { $0.0 < $1.0 }
+                                                           .map { "\($0.0)=\($0.1)" }.joined(separator: ", ")))
+            }
+            reading.indexes.sort { $0.table != $1.table ? $0.table < $1.table : $0.name < $1.name }
+            for table in Set(columns.map { $0[0] }).sorted() {
+                let mine = columns.filter { $0[0] == table }
+                func ordered(_ kind: String) -> [String] { mine.filter { $0[2] == kind }.sorted { (Int($0[3]) ?? 0) < (Int($1[3]) ?? 0) }.map { $0[1] } }
+                reading.keys[table] = ordered("partition_key") + ordered("clustering")
+                reading.others[table] = mine.filter { ($0[2] == "regular" || $0[2] == "static") && CqlSearch.dimensions($0[4]) == 0 }.map { $0[1] }.sorted()
+                for column in mine.filter({ CqlSearch.dimensions($0[4]) > 0 }).sorted(by: { $0[1] < $1[1] }) {
+                    let index = reading.indexes.first { $0.table == table && $0.target == column[1] && CqlSearch.sai($0.className) }
+                    let similarity = index.flatMap { found in
+                        found.options.components(separatedBy: ", ").map { $0.split(separator: "=", maxSplits: 1).map(String.init) }
+                            .first { $0.first == "similarity_function" }?.last
+                    } ?? "COSINE"
+                    reading.vectors.append(CqlSearch.VectorColumn(table: table, column: column[1], dimensions: CqlSearch.dimensions(column[4]),
+                                                                  index: index?.name ?? "", similarity: index == nil ? "" : similarity.uppercased()))
+                }
+            }
+            return reading
+        }
+    }
+
+    /// The rows nearest a vector by ORDER BY … ANN OF, scored by the similarity the column's SAI index uses (README,
+    /// Cassandra search). Read at LOCAL_ONE, as ANN requires.
+    func searchVector(_ reading: CqlSearch.Reading, _ target: CqlSearch.VectorColumn, text: String, limit: Int) throws -> SearchHits.Search {
+        guard !target.index.isEmpty else { throw Failure("\(target.table).\(target.column) has no storage-attached index; ANN OF needs one.") }
+        let values = try SearchHits.parseVector(text)
+        if target.dimensions > 0 && values.count != target.dimensions {
+            throw Failure("\(target.column) holds vectors of \(SearchHits.grouped(target.dimensions)) numbers; this one has \(SearchHits.grouped(values.count)).")
+        }
+        let literal = CqlSearch.literal(values)
+        let keys = reading.keys[target.table] ?? []
+        let shown = Array((reading.others[target.table] ?? []).prefix(4))
+        let started = ContinuousClock.now
+        let page: Page = try connect { session in
+            do {
+                return try Self.execute(session, "SELECT \(CqlSearch.scoreFunction(target.similarity))(\(identifier(target.column)), \(literal)) AS score" +
+                                        (keys + shown).map { ", " + identifier($0) }.joined() +
+                                        " FROM \(identifier(keyspace)).\(identifier(target.table)) ORDER BY \(identifier(target.column)) ANN OF \(literal) LIMIT \(min(max(limit, 1), 100))")
+            } catch let error as Failure {
+                throw Failure("The server couldn't run that search: \(error.errorDescription ?? "")")
+            }
+        }
+        let hits = page.rows.rows.enumerated().map { index, row -> SearchHits.Hit in
+            func value(_ column: Int) -> String { page.rows.isNull(row: index, column: column) ? "" : row[column] }
+            let label = keys.indices.map { value(1 + $0) }.joined(separator: " · ")
+            let fields = shown.enumerated().map { (name: $1, value: SearchHits.clipped(value(1 + keys.count + $0))) }
+            return SearchHits.Hit(label: label, score: Double(row[0]) ?? 0, fields: fields, key: label)
+        }
+        let elapsed = started.duration(to: .now)
+        return SearchHits.Search(kind: "Vector", target: "\(target.table).\(target.column)", query: text.trimmingCharacters(in: .whitespacesAndNewlines),
+                                 measure: CqlSearch.scoreFunction(target.similarity).replacingOccurrences(of: "_", with: " "), lowerIsCloser: false, hits: hits,
+                                 milliseconds: Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15)
+    }
+
+    /// The Search sheet's read: indexes and vector columns, and the nearest rows of the chosen column when there's a vector.
+    func search(target: String, text: String) throws -> SearchRead {
+        let reading = try searchTargets()
+        let names = reading.vectors.map(CqlSearch.targetName)
+        let chosen = SearchHits.chosen(names, target)
+        var found: SearchHits.Search?
+        if let chosen, let column = reading.vectors.first(where: { CqlSearch.targetName($0) == chosen }), !text.isEmpty {
+            found = try searchVector(reading, column, text: text, limit: SearchHits.defaultLimit)
+        }
+        return SearchRead(targets: names, target: chosen ?? "", report: CqlSearch.report(reading, search: found, note: ""))
+    }
+
+    /// Search: Cassandra's cowboy_search keyspace (cql-search.cql) has SAI indexes and vector columns; ScyllaDB 6 has
+    /// neither, so its fixture keyspace lists the ordinary index on note and explains vectors.
+    private static func checkSearch(_ session: CqlWorkspace, _ address: String) throws {
+        let plain = try session.searchTargets()
+        guard plain.vectors.isEmpty, plain.indexes.contains(where: { $0.table == "shipments" && $0.target == "note" && !sai($0.className) }),
+              CqlSearch.report(plain, search: nil, note: "").caption == CqlSearch.noVectors else {
+            throw Failure("\(session.engine) indexes were read wrongly: \(plain.indexes.map { "\($0.table).\($0.name):\($0.target):\($0.className)" })")
+        }
+        if session.engine == "Cassandra" {
+            let searching = try CqlWorkspace(address.replacingOccurrences(of: "/cowboy_cql_fixture", with: "/cowboy_search"))
+            let targets = try searching.searchTargets()
+            guard targets.vectors == [CqlSearch.VectorColumn(table: "cargo", column: "embedding", dimensions: 3, index: "cargo_embedding", similarity: "COSINE"),
+                                      CqlSearch.VectorColumn(table: "loose", column: "embedding", dimensions: 2, index: "", similarity: "")],
+                  targets.indexes.filter({ sai($0.className) }).count == 2, targets.keys["cargo"] == ["id"], targets.others["cargo"] == ["kind", "title"] else {
+                throw Failure("Cassandra vector columns were read wrongly: \(targets.vectors) \(targets.indexes.map { "\($0.name):\($0.className)" })")
+            }
+            let near = try searching.searchVector(targets, targets.vectors[0], text: "[0, 1, 0]", limit: 3)
+            let report = CqlSearch.report(targets, search: near, note: "")
+            guard near.kind == "Vector", near.measure == "similarity cosine", !near.lowerIsCloser, near.hits.map(\.label) == ["east", "northeast", "north"],
+                  abs(near.hits[0].score - 1) < 1e-4, near.hits[2].score < near.hits[1].score,
+                  near.hits[0].fields.contains(where: { $0.name == "title" && $0.value == "dry crate east" }),
+                  report.sections[0].table.rows.count == 3, report.sections[1].table.rows.count == 2 else {
+                throw Failure("Cassandra vector search was wrong: \(near.hits.map { "\($0.label)=\($0.score)" })")
+            }
+            for column in [targets.vectors[0], targets.vectors[1]] where (try? searching.searchVector(targets, column, text: "[1, 0]", limit: 3)) != nil {
+                throw Failure("Cassandra accepted an impossible search on \(column.table).")
+            }
+        }
+        guard CqlSearch.dimensions("vector<float, 768>") == 768, CqlSearch.dimensions("list<float>") == 0,
+              CqlSearch.scoreFunction("DOT_PRODUCT") == "similarity_dot_product", CqlSearch.literal([1, -0.5]) == "[1, -0.5]" else {
+            throw Failure("CQL vector helpers were wrong.")
+        }
+    }
+
+    private static func sai(_ className: String) -> Bool { CqlSearch.sai(className) }
+
     /// Runs one read-only query with tracing on and reads back what the server recorded in system_traces (README,
     /// Cassandra tracing), waiting briefly for the trace to be written.
     func trace(_ source: String) throws -> CqlTrace.Trace {
@@ -550,6 +676,7 @@ struct CqlWorkspace: Sendable {
         }
         let liveTrace = try session.trace("SELECT * FROM shipments WHERE depot = 'western' LIMIT 5")
         guard !liveTrace.events.isEmpty, liveTrace.durationMicros > 0, CqlTrace.report(liveTrace).figure != nil else { throw Failure("The CQL trace was empty.") }
+        try checkSearch(session, address)
         print("\(session.engine) table discovery, key metadata, paging, typed values, data model and tracing passed.")
     }
 }

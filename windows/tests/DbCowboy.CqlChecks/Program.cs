@@ -120,4 +120,32 @@ Require(shape.Partition.Select(c => c.Name).SequenceEqual(["depot"]) && shape.Cl
     CqlModel.Check(shape, "SELECT * FROM shipments WHERE note = 'Shipment 3'").Length == 0, $"The CQL data model was read wrongly: {string.Join(" / ", shape.Columns)} idx {string.Join(",", shape.Indexed)} chk {CqlModel.Check(shape, "SELECT * FROM shipments WHERE sequence = 3")}");
 var trace = await session.Trace("SELECT * FROM shipments WHERE depot = 'western' LIMIT 5", deadline.Token);
 Require(trace.Events.Count > 0 && trace.DurationMicros > 0 && CqlTrace.Report(trace).Figure is not null, "The CQL trace was empty.");
-Console.WriteLine($"{session.Engine} keyspace, partition metadata, native paging, TTL, typed values, server status, data model and tracing passed.");
+// Search: Cassandra's cowboy_search keyspace (cql-search.cql) has SAI indexes and vector columns; ScyllaDB 6 has
+// neither, so its fixture keyspace lists the ordinary index on note and explains vectors.
+var plainSearch = await session.SearchTargets(deadline.Token);
+Require(plainSearch.Vectors.Count == 0 && plainSearch.Indexes.Any(i => i.Table == "shipments" && i.Target == "note" && !CqlSearch.Sai(i.Class)) &&
+    CqlSearch.Report(plainSearch, null, "").FigureCaption == CqlSearch.NoVectors,
+    $"{session.Engine} indexes were read wrongly: {string.Join(" / ", plainSearch.Indexes.Select(i => $"{i.Table}.{i.Name}:{i.Target}:{i.Class}"))}");
+if (session.Engine == "Cassandra")
+{
+    var searching = new CqlWorkspace(address.Replace("/cowboy_cql_fixture", "/cowboy_search", StringComparison.Ordinal));
+    var targets = await searching.SearchTargets(deadline.Token);
+    Require(targets.Vectors.Count == 2 && targets.Vectors[0] is { Table: "cargo", Column: "embedding", Dimensions: 3, Index: "cargo_embedding", Similarity: "COSINE" } &&
+        targets.Vectors[1] is { Table: "loose", Dimensions: 2, Index: "" } && targets.Indexes.Count(i => CqlSearch.Sai(i.Class)) == 2 &&
+        targets.Keys["cargo"].SequenceEqual(["id"]) && targets.Others["cargo"].SequenceEqual(["kind", "title"]),
+        $"Cassandra vector columns were read wrongly: {string.Join(" / ", targets.Vectors.Select(v => $"{v.Table}.{v.Column}:{v.Dimensions}:{v.Index}:{v.Similarity}"))}");
+    var near = await searching.SearchVector(targets, targets.Vectors[0], "[0, 1, 0]", 3, deadline.Token);
+    var nearReport = CqlSearch.Report(targets, near, "");
+    Require(near is { Kind: "Vector", Measure: "similarity cosine", LowerIsCloser: false } && near.Hits.Select(h => h.Label).SequenceEqual(["east", "northeast", "north"]) &&
+        Math.Abs(near.Hits[0].Score - 1) < 1e-4 && near.Hits[2].Score < near.Hits[1].Score && near.Hits[0].Fields.Any(f => f is ("title", "dry crate east")) &&
+        nearReport.Sections[0].Table.Rows.Count == 3 && nearReport.Sections[1].Table.Rows.Count == 2,
+        $"Cassandra vector search was wrong: {string.Join(", ", near.Hits.Select(h => $"{h.Label}={h.Score}"))}");
+    foreach (var (column, vector) in new[] { (targets.Vectors[0], "[1, 0]"), (targets.Vectors[1], "[1, 0]") })
+    {
+        try { await searching.SearchVector(targets, column, vector, 3, deadline.Token); throw new InvalidOperationException($"Cassandra accepted an impossible search on {column.Table}."); }
+        catch (ArgumentException) { }
+    }
+}
+Require(CqlSearch.Dimensions("vector<float, 768>") == 768 && CqlSearch.Dimensions("list<float>") == 0 && CqlSearch.ScoreFunction("DOT_PRODUCT") == "similarity_dot_product" &&
+    CqlSearch.Literal([1, -0.5]) == "[1, -0.5]", "CQL vector helpers were wrong.");
+Console.WriteLine($"{session.Engine} keyspace, partition metadata, native paging, TTL, typed values, server status, data model, tracing and search passed.");

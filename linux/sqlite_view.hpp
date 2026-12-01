@@ -3,6 +3,7 @@
 #include "engine_page.hpp"
 #include "engine_query.hpp"
 #include "insight_window.hpp"
+#include "search_window.hpp"
 #include "plan_steps.hpp"
 #include "result_chart.hpp"
 #include "workspace_shortcut.hpp"
@@ -23,7 +24,7 @@ class SqliteView : public EnginePage {
     std::unique_ptr<EngineQueryLibrary> queries;
     GtkWidget *choose{}, *close{}, *refresh{}, *browse{}, *columns{}, *definition{}, *previous{}, *next{};
     GtkWidget *indexes{}, *foreignKeys{};
-    GtkWidget *runQuery{}, *plan{}, *integrity{}, *space{}, *capabilities{}, *cancel{}, *exportCsv{}, *exportJson{}, *chart{};
+    GtkWidget *runQuery{}, *plan{}, *integrity{}, *space{}, *capabilities{}, *search{}, *cancel{}, *exportCsv{}, *exportJson{}, *chart{};
     std::unique_ptr<GCancellable, decltype(&g_object_unref)> operation{nullptr, g_object_unref};
     std::shared_ptr<const SqliteWorkspace> session;
     std::vector<SqliteWorkspace::Relation> relations;
@@ -70,7 +71,7 @@ class SqliteView : public EnginePage {
     void controls() const {
         const bool idle = !operation, loaded = session != nullptr, relation = selected() != nullptr;
         gtk_widget_set_sensitive(choose, idle);
-        for (auto widget : {close, refresh, relationList, editor, integrity, space, capabilities}) gtk_widget_set_sensitive(widget, idle && loaded);
+        for (auto widget : {close, refresh, relationList, editor, integrity, space, capabilities, search}) gtk_widget_set_sensitive(widget, idle && loaded);
         if (queries) queries->setSensitive(idle && loaded);
         for (auto widget : {browse, columns, definition}) gtk_widget_set_sensitive(widget, idle && relation);
         for (auto widget : {indexes, foreignKeys}) gtk_widget_set_sensitive(widget, idle && relation && selected()->kind == "table");
@@ -491,7 +492,24 @@ public:
                 [current = view->session](GCancellable* cancel) { return SqliteCapabilities::report(current->capabilities(cancel), current->name()); });
         }));
         gtk_widget_set_tooltip_text(capabilities, "The SQLite version, the features compiled in, the file's settings and virtual tables, and the quick and foreign-key checks");
-        for (auto tool : {refresh, integrity, space, capabilities}) gtk_widget_add_css_class(tool, "flat");
+        // Full-text search (README, SQLite search): an FTS5 table, a MATCH query, bm25 ranking and marked snippets.
+        search = button(schemaTools, "Search", G_CALLBACK(+[](SqliteView* view) {
+            if (!view->session) return;
+            SearchWindow::open(view->window, "SQLite search", view->session->name() + " · full-text search", "Full-text table",
+                "words, \"a phrase\", prefix*, a OR b",
+                [current = view->session](GCancellable* cancel, const std::string& target, const std::string& text, bool run, std::vector<std::string>& targets) {
+                    const auto reading = current->searchTables(cancel);
+                    for (const auto& table : reading.tables) if (table.module == "fts5") targets.push_back(table.name);
+                    const auto chosen = std::ranges::find(targets, target) != targets.end() ? target : targets.empty() ? "" : targets.front();
+                    if (run && !chosen.empty()) {
+                        const auto found = current->fullText(chosen, text, SearchHits::defaultLimit, cancel);
+                        return SqliteSearch::report(reading, &found, "");
+                    }
+                    return SqliteSearch::report(reading, nullptr, "");
+                });
+        }));
+        gtk_widget_set_tooltip_text(search, "FTS5 tables with their tokenizer, and a full-text search ranked by bm25 with the matches marked");
+        for (auto tool : {refresh, integrity, space, capabilities, search}) gtk_widget_add_css_class(tool, "flat");
         gtk_box_append(GTK_BOX(explorer), schemaTools);
         sidebarRoot = explorer;
 

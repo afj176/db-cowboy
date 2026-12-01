@@ -10,6 +10,7 @@
 #include "arango_workspace.hpp"
 #include "arango_graph.hpp"
 #include "insight_window.hpp"
+#include "search_window.hpp"
 #include "sql_highlighter.hpp"
 
 #include <adwaita.h>
@@ -759,6 +760,41 @@ public:
             if (!view->session) return;
             InsightWindow::open(GTK_WINDOW(view->window), "ArangoDB services", "Foxx services and AQL functions",
                 [current = view->session](GCancellable* cancel) { return ArangoServices::report(current->services(cancel)); });
+        }), this);
+        // Search: views, analyzers and vector indexes (README, ArangoDB search).
+        auto searchButton = gtk_button_new_with_label("Search");
+        gtk_widget_add_css_class(searchButton, "flat");
+        gtk_widget_set_tooltip_text(searchButton, "ArangoSearch and search-alias views ranked by BM25, vector indexes by their metric, and how an analyzer splits text");
+        gtk_box_append(GTK_BOX(explorer), searchButton);
+        g_signal_connect_swapped(searchButton, "clicked", G_CALLBACK(+[](ArangoView* view) {
+            if (!view->session) return;
+            SearchWindow::open(GTK_WINDOW(view->window), "ArangoDB search", "Views, vector indexes and analyzers", "View, vector index or analyzer",
+                "parcel shipment   or   [0.1, 0.2, 0.3]",
+                [current = view->session](GCancellable* cancel, const std::string& target, const std::string& text, bool run, std::vector<std::string>& targets) {
+                    const auto reading = current->searchTargets(cancel);
+                    for (const auto& v : reading.views) targets.push_back(ArangoSearch::targetName(v));
+                    for (const auto& v : reading.vectors) targets.push_back(ArangoSearch::targetName(v));
+                    for (const auto& a : reading.analyzers) targets.push_back(ArangoSearch::targetName(a));
+                    const auto chosen = std::ranges::find(targets, target) != targets.end() ? target : targets.empty() ? "" : targets.front();
+                    if (run && !chosen.empty()) {
+                        for (const auto& v : reading.views)
+                            if (ArangoSearch::targetName(v) == chosen) {
+                                const auto found = current->searchView(v, text, SearchHits::defaultLimit, cancel);
+                                return ArangoSearch::report(reading, &found, "");
+                            }
+                        for (const auto& v : reading.vectors)
+                            if (ArangoSearch::targetName(v) == chosen) {
+                                const auto found = current->searchVector(v, text, SearchHits::defaultLimit, cancel);
+                                return ArangoSearch::report(reading, &found, "");
+                            }
+                        for (const auto& a : reading.analyzers)
+                            if (ArangoSearch::targetName(a) == chosen) {
+                                const auto split = current->tokens(a.name, text, cancel);
+                                return ArangoSearch::report(reading, nullptr, "", &a, &split);
+                            }
+                    }
+                    return ArangoSearch::report(reading, nullptr, "");
+                });
         }), this);
         gtk_box_append(GTK_BOX(explorer), capsLabel("Graphs"));
         graphs = gtk_list_box_new();

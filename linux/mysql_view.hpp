@@ -5,6 +5,7 @@
 #include "plan_steps.hpp"
 #include "server_window.hpp"
 #include "insight_window.hpp"
+#include "search_window.hpp"
 #include "result_chart.hpp"
 #include "workspace_shortcut.hpp"
 #include "sql_language.hpp"
@@ -497,6 +498,36 @@ public:
             if (!view->session) return;
             InsightWindow::open(GTK_WINDOW(view->window), "MySQL and MariaDB plugins", "Plugins, storage engines and components",
                 [current = view->session](GCancellable* cancel) { return MySqlPlugins::report(current->plugins(cancel)); });
+        }), this);
+        // Search: FULLTEXT indexes with MATCH … AGAINST, and vector columns with VEC_DISTANCE on MariaDB (README, MySQL search).
+        auto searchButton = gtk_button_new_with_label("Search");
+        gtk_widget_add_css_class(searchButton, "flat");
+        gtk_widget_set_tooltip_text(searchButton, "FULLTEXT indexes searched with MATCH … AGAINST, and VECTOR columns with their nearest rows on MariaDB");
+        gtk_box_append(GTK_BOX(schemaTools), searchButton);
+        g_signal_connect_swapped(searchButton, "clicked", G_CALLBACK(+[](MySqlView* view) {
+            if (!view->session) return;
+            SearchWindow::open(GTK_WINDOW(view->window), "MySQL and MariaDB search", "FULLTEXT indexes and vector columns", "Full-text index or vector column",
+                "parcel shipment   or   [0.1, 0.2, 0.3]",
+                [current = view->session](GCancellable* cancel, const std::string& target, const std::string& text, bool run, std::vector<std::string>& targets) {
+                    const auto reading = current->searchTargets(cancel);
+                    for (const auto& f : reading.fullTexts) targets.push_back(MySqlSearch::targetName(f));
+                    for (const auto& v : reading.vectors) targets.push_back(MySqlSearch::targetName(v));
+                    const auto chosen = std::ranges::find(targets, target) != targets.end() ? target : targets.empty() ? "" : targets.front();
+                    if (run && !chosen.empty()) {
+                        for (const auto& f : reading.fullTexts)
+                            if (MySqlSearch::targetName(f) == chosen) {
+                                const auto found = current->searchFullText(f, reading.keys.contains(f.table) ? reading.keys.at(f.table) : std::vector<std::string>{},
+                                    text, SearchHits::defaultLimit, cancel);
+                                return MySqlSearch::report(reading, &found, "");
+                            }
+                        for (const auto& v : reading.vectors)
+                            if (MySqlSearch::targetName(v) == chosen) {
+                                const auto found = current->searchVector(reading, v, text, SearchHits::defaultLimit, cancel);
+                                return MySqlSearch::report(reading, &found, "");
+                            }
+                    }
+                    return MySqlSearch::report(reading, nullptr, "");
+                });
         }), this);
         // Health: statement digests, full scans, unused and redundant indexes, table I/O, lock waits and the latest
         // deadlock, from the server's own instrumentation (README, MySQL and MariaDB health).

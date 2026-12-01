@@ -12,6 +12,8 @@
     <Compile Include="../../src/DbCowboy/ServerOverview.cs" Link="ServerOverview.cs" />
     <Compile Include="../../src/DbCowboy/RedisMemory.cs" Link="RedisMemory.cs" />
     <Compile Include="../../src/DbCowboy/RedisModules.cs" Link="RedisModules.cs" />
+    <Compile Include="../../src/DbCowboy/RedisSearch.cs" Link="RedisSearch.cs" />
+    <Compile Include="../../src/DbCowboy/SearchHits.cs" Link="SearchHits.cs" />
     <Compile Include="../../src/DbCowboy/Figures.cs" Link="Figures.cs" />
     <Compile Include="../../src/DbCowboy/EngineAddress.cs" Link="EngineAddress.cs" />
   </ItemGroup>

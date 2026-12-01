@@ -181,6 +181,10 @@ struct SqliteView: View {
                               title: "Show what this SQLite build and file can do",
                               subtitle: "\(session.file.lastPathComponent) · what this build and file can do",
                               load: { SqliteCapabilities.report(try await Task.detached { try session.capabilities() }.value, file: session.file.lastPathComponent) })
+                SearchButton(title: "Search this file's full-text tables", subtitle: "\(session.file.lastPathComponent) · full-text search",
+                             help: "FTS5 tables with their tokenizer, and a full-text search ranked by bm25 with the matches marked",
+                             pickerLabel: "Full-text table", prompt: "words, \"a phrase\", prefix*, a OR b",
+                             load: { target, text in try await Task.detached { try session.search(target: target, text: text) }.value })
                 InsightButton(label: "Space", systemImage: "square.grid.2x2",
                               help: "A treemap of every table and index by the pages it uses, and the free pages a VACUUM would give back",
                               title: "Show where the space in this SQLite file goes",

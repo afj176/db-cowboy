@@ -44,4 +44,22 @@ if client -n 3 JSON.SET module:json '$' '{"name":"Durango","stops":[1,2],"cold":
   # Search indexes only cover database 0; FT._LIST shows them from any database.
   client -n 0 JSON.SET module:indexed '$' '{"name":"Boise"}' >/dev/null
   client -n 0 FT.CREATE module_index ON JSON PREFIX 1 module: SCHEMA '$.name' AS name TEXT >/dev/null
+  # Search with vectors: three hashes with FLOAT32 embeddings (north [1,0,0], east [0,1,0], northeast [0.7071,0.7071,0]).
+  client ACL SETUSER cowboy_reader '+ft.search' >/dev/null
+  # The index comes first, so each hash is indexed as it's written.
+  client -n 0 FT.CREATE cargo_index ON HASH PREFIX 1 cargo: SCHEMA title TEXT kind TAG \
+    embedding VECTOR FLAT 6 TYPE FLOAT32 DIM 3 DISTANCE_METRIC COSINE >/dev/null
+  client -n 0 HSET cargo:north title 'cold crate north' kind cold >/dev/null
+  printf '\000\000\200\077\000\000\000\000\000\000\000\000' | client -n 0 -x HSET cargo:north embedding >/dev/null
+  client -n 0 HSET cargo:east title 'dry crate east' kind dry >/dev/null
+  printf '\000\000\000\000\000\000\200\077\000\000\000\000' | client -n 0 -x HSET cargo:east embedding >/dev/null
+  client -n 0 HSET cargo:northeast title 'cold pallet northeast' kind cold >/dev/null
+  printf '\363\004\065\077\363\004\065\077\000\000\000\000' | client -n 0 -x HSET cargo:northeast embedding >/dev/null
+fi
+# A vector set for the Search view, when the server has them (Redis 8). Vector set commands aren't in @read.
+if client COMMAND INFO VADD | grep -qi 'vadd'; then
+  client ACL SETUSER cowboy_reader '+vsim' '+vcard' '+vdim' '+vinfo' '+vgetattr' >/dev/null
+  client -n 3 VADD vectors:cargo VALUES 3 1 0 0 north SETATTR '{"kind":"cold"}' >/dev/null
+  client -n 3 VADD vectors:cargo VALUES 3 0 1 0 east >/dev/null
+  client -n 3 VADD vectors:cargo VALUES 3 0.7071 0.7071 0 northeast >/dev/null
 fi

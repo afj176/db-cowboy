@@ -293,6 +293,16 @@ struct MongoView: View {
                                       run(session)
                                       return true
                                   })
+                    if collections.first(where: { $0.name == collection })?.isView == false {
+                        SearchButton(title: "Search this collection with its Atlas Search or Vector Search indexes",
+                                     subtitle: "\(collection) · search and vector indexes",
+                                     help: "This collection's search and vector indexes, a $search for words or a $vectorSearch from a vector",
+                                     pickerLabel: "Search index", prompt: "cold crate   or   [0.1, 0.2, 0.3]",
+                                     load: { [session] target, text in
+                                         try await Task.detached { try session.search(collection: collection, target: target, text: text) }.value
+                                     })
+                            .id(collection)
+                    }
                 }
                 EngineReadOnlyPill(engine: .mongodb)
             }

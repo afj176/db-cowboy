@@ -418,6 +418,96 @@ internal sealed class ArangoWorkspace
         return new(services, serviceNote, functions, functionNote);
     }
 
+    /// <summary>
+    /// Views with the fields and analyzers they index, the analyzers, and every collection's vector indexes (README,
+    /// ArangoDB search). A link that indexes all fields is described by the string fields of a sample of 20 documents.
+    /// </summary>
+    public async Task<ArangoSearch.Reading> SearchTargets(CancellationToken token)
+    {
+        var reading = new ArangoSearch.Reading();
+        var views = await Request(HttpMethod.Get, "_api/view", null, token).ConfigureAwait(false);
+        foreach (var view in views.GetProperty("result").EnumerateArray().Take(100))
+        {
+            var name = view.GetProperty("name").GetString() ?? "";
+            var type = view.TryGetProperty("type", out var t) ? t.GetString() ?? "" : "";
+            var properties = await Request(HttpMethod.Get, $"_api/view/{Uri.EscapeDataString(name)}/properties", null, token).ConfigureAwait(false);
+            var fields = new List<ArangoSearch.Field>();
+            var collections = new List<string>();
+            if (type == "arangosearch" && properties.TryGetProperty("links", out var links) && links.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var link in links.EnumerateObject())
+                {
+                    collections.Add(link.Name);
+                    var linked = ArangoSearch.LinkFields(link.Name, link.Value);
+                    if (linked.Count == 0 && link.Value.TryGetProperty("includeAllFields", out var all) && all.ValueKind == JsonValueKind.True)
+                    {
+                        var analyzer = link.Value.TryGetProperty("analyzers", out var a) && a.ValueKind == JsonValueKind.Array && a.GetArrayLength() > 0
+                            ? a.EnumerateArray().Select(x => x.GetString() ?? "").FirstOrDefault(x => x != "identity") ?? "identity" : "identity";
+                        var sampled = await RunAql("FOR d IN @@c LIMIT 20 FOR a IN ATTRIBUTES(d, true) FILTER IS_STRING(d[a]) RETURN DISTINCT a",
+                            JsonSerializer.Serialize(new Dictionary<string, object> { ["@c"] = link.Name }), token).ConfigureAwait(false);
+                        linked.AddRange(sampled.Rows.Select(r => new ArangoSearch.Field(link.Name, r.GetString() ?? "", analyzer)).Where(f => f.Path.Length > 0).Take(20));
+                    }
+                    fields.AddRange(linked);
+                }
+            }
+            else if (type == "search-alias" && properties.TryGetProperty("indexes", out var indexes) && indexes.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var entry in indexes.EnumerateArray())
+                {
+                    var collection = entry.TryGetProperty("collection", out var c) ? c.GetString() ?? "" : "";
+                    var indexName = entry.TryGetProperty("index", out var i) ? i.GetString() ?? "" : "";
+                    collections.Add(collection);
+                    var listed = await Request(HttpMethod.Get, "_api/index?collection=" + Uri.EscapeDataString(collection), null, token).ConfigureAwait(false);
+                    foreach (var index in listed.GetProperty("indexes").EnumerateArray())
+                        if (index.TryGetProperty("name", out var n) && n.GetString() == indexName) fields.AddRange(ArangoSearch.InvertedFields(collection, index));
+                }
+            }
+            reading.Views.Add(new(name, type, fields, collections));
+        }
+        var analyzers = await Request(HttpMethod.Get, "_api/analyzer", null, token).ConfigureAwait(false);
+        reading.Analyzers.AddRange(analyzers.GetProperty("result").EnumerateArray().Take(500).Select(ArangoSearch.ReadAnalyzer));
+        foreach (var collection in (await Collections(token).ConfigureAwait(false)).Take(200))
+        {
+            var listed = await Request(HttpMethod.Get, "_api/index?collection=" + Uri.EscapeDataString(collection.Name), null, token).ConfigureAwait(false);
+            foreach (var index in listed.GetProperty("indexes").EnumerateArray())
+                if (ArangoSearch.ReadVector(collection.Name, index) is { } vector) reading.Vectors.Add(vector);
+        }
+        if (reading.Vectors.Count == 0) reading.VectorNote = ArangoSearch.VectorFlag;
+        reading.Views.Sort((a, b) => string.CompareOrdinal(a.Name, b.Name));
+        return reading;
+    }
+
+    /// <summary>A view searched for words, best BM25 first (README, ArangoDB search).</summary>
+    public async Task<SearchHits.Search> SearchView(ArangoSearch.View view, string words, int limit, CancellationToken token)
+    {
+        if (string.IsNullOrWhiteSpace(words)) throw new ArgumentException("Enter words to search for.");
+        var (query, parameters) = ArangoSearch.TextQuery(view, words.Trim(), Math.Clamp(limit, 1, 100));
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var result = await RunAql(query, parameters, token).ConfigureAwait(false);
+        return new("Text", view.Name, words.Trim(), "BM25", false, result.Rows.Select(ArangoSearch.Hit).ToList(), watch.Elapsed.TotalMilliseconds);
+    }
+
+    /// <summary>The documents nearest a vector by a vector index, by its metric (README, ArangoDB search).</summary>
+    public async Task<SearchHits.Search> SearchVector(ArangoSearch.VectorIndex index, string text, int limit, CancellationToken token)
+    {
+        var (query, parameters) = ArangoSearch.VectorQuery(index, SearchHits.ParseVector(text), Math.Clamp(limit, 1, 100));
+        var (_, lower, measure) = ArangoSearch.Metric(index.Metric);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var result = await RunAql(query, parameters, token).ConfigureAwait(false);
+        return new("Vector", $"{index.Collection}.{index.Field}", text.Trim(), measure, lower, result.Rows.Select(ArangoSearch.Hit).ToList(), watch.Elapsed.TotalMilliseconds);
+    }
+
+    /// <summary>How an analyzer splits a text, from TOKENS() (README, ArangoDB search).</summary>
+    public async Task<IReadOnlyList<string>> Tokens(string analyzer, string text, CancellationToken token)
+    {
+        if (text.Length == 0) throw new ArgumentException("Enter some text to split.");
+        if (text.Length > 10_000) throw new ArgumentException("Try an analyzer on at most 10,000 characters.");
+        var result = await RunAql("RETURN TOKENS(@text, @analyzer)", JsonSerializer.Serialize(new { text, analyzer }), token).ConfigureAwait(false);
+        return result.Rows.FirstOrDefault() is { ValueKind: JsonValueKind.Array } tokens
+            ? tokens.EnumerateArray().Take(500).Select(t => t.ValueKind == JsonValueKind.String ? t.GetString() ?? "" : t.GetRawText()).ToList()
+            : [];
+    }
+
     async Task<JsonElement> Request(HttpMethod method, string path, object? body, CancellationToken token)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);

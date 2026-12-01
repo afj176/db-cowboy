@@ -324,6 +324,10 @@ struct RedisView: View {
                               help: "The loaded modules (JSON, Search, time series, probabilistic types), Search indexes and the module keys in a sample",
                               title: "Show this Redis server's modules, Search indexes and module keys", subtitle: "Modules, Search indexes and module keys",
                               load: { [session] in RedisModules.report(try await session.modules()) })
+                SearchButton(title: "Search this Redis server's Search indexes and vector sets", subtitle: "Search indexes and vector sets",
+                             help: "Search indexes and vector sets: full-text queries with FT.SEARCH, nearest neighbours with KNN and VSIM",
+                             pickerLabel: "Index or vector set", prompt: "cold @kind:{fresh}   or   [0.1, 0.2, 0.3]",
+                             load: { [session] target, text in try await session.search(target: target, text: text) })
                 InsightButton(label: "Memory", systemImage: "memorychip",
                               help: "A treemap of key prefixes by memory, the biggest keys, and their encodings, from a sample of keys",
                               title: "Show where this Redis database's memory goes", subtitle: "Where this database's memory goes",

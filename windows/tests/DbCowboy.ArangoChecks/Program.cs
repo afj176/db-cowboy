@@ -211,3 +211,39 @@ if (services.ServiceNote.Length > 0 || services.Services.Count != 0 || services.
     servicesReport.Sections[1].Table.Rows.Count != 1 || !servicesReport.Facts.Any(f => f is { Name: "Function namespaces", Value: "COWBOY" }))
     throw new InvalidOperationException($"ArangoDB services were read wrongly: {services.ServiceNote} {services.FunctionNote} {services.Functions.Count}");
 Console.WriteLine("ArangoDB services passed.");
+// Search: the cowboy_search database (arango-search.js) with an ArangoSearch view on a custom analyzer, a
+// search-alias view on an inverted index, and a cosine vector index when the server runs with --vector-index.
+var searching = new ArangoWorkspace(uri.Replace("/cowboy_arango_fixture", "/cowboy_search", StringComparison.Ordinal));
+var targets = await searching.SearchTargets(cancellation.Token);
+if (targets.Views is not [{ Name: "notes_alias", Type: "search-alias" } alias, { Name: "notes_view", Type: "arangosearch" } view] ||
+    !view.Fields.Select(f => $"{f.Path}:{f.Analyzer}").Order().SequenceEqual(["body:cargo_words", "title:cargo_words"]) ||
+    !alias.Fields.Select(f => $"{f.Path}:{f.Analyzer}").Order().SequenceEqual(["body:text_en", "title:text_en"]) ||
+    !targets.Analyzers.Any(a => a is { Name: "cowboy_search::cargo_words", Type: "text" }) || !targets.Analyzers.Any(a => a.Name == "text_en"))
+    throw new InvalidOperationException($"ArangoDB search views were read wrongly: {string.Join(" / ", targets.Views.Select(v => $"{v.Name}:{v.Type}:{string.Join(",", v.Fields.Select(f => f.Path + ":" + f.Analyzer))}"))}");
+var stemmed = await searching.SearchView(view, "parcel shipment", 10, cancellation.Token);
+var aliased = await searching.SearchView(alias, "customs", 10, cancellation.Token);
+var tokens = await searching.Tokens("text_en", "Parcels Shipped", cancellation.Token);
+var tokensReport = ArangoSearch.Report(targets, null, "", targets.Analyzers.First(a => a.Name == "text_en"), tokens);
+if (stemmed is not { Kind: "Text", Measure: "BM25" } || stemmed.Hits.Count != 3 || stemmed.Hits[0].Label != "notes/customs" ||
+    stemmed.Hits.Any(h => h.Score <= 0) || !stemmed.Hits.Zip(stemmed.Hits.Skip(1)).All(p => p.First.Score >= p.Second.Score) ||
+    !stemmed.Hits[0].Fields.Any(f => f is ("title", "Customs")) || aliased.Hits.Select(h => h.Label).Order().SequenceEqual(["notes/customs", "notes/harbour"]) is false ||
+    !tokens.SequenceEqual(["parcel", "ship"]) || tokensReport.Sections[0].Title != "Tokens" || tokensReport.Sections[0].Table.Rows.Count != 2)
+    throw new InvalidOperationException($"ArangoDB view search was wrong: {string.Join(", ", stemmed.Hits.Select(h => $"{h.Label}={h.Score}"))} / {string.Join(", ", aliased.Hits.Select(h => h.Label))} / {string.Join(",", tokens)}");
+if (targets.Vectors.Count > 0)
+{
+    var near = await searching.SearchVector(targets.Vectors.Single(), "[0, 1, 0]", 3, cancellation.Token);
+    if (targets.Vectors.Single() is not { Collection: "cargo", Field: "embedding", Metric: "cosine", Dimensions: 3 } ||
+        near is not { Kind: "Vector", Measure: "cosine similarity", LowerIsCloser: false } || !near.Hits.Select(h => h.Label).SequenceEqual(["cargo/east", "cargo/northeast", "cargo/north"]) ||
+        near.Hits.Any(h => h.Fields.Any(f => f.Name == "embedding")) || Math.Abs(near.Hits[0].Score - 1) > 1e-3)
+        throw new InvalidOperationException($"ArangoDB vector search was wrong: {string.Join(", ", near.Hits.Select(h => $"{h.Label}={h.Score}"))}");
+    try { await searching.SearchVector(targets.Vectors.Single(), "[1, 0]", 3, cancellation.Token); throw new InvalidOperationException("A 2-number vector searched a 3-dimensional index."); }
+    catch (ArgumentException error) when (error.Message.Contains("3 numbers")) { }
+    Console.WriteLine("ArangoDB vector search passed.");
+}
+else if (targets.VectorNote != ArangoSearch.VectorFlag) throw new InvalidOperationException("ArangoDB without vector indexes wasn't explained.");
+if (ArangoSearch.Access("d", "a.b") != "d.`a`.`b`" || ArangoSearch.Metric("l2") != ("APPROX_NEAR_L2", true, "L2 distance"))
+    throw new InvalidOperationException("ArangoDB search helpers were wrong.");
+try { ArangoSearch.Access("d", "a`b"); throw new InvalidOperationException("A backtick in a field name was accepted."); }
+catch (ArgumentException) { }
+Console.WriteLine("ArangoDB search passed.");
+

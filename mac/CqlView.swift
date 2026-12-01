@@ -174,6 +174,10 @@ struct CqlView: View {
                               title: selection ?? sessionName ?? productName, type: headerBadge,
                               meta: activeSource.isEmpty ? nil : "\(result.rows.rows.count) rows · page \(page + 1)") {
                 EngineServerButton(title: "Cassandra and ScyllaDB", load: { [session] in try await Task.detached { try session.serverStatus() }.value })
+                SearchButton(title: "Show this keyspace's indexes and vector columns, and find the nearest rows", subtitle: "Indexes and vector columns",
+                             help: "Secondary and storage-attached indexes, vector columns, and nearest neighbours with ANN OF on Cassandra 5",
+                             pickerLabel: "Vector column", prompt: "[0.1, 0.2, 0.3]",
+                             load: { [session] target, text in try await Task.detached { try session.search(target: target, text: text) }.value })
                 if let table = tables.first(where: { $0.name == selection }) {
                     InsightButton(label: "Data model", systemImage: "square.stack.3d.down.right",
                                   help: "The partition key, the clustering order, and the queries this table can answer",

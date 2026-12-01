@@ -141,4 +141,35 @@ Require(price.Present == 4 && price.Types["double"] == 2 && price.Types["string"
     MongoSchema.FilterFor(price) == """{ "price": { "$type": "string" } }""" &&
     mixed.Fields.Single(field => field.Path == "tags.name").Types.Count == 2 &&
     MongoSchema.Report("mixed", mixed, 4).Sections[1].Table.Rows.Count == 2, "MongoDB mixed-type analysis failed.");
-Console.WriteLine("MongoDB collection access, typed BSON, filtering, aggregation, indexes, validation, preview bounds, server status and schema sampling passed.");
+// Search: the fixture server has no mongot, so the view says what search needs instead of failing.
+var noSearch = await session.SearchIndexes("shipments", token.Token);
+Require(noSearch is { Note: MongoSearch.Unavailable, Indexes.Count: 0 } && MongoSearch.Report(noSearch, null, "").FigureCaption.Contains("mongot"),
+    $"A MongoDB server without search was reported wrongly: {noSearch.Note}");
+try { await session.SearchIndexes("shipment_summary", token.Token); throw new InvalidOperationException("A view listed search indexes."); }
+catch (ArgumentException) { }
+// With a search-capable server (MongoDB Atlas local: mongod and mongot), the fixture's cargo collection is searched for real.
+if (Environment.GetEnvironmentVariable("DBCOWBOY_MONGO_SEARCH_URI") is { Length: > 0 } searchUri)
+{
+    using var searching = new MongoWorkspace(searchUri, "cowboy_search");
+    await searching.RefreshCollections(token.Token);
+    var reading = await searching.SearchIndexes("cargo", token.Token);
+    Require(reading.Note.Length == 0 && reading.Indexes.Count == 2 && reading.Indexes.All(i => i.Queryable && i.Status == "READY") &&
+        reading.Indexes[0] is { Name: "cargo_text", Type: "search", Vectors.Count: 0 } &&
+        reading.Indexes[1] is { Name: "cargo_vectors", Type: "vectorSearch", Vectors: [{ Path: "embedding", Dimensions: 3, Similarity: "cosine" }] },
+        $"MongoDB search indexes were read wrongly: {string.Join(" / ", reading.Indexes.Select(i => $"{i.Name}:{i.Type}:{i.Status}"))}");
+    var words = await searching.Search("cargo", reading.Indexes[0], "cold", 10, token.Token);
+    var near = await searching.Search("cargo", reading.Indexes[1], "[0, 1, 0]", 3, token.Token);
+    var nearReport = MongoSearch.Report(reading, near, "");
+    Require(words is { Kind: "Text", Measure: "searchScore" } && words.Hits.Count == 2 && words.Hits.All(h => h.Score > 0 && h.Label is "north" or "northeast") &&
+        near is { Kind: "Vector", LowerIsCloser: false } && near.Hits.Select(h => h.Label).SequenceEqual(["east", "northeast", "north"]) &&
+        near.Hits.All(h => !h.Fields.Any(f => f.Name == "embedding") && h.Fields.Any(f => f.Name == "title")) && near.Hits[0].Score > near.Hits[2].Score &&
+        nearReport.Sections[0].Table.Rows.Count == 3 && nearReport.Sections[1].Table.Rows.Count == 2,
+        $"MongoDB search was wrong: {string.Join(", ", near.Hits.Select(h => $"{h.Label}={h.Score}"))} / {string.Join(", ", words.Hits.Select(h => h.Label))}");
+    foreach (var (index, text) in new[] { (reading.Indexes[1], "[1, 0]"), (reading.Indexes[1], "cold"), (reading.Indexes[0], "[1, 0, 0]") })
+    {
+        try { await searching.Search("cargo", index, text, 3, token.Token); throw new InvalidOperationException($"MongoDB accepted a mismatched search: {index.Name} {text}"); }
+        catch (ArgumentException) { }
+    }
+    Console.WriteLine("MongoDB Atlas Search and Vector Search checks passed.");
+}
+Console.WriteLine("MongoDB collection access, typed BSON, filtering, aggregation, indexes, validation, preview bounds, server status and schema sampling and search passed.");

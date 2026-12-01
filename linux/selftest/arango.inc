@@ -167,7 +167,65 @@ int runArangoCheck() {
                 services.functions[0].name == "COWBOY::DOUBLE" && services.functions[0].deterministic &&
                 services.functions[0].code.find("value * 2") != std::string::npos && ArangoServices::report(services).sections.at(1).table.rows.size() == 1,
                 "ArangoDB services were read wrongly.");
-            std::cout << "ArangoDB collection discovery, documents, typed filters, named graphs, AQL, server status, the graph explorer and services passed.\n";
+            // Search: the cowboy_search database (arango-search.js) with an ArangoSearch view on a custom analyzer, a
+            // search-alias view on an inverted index, and a cosine vector index when the server runs with --vector-index.
+            {
+                std::string searchAddress = address;
+                const auto at = searchAddress.rfind("/cowboy_arango_fixture");
+                require(at != std::string::npos, "The ArangoDB fixture URI doesn't name cowboy_arango_fixture.");
+                searchAddress.replace(at, std::string("/cowboy_arango_fixture").size(), "/cowboy_search");
+                const ArangoWorkspace searching(searchAddress);
+                const auto targets = searching.searchTargets(nullptr);
+                auto described = [](const ArangoSearch::View& view) {
+                    std::vector<std::string> fields;
+                    for (const auto& f : view.fields) fields.push_back(f.path + ":" + f.analyzer);
+                    std::ranges::sort(fields);
+                    return fields;
+                };
+                auto labels = [](const SearchHits::Search& search) {
+                    std::vector<std::string> names;
+                    for (const auto& hit : search.hits) names.push_back(hit.label);
+                    return names;
+                };
+                require(targets.views.size() == 2 && targets.views[0].name == "notes_alias" && targets.views[0].type == "search-alias" &&
+                    targets.views[1].name == "notes_view" && targets.views[1].type == "arangosearch" &&
+                    described(targets.views[1]) == std::vector<std::string>{"body:cargo_words", "title:cargo_words"} &&
+                    described(targets.views[0]) == std::vector<std::string>{"body:text_en", "title:text_en"} &&
+                    std::ranges::any_of(targets.analyzers, [](const auto& a) { return a.name == "cowboy_search::cargo_words" && a.type == "text"; }) &&
+                    std::ranges::any_of(targets.analyzers, [](const auto& a) { return a.name == "text_en"; }),
+                    "ArangoDB search views were read wrongly.");
+                const auto stemmed = searching.searchView(targets.views[1], "parcel shipment", 10, nullptr);
+                auto aliased = labels(searching.searchView(targets.views[0], "customs", 10, nullptr));
+                std::ranges::sort(aliased);
+                const auto split = searching.tokens("text_en", "Parcels Shipped", nullptr);
+                const auto textEn = std::ranges::find(targets.analyzers, std::string("text_en"), &ArangoSearch::Analyzer::name);
+                const auto tokensReport = ArangoSearch::report(targets, nullptr, "", &*textEn, &split);
+                require(stemmed.kind == "Text" && stemmed.measure == "BM25" && stemmed.hits.size() == 3 && stemmed.hits[0].label == "notes/customs" &&
+                    std::ranges::all_of(stemmed.hits, [](const auto& h) { return h.score > 0; }) &&
+                    stemmed.hits[0].score >= stemmed.hits[1].score && stemmed.hits[1].score >= stemmed.hits[2].score &&
+                    std::ranges::any_of(stemmed.hits[0].fields, [](const auto& f) { return f.first == "title" && f.second == "Customs"; }) &&
+                    aliased == std::vector<std::string>{"notes/customs", "notes/harbour"} && split == std::vector<std::string>{"parcel", "ship"} &&
+                    tokensReport.sections.at(0).title == "Tokens" && tokensReport.sections[0].table.rows.size() == 2,
+                    "ArangoDB view search was wrong.");
+                if (!targets.vectors.empty()) {
+                    const auto& index = targets.vectors.front();
+                    const auto near = searching.searchVector(index, "[0, 1, 0]", 3, nullptr);
+                    require(targets.vectors.size() == 1 && index.collection == "cargo" && index.field == "embedding" && index.metric == "cosine" && index.dimensions == 3 &&
+                        near.kind == "Vector" && near.measure == "cosine similarity" && !near.lowerIsCloser &&
+                        labels(near) == std::vector<std::string>{"cargo/east", "cargo/northeast", "cargo/north"} &&
+                        std::ranges::all_of(near.hits, [](const auto& h) { return std::ranges::none_of(h.fields, [](const auto& f) { return f.first == "embedding"; }); }) &&
+                        std::abs(near.hits[0].score - 1) < 1e-3, "ArangoDB vector search was wrong.");
+                    try { (void)searching.searchVector(index, "[1, 0]", 3, nullptr); throw std::logic_error("A 2-number vector searched a 3-dimensional index."); }
+                    catch (const std::invalid_argument& error) { require(std::string_view(error.what()).find("3 numbers") != std::string_view::npos, "The index's dimensions weren't explained."); }
+                    std::cout << "ArangoDB vector search passed.\n";
+                } else require(targets.vectorNote == ArangoSearch::vectorFlag, "ArangoDB without vector indexes wasn't explained.");
+                const auto l2 = ArangoSearch::metric("l2");
+                require(ArangoSearch::access("d", "a.b") == "d.`a`.`b`" && l2.function == "APPROX_NEAR_L2" && l2.lowerIsCloser && l2.measure == "L2 distance",
+                    "ArangoDB search helpers were wrong.");
+                try { (void)ArangoSearch::access("d", "a`b"); throw std::logic_error("A backtick in a field name was accepted."); }
+                catch (const std::invalid_argument&) {}
+            }
+            std::cout << "ArangoDB collection discovery, documents, typed filters, named graphs, AQL, server status, the graph explorer, services and search passed.\n";
             return 0;
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';
