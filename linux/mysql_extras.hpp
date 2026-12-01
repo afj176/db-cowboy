@@ -252,7 +252,7 @@ inline bool histogrammable(bool mariaDb, const std::string& dataType) {
 // The histogram as columns, one per bucket, each as tall as its share of the rows; the lowest value of each bucket is
 // written under it. Its own layout: no other view draws vertical bars.
 inline Figure histogramColumns(const std::vector<Bucket>& buckets, long long rows, double width = 860, double height = 250) {
-    constexpr double left = 52, top = 10, bottom = 46, right = 12;
+    constexpr double left = 52, top = 16, bottom = 30, right = 12;
     Figure figure{width, height, {}};
     const double plotWidth = width - left - right, plotHeight = height - top - bottom;
     double most = 1e-9;
@@ -493,7 +493,7 @@ inline std::string field(const Result& table, size_t row, std::initializer_list<
 // Replication as a picture: the sources this server reads from on the left, this server in the middle, and the
 // replicas reading from it on the right. Copper marks a channel that is stopped or has an error.
 inline Figure topology(const ReplicationReading& reading, double width = 860) {
-    constexpr double boxWidth = 230, boxHeight = 46, gap = 16, top = 8;
+    constexpr double boxWidth = 190, boxHeight = 46, gap = 16, top = 8;
     const std::vector<Channel> none;
     const auto& sources = reading.channels ? *reading.channels : none;
     const size_t replicaCount = reading.replicas ? reading.replicas->rows.size() : 0;
@@ -511,7 +511,7 @@ inline Figure topology(const ReplicationReading& reading, double width = 860) {
         const bool ok = healthy(c);
         const auto lag = c.lag.empty() ? std::string("lag unknown") : c.lag + " s behind";
         figure.marks.push_back({"Line", 20 + boxWidth, y + boxHeight / 2, middle - 20 - boxWidth, selfY - y, ok ? "strong" : "accent", "", "", lag});
-        figure.marks.push_back({"Label", 20 + boxWidth, (y + selfY) / 2 + boxHeight / 2 - 16, middle - 20 - boxWidth, 0, ok ? "muted" : "accent", lag, "", "", 10});
+        figure.marks.push_back({"Text", 26 + boxWidth, y + boxHeight / 2 - 16, middle - 32 - boxWidth, 0, ok ? "muted" : "accent", lag, "", "", 10});
         box(20, y, ok ? "teal" : "accent", c.source.empty() ? "Source" : c.source, (c.name.empty() ? "" : c.name + " · ") + "IO " + c.io + ", SQL " + c.sql,
             c.source + ": IO thread " + c.io + ", SQL thread " + c.sql + ", " + lag + (c.ioError.empty() ? "" : " · " + c.ioError) + (c.sqlError.empty() ? "" : " · " + c.sqlError));
     }
@@ -747,7 +747,8 @@ inline InsightReport activityReport(const ActivityReading& reading) {
         {"Longest running", longest ? ServerFacts::uptime(static_cast<double>(longest->seconds)) + " · connection " + std::to_string(longest->id) + " (" + longest->user + ")"
             : std::string("Nothing but this view")},
         {"Read from", reading.source}});
-    for (const auto* c : shown) if (c->id != reading.self) top.push_back(c);
+    // Server threads (the event scheduler and the like) run for as long as the server has; they'd hide everything else.
+    for (const auto* c : shown) if (c->id != reading.self && !background(*c)) top.push_back(c);
     std::ranges::stable_sort(top, [](const Connection* a, const Connection* b) { return a->seconds > b->seconds; });
     if (top.size() > 12) top.resize(12);
     long long most = 1;
@@ -756,7 +757,7 @@ inline InsightReport activityReport(const ActivityReading& reading) {
     for (const auto* c : top) {
         const auto time = ServerFacts::uptime(static_cast<double>(c->seconds));
         bars.push_back({std::to_string(c->id) + " · " + c->user, {{static_cast<double>(std::max(0LL, c->seconds)) / static_cast<double>(most),
-            sleeping(*c) ? "muted" : background(*c) ? "soft" : c->seconds >= 60 ? "accent" : Figures::series(0),
+            sleeping(*c) ? "muted" : c->seconds >= 60 ? "accent" : Figures::series(0),
             c->command + " for " + time + (c->state.empty() ? "" : " · " + c->state) + (c->statement.empty() ? "" : " · " + shortText(c->statement, 160))}},
             time + " · " + (c->state.empty() ? c->command : c->state), std::to_string(c->id)});
     }
@@ -778,7 +779,7 @@ inline InsightReport activityReport(const ActivityReading& reading) {
     for (const auto& [user, g] : ordered)
         Figures::addRow(users, {user, n(g.count), n(g.running), n(g.sleeping), ServerFacts::uptime(static_cast<double>(g.longest))});
     result.caption = top.empty() ? (reading.hideSleeping ? "Nothing else is running; sleeping connections are hidden." : "No other connection is open.")
-        : "The connections in their current command longest, besides this one. Green is running a statement, copper has run for a minute or more, grey is sleeping (idle) and light green is a server thread.";
+        : "The connections in their current command longest, besides this one and the server's own threads. Green is running a statement, copper has run for a minute or more and grey is sleeping (idle).";
     if (!top.empty()) result.figure = Figures::bars(bars, 860, 170, 220);
     std::string note = reading.note;
     if (reading.hideSleeping) note += (note.empty() ? "" : " ") + std::string("Sleeping (idle) connections are hidden.");

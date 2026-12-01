@@ -185,7 +185,7 @@ internal static partial class MySqlExtras
     /// </summary>
     public static Figure HistogramColumns(IReadOnlyList<Bucket> buckets, long rows, double width = 860, double height = 250)
     {
-        const double left = 52, top = 10, bottom = 46, right = 12;
+        const double left = 52, top = 16, bottom = 30, right = 12;
         var marks = new List<FigureMark>();
         double plotWidth = width - left - right, plotHeight = height - top - bottom;
         var most = Math.Max(1e-9, buckets.Count == 0 ? 1 : buckets.Max(b => b.Share));
@@ -419,7 +419,7 @@ internal static partial class MySqlExtras
     /// </summary>
     public static Figure Topology(ReplicationReading reading, double width = 860)
     {
-        const double boxWidth = 230, boxHeight = 46, gap = 16, top = 8;
+        const double boxWidth = 190, boxHeight = 46, gap = 16, top = 8;
         var marks = new List<FigureMark>();
         var sources = reading.Channels ?? [];
         var replicas = reading.Replicas?.Rows.Cast<DataRow>().ToList() ?? [];
@@ -440,7 +440,7 @@ internal static partial class MySqlExtras
             var healthy = Healthy(c);
             var lag = c.Lag.Length == 0 ? "lag unknown" : $"{c.Lag} s behind";
             marks.Add(new("Line", 20 + boxWidth, y + boxHeight / 2, middle - 20 - boxWidth, selfY + boxHeight / 2 - (y + boxHeight / 2), healthy ? "strong" : "accent", Tip: lag));
-            marks.Add(new("Label", 20 + boxWidth, (y + selfY) / 2 + boxHeight / 2 - 16, middle - 20 - boxWidth, 0, healthy ? "muted" : "accent", lag, Size: 10));
+            marks.Add(new("Text", 26 + boxWidth, y + boxHeight / 2 - 16, middle - 32 - boxWidth, 0, healthy ? "muted" : "accent", lag, Size: 10));
             Box(20, y, healthy ? "teal" : "accent", c.Source.Length > 0 ? c.Source : "Source", (c.Name.Length > 0 ? c.Name + " · " : "") + $"IO {c.Io}, SQL {c.Sql}",
                 $"{c.Source}: IO thread {c.Io}, SQL thread {c.Sql}, {lag}" + (c.IoError.Length > 0 ? " · " + c.IoError : "") + (c.SqlError.Length > 0 ? " · " + c.SqlError : ""));
         }
@@ -654,10 +654,11 @@ internal static partial class MySqlExtras
             ("Server threads", N(reading.Connections.Count(c => Background(c) && !Sleeping(c)))),
             ("Longest running", longest is null ? "Nothing but this view" : $"{ServerFacts.Uptime(longest.Seconds)} · connection {longest.Id} ({longest.User})"),
             ("Read from", reading.Source));
-        var top = shown.Where(c => c.Id != reading.Self).OrderByDescending(c => c.Seconds).Take(12).ToList();
+        // Server threads (the event scheduler and the like) run for as long as the server has; they'd hide everything else.
+        var top = shown.Where(c => c.Id != reading.Self && !Background(c)).OrderByDescending(c => c.Seconds).Take(12).ToList();
         var most = Math.Max(1, top.Count == 0 ? 1 : top.Max(c => c.Seconds));
         var bars = top.Select(c => new Figures.BarRow($"{c.Id} · {c.User}",
-            [new((double)Math.Max(c.Seconds, 0) / most, Sleeping(c) ? "muted" : Background(c) ? "soft" : c.Seconds >= 60 ? "accent" : Figures.Series(0),
+            [new((double)Math.Max(c.Seconds, 0) / most, Sleeping(c) ? "muted" : c.Seconds >= 60 ? "accent" : Figures.Series(0),
                 $"{c.Command} for {ServerFacts.Uptime(c.Seconds)}" + (c.State.Length > 0 ? $" · {c.State}" : "") + (c.Statement.Length > 0 ? $" · {Short(c.Statement, 160)}" : ""))],
             $"{ServerFacts.Uptime(c.Seconds)} · {(c.State.Length > 0 ? c.State : c.Command)}", c.Id.ToString(CultureInfo.InvariantCulture))).ToList();
         var table = ServerFacts.Table("Connection", "User", "Host", "Database", "Command", "Time", "State", "Statement", "Connection type");
@@ -667,7 +668,7 @@ internal static partial class MySqlExtras
         foreach (var group in reading.Connections.GroupBy(c => c.User.Length > 0 ? c.User : "(server)").OrderByDescending(g => g.Count()).ThenBy(g => g.Key, StringComparer.Ordinal))
             users.Rows.Add(group.Key, N(group.Count()), N(group.Count(c => !Sleeping(c) && !Background(c))), N(group.Count(Sleeping)), ServerFacts.Uptime(group.Max(c => c.Seconds)));
         var caption = top.Count == 0 ? (reading.HideSleeping ? "Nothing else is running; sleeping connections are hidden." : "No other connection is open.")
-            : "The connections in their current command longest, besides this one. Green is running a statement, copper has run for a minute or more, grey is sleeping (idle) and light green is a server thread.";
+            : "The connections in their current command longest, besides this one and the server's own threads. Green is running a statement, copper has run for a minute or more and grey is sleeping (idle).";
         return new InsightReport(facts, top.Count == 0 ? null : Figures.Bars(bars, 860, 170, 220), caption,
         [
             new("Connections", string.Join(" ", new[] { reading.Note, reading.HideSleeping ? "Sleeping (idle) connections are hidden." : "" }.Where(n => n.Length > 0)), table),

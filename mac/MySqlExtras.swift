@@ -202,7 +202,7 @@ enum MySqlExtras {
     /// The histogram as columns, one per bucket, each as tall as its share of the rows; the lowest value of each bucket
     /// is written under it. Its own layout: no other view draws vertical bars.
     static func histogramColumns(_ buckets: [Bucket], rows: Int64, width: Double = 860, height: Double = 250) -> Figure {
-        let left = 52.0, top = 10.0, bottom = 46.0, right = 12.0
+        let left = 52.0, top = 16.0, bottom = 30.0, right = 12.0
         var marks: [FigureMark] = []
         let plotWidth = width - left - right, plotHeight = height - top - bottom
         let most = buckets.isEmpty ? 1 : Swift.max(1e-9, buckets.map(\.share).max() ?? 1)
@@ -442,7 +442,7 @@ enum MySqlExtras {
     /// Replication as a picture: the sources this server reads from on the left, this server in the middle, and the
     /// replicas reading from it on the right. Copper marks a channel that is stopped or has an error.
     static func topology(_ reading: ReplicationReading, width: Double = 860) -> Figure {
-        let boxWidth = 230.0, boxHeight = 46.0, gap = 16.0, top = 8.0
+        let boxWidth = 190.0, boxHeight = 46.0, gap = 16.0, top = 8.0
         let sources = reading.channels ?? []
         let replicaCount = reading.replicas?.rows.count ?? 0
         let rows = Double(Swift.max(1, Swift.max(sources.count, replicaCount)))
@@ -459,7 +459,7 @@ enum MySqlExtras {
             let ok = healthy(c)
             let lag = c.lag.isEmpty ? "lag unknown" : "\(c.lag) s behind"
             marks.append(FigureMark(kind: "Line", x: 20 + boxWidth, y: y + boxHeight / 2, w: middle - 20 - boxWidth, h: selfY - y, role: ok ? "strong" : "accent", tip: lag))
-            marks.append(FigureMark(kind: "Label", x: 20 + boxWidth, y: (y + selfY) / 2 + boxHeight / 2 - 16, w: middle - 20 - boxWidth, h: 0,
+            marks.append(FigureMark(kind: "Text", x: 26 + boxWidth, y: y + boxHeight / 2 - 16, w: middle - 32 - boxWidth, h: 0,
                                     role: ok ? "muted" : "accent", text: lag, size: 10))
             var tip = "\(c.source): IO thread \(c.io), SQL thread \(c.sql), \(lag)"
             if !c.ioError.isEmpty { tip += " · " + c.ioError }
@@ -686,13 +686,14 @@ enum MySqlExtras {
             ("Sleeping", n(reading.connections.filter(sleeping).count)),
             ("Server threads", n(reading.connections.filter { background($0) && !sleeping($0) }.count)),
             ("Longest running", longestText), ("Read from", reading.source)])
-        var top = shown.filter { $0.id != reading.selfId }
+        // Server threads (the event scheduler and the like) run for as long as the server has; they'd hide everything else.
+        var top = shown.filter { $0.id != reading.selfId && !background($0) }
         top.sort { $0.seconds > $1.seconds }
         top = Array(top.prefix(12))
         let most = Swift.max(1, top.map(\.seconds).max() ?? 1)
         let bars = top.map { c -> Figures.BarRow in
             let time = ServerFacts.uptime(Double(c.seconds))
-            let role = sleeping(c) ? "muted" : background(c) ? "soft" : c.seconds >= 60 ? "accent" : Figures.series(0)
+            let role = sleeping(c) ? "muted" : c.seconds >= 60 ? "accent" : Figures.series(0)
             var tip = "\(c.command) for \(time)"
             if !c.state.isEmpty { tip += " · \(c.state)" }
             if !c.statement.isEmpty { tip += " · " + shortText(c.statement, 160) }
@@ -711,7 +712,7 @@ enum MySqlExtras {
             addRow(&users, [user, n(list.count), n(busy), n(list.filter(sleeping).count), ServerFacts.uptime(Double(list.map(\.seconds).max() ?? 0))])
         }
         let caption = top.isEmpty ? (reading.hideSleeping ? "Nothing else is running; sleeping connections are hidden." : "No other connection is open.")
-            : "The connections in their current command longest, besides this one. Green is running a statement, copper has run for a minute or more, grey is sleeping (idle) and light green is a server thread."
+            : "The connections in their current command longest, besides this one and the server's own threads. Green is running a statement, copper has run for a minute or more and grey is sleeping (idle)."
         let note = [reading.note, reading.hideSleeping ? "Sleeping (idle) connections are hidden." : ""].filter { !$0.isEmpty }.joined(separator: " ")
         return InsightReport(facts: facts, figure: top.isEmpty ? nil : Figures.bars(bars, width: 860, labelWidth: 170, rightWidth: 220), caption: caption, sections: [
             InsightSection(title: "Connections", note: note, table: table),
