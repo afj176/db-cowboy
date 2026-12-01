@@ -47,5 +47,17 @@ const manifests = db._create("manifests", {
 });
 manifests.insert([{ _key: "m1", code: "M1", weight: 4.5, tags: ["cold"] }, { _key: "m2", code: "M2", weight: 0 }]);
 require("@arangodb/aql/queries").properties({ slowQueryThreshold: 1 });
+// ArangoDB fills in index memory, selectivity and the inverted index's size in the background; wait until the
+// figures the checks read are there, so the checks don't race them.
+for (let attempt = 0; ; attempt++) {
+  const listed = arango.GET("/_db/cowboy_extras/_api/index?collection=parcels&withStats=true").indexes;
+  const byName = Object.fromEntries(listed.map(index => [index.name, index]));
+  const memory = index => index && index.figures ? (index.figures.memory || 0) + (index.figures.indexSize || 0) : 0;
+  const ready = memory(byName.primary) > 0 && memory(byName.note_search) > 0 &&
+    byName.by_state_created && byName.by_state_created.selectivityEstimate > 0;
+  if (ready) break;
+  if (attempt > 120) throw new Error("ArangoDB didn't report the parcels index figures: " + JSON.stringify(listed.map(i => [i.name, i.figures, i.selectivityEstimate])));
+  require("internal").sleep(0.5);
+}
 db._useDatabase("_system");
 users.grantDatabase("cowboy_reader", "cowboy_extras", "ro");
