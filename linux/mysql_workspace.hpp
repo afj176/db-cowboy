@@ -9,6 +9,7 @@
 #include "system_ca.hpp"
 
 #include "database.hpp"
+#include "engine_changes.hpp"
 
 #include <gio/gio.h>
 #include <mysql.h>
@@ -75,7 +76,10 @@ private:
         }
 
     public:
-        Connection(const MySqlWorkspace& workspace, GCancellable* cancellation) : cancellation(cancellation) {
+        // A browsing connection runs in a read-only transaction. A write connection (write = true) is only ever opened
+        // to apply a reviewed batch: found-rows semantics, so an UPDATE that sets a value it already has still counts
+        // as one row; byte-exact comparisons; short lock waits; and one transaction for the batch.
+        Connection(const MySqlWorkspace& workspace, GCancellable* cancellation, bool write = false) : cancellation(cancellation) {
             checkpoint();
             if (!handle) throw std::runtime_error("Could not initialize the MySQL connection.");
             const unsigned connectTimeout = 8, ioTimeout = 10, protocol = MYSQL_PROTOCOL_TCP, disabled = 0;
@@ -93,10 +97,71 @@ private:
                 (workspace.tls && systemCABundle() && mysql_options(handle.get(), MYSQL_OPT_SSL_CA, systemCABundle()) != 0))
                 throw std::runtime_error("Could not configure the MySQL connection.");
             if (!mysql_real_connect(handle.get(), workspace.host.c_str(), workspace.user.c_str(), workspace.password.c_str(),
-                workspace.database.c_str(), workspace.port, nullptr, 0))
+                workspace.database.c_str(), workspace.port, nullptr, write ? CLIENT_FOUND_ROWS : 0))
                 throw std::runtime_error("Could not connect. Check the database, credentials, TLS and permissions.");
             execute("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED");
-            execute("START TRANSACTION READ ONLY");
+            if (!write) {
+                execute("START TRANSACTION READ ONLY");
+                return;
+            }
+            execute("SET NAMES utf8mb4 COLLATE utf8mb4_bin");
+            execute("SET SESSION innodb_lock_wait_timeout = 5");
+            // MariaDB can stop a statement that runs too long; MySQL's max_execution_time covers only SELECT.
+            if (std::string_view(mysql_get_server_info(handle.get())).find("MariaDB") != std::string_view::npos)
+                execute("SET SESSION max_statement_time = 30");
+            execute("START TRANSACTION");
+        }
+
+        // Ends a write transaction that failed, whether or not the operation was stopped.
+        void rollback() const noexcept {
+            static constexpr std::string_view statement = "ROLLBACK";
+            mysql_real_query(handle.get(), statement.data(), statement.size());
+        }
+
+        // One prepared statement with string parameters (nullopt binds SQL NULL); returns the rows it matched.
+        long long run(const std::string& sql, const std::vector<std::optional<std::string>>& parameters) const {
+            checkpoint();
+            std::unique_ptr<MYSQL_STMT, decltype(&mysql_stmt_close)> statement(mysql_stmt_init(handle.get()), mysql_stmt_close);
+            if (!statement) throw std::runtime_error("Could not prepare a MySQL statement.");
+            if (mysql_stmt_prepare(statement.get(), sql.data(), sql.size()) != 0)
+                throw StatementError(mysql_stmt_errno(statement.get()), mysql_stmt_error(statement.get()));
+            using NullFlag = std::remove_pointer_t<decltype(MYSQL_BIND::is_null)>;
+            std::vector<MYSQL_BIND> binds(parameters.size());
+            std::vector<unsigned long> lengths(parameters.size());
+            std::unique_ptr<NullFlag[]> nulls(new NullFlag[parameters.size() + 1]{});
+            for (size_t i = 0; i < parameters.size(); ++i) {
+                auto& bind = binds[i];
+                bind.buffer_type = MYSQL_TYPE_STRING;
+                nulls[i] = !parameters[i];
+                if (parameters[i]) {
+                    bind.buffer = const_cast<char*>(parameters[i]->data());
+                    bind.buffer_length = lengths[i] = static_cast<unsigned long>(parameters[i]->size());
+                }
+                bind.length = &lengths[i];
+                bind.is_null = &nulls[i];
+            }
+            if (!binds.empty() && mysql_stmt_bind_param(statement.get(), binds.data()))
+                throw StatementError(mysql_stmt_errno(statement.get()), mysql_stmt_error(statement.get()));
+            if (mysql_stmt_execute(statement.get()) != 0)
+                throw StatementError(mysql_stmt_errno(statement.get()), mysql_stmt_error(statement.get()));
+            return static_cast<long long>(mysql_stmt_affected_rows(statement.get()));
+        }
+
+        // Rows exactly as the server sends them, without the grid's limits: for originals that must compare equal.
+        std::vector<std::vector<std::optional<std::string>>> exact(const std::string& sql, size_t limit) const {
+            execute(sql);
+            std::unique_ptr<MYSQL_RES, decltype(&mysql_free_result)> response(mysql_store_result(handle.get()), mysql_free_result);
+            if (!response) throw std::runtime_error(mysql_error(handle.get()));
+            std::vector<std::vector<std::optional<std::string>>> output;
+            const auto count = mysql_num_fields(response.get());
+            while (auto row = mysql_fetch_row(response.get())) {
+                if (output.size() == limit) break;
+                const auto lengths = mysql_fetch_lengths(response.get());
+                auto& values = output.emplace_back();
+                for (unsigned column = 0; column < count; ++column)
+                    values.push_back(row[column] ? std::optional(std::string(row[column], lengths[column])) : std::nullopt);
+            }
+            return output;
         }
 
         void execute(const std::string& sql) const {
@@ -113,14 +178,15 @@ private:
             return "'" + escaped + "'";
         }
 
-        Result rows(const std::string& sql, size_t limit, size_t textLimit = 4000) const {
+        // hidden: the last columns are a row's key for staged edits; they go to the row's snapshot, not the grid.
+        Result rows(const std::string& sql, size_t limit, size_t textLimit = 4000, size_t hidden = 0) const {
             execute(sql);
             std::unique_ptr<MYSQL_RES, decltype(&mysql_free_result)> response(mysql_use_result(handle.get()), mysql_free_result);
             if (!response) throw std::runtime_error(mysql_error(handle.get()));
             Result output;
             const auto count = mysql_num_fields(response.get());
             const auto fields = mysql_fetch_fields(response.get());
-            for (unsigned int column = 0; column < count; ++column) output.columns.emplace_back(fields[column].name);
+            for (unsigned int column = 0; column + hidden < count; ++column) output.columns.emplace_back(fields[column].name);
             while (auto row = mysql_fetch_row(response.get())) {
                 checkpoint();
                 if (output.rows.size() == limit) { output.truncated = true; return output; }
@@ -154,6 +220,14 @@ private:
                         std::unique_ptr<char, decltype(&g_free)> valid(g_utf8_make_valid(text.data(), text.size()), g_free);
                         values.push_back(std::string(valid.get()) + (visible < length ? "…" : ""));
                     }
+                }
+                if (hidden > 0 && hidden <= count) {
+                    std::vector<EngineChanges::Cell> key;
+                    for (auto column = count - static_cast<unsigned>(hidden); column < count; ++column)
+                        key.push_back(row[column] ? EngineChanges::Cell::text(std::string(row[column], lengths[column])) : EngineChanges::Cell::null());
+                    output.snapshots.push_back(EngineChanges::Cell::encode(key));
+                    values.resize(count - hidden);
+                    nulls.resize(count - hidden);
                 }
                 output.rows.push_back(std::move(values));
                 output.nullColumns.push_back(std::move(nulls));
@@ -258,9 +332,16 @@ public:
             connection.literal(database) + " AND table_name = " + connection.literal(relation.name) +
             " AND index_name = 'PRIMARY' ORDER BY seq_in_index", 100);
         std::string order;
-        for (const auto& key : keys.rows) order += (order.empty() ? " ORDER BY " : ", ") + identifier(key[0]);
-        return connection.rows("SELECT * FROM " + identifier(database) + "." + identifier(relation.name) + order +
-            " LIMIT 101 OFFSET " + std::to_string(static_cast<uint64_t>(page) * pageSize), pageSize);
+        for (const auto& key : keys.rows) order += std::string(order.empty() ? " ORDER BY " : ", ") + "t." + identifier(key[0]);
+        // Each row carries its key in the exact form staged edits re-read it by (README, MySQL row edits).
+        EngineChanges::Table table;
+        try { table = describe(connection, relation.name); }
+        catch (const std::runtime_error&) {}  // rows without keys: the table stays browsable, edits say why
+        std::string extra;
+        if (table.keyed())
+            for (const auto& name : table.key) extra += ", " + exactForm(*table.column(name), "t.");
+        return connection.rows("SELECT t.*" + extra + " FROM " + identifier(database) + "." + identifier(relation.name) + " AS t" + order +
+            " LIMIT 101 OFFSET " + std::to_string(static_cast<uint64_t>(page) * pageSize), pageSize, 4000, table.keyed() ? table.key.size() : 0);
     }
 
     static void validate(std::string_view text, std::string_view mode) {
@@ -995,6 +1076,209 @@ public:
             connections.push_back({std::stoll(row[0]), row[1], row[2], row[3], row[4],
                 static_cast<long long>(ServerFacts::number(row[5]).value_or(0)), row[6], row[7], row[8]});
         return {source, note, connections};
+    }
+
+    // ---- Reviewed row edits (README, MySQL and MariaDB row edits). Browsing stays in the read-only transaction; only
+    // apply() opens a write connection, and only for one batch.
+
+    // A column in the form its original value is captured and compared in: the server's text form, or hex for binary
+    // columns, so floats, dates, JSON and bytes compare equal to what was read.
+    static std::string exactForm(const EngineChanges::Column& column, const std::string& prefix = "") {
+        const auto name = prefix + identifier(column.name);
+        return column.binary ? "HEX(" + name + ")" : "CAST(" + name + " AS CHAR)";
+    }
+
+    static bool binaryType(std::string type) {
+        for (auto& ch : type) ch = static_cast<char>(g_ascii_tolower(ch));
+        static const std::set<std::string> binary{"binary", "varbinary", "tinyblob", "blob", "mediumblob", "longblob", "bit",
+            "geometry", "point", "linestring", "polygon", "multipoint", "multilinestring", "multipolygon", "geometrycollection", "geomcollection"};
+        return binary.contains(type);
+    }
+
+    // What can be staged on a table, and why not: base tables in a transactional engine; updates and deletes need the
+    // PRIMARY KEY, or a UNIQUE key on NOT NULL columns when there is none.
+    EngineChanges::Table describe(const Connection& connection, const std::string& name) const {
+        EngineChanges::Table table;
+        table.name = name;
+        const auto where = " WHERE TABLE_SCHEMA = " + connection.literal(database) + " AND TABLE_NAME = " + connection.literal(name);
+        const auto kind = connection.rows("SELECT TABLE_TYPE, COALESCE(ENGINE, ''), COALESCE(CREATE_OPTIONS, ''), COALESCE(ROW_FORMAT, '') "
+            "FROM information_schema.TABLES" + where, 1);
+        if (kind.rows.empty()) throw std::runtime_error(name + " is no longer in " + database + ". Refresh the schema.");
+        const auto& type = kind.rows[0][0];
+        auto engine = kind.rows[0][1], options = kind.rows[0][2], format = kind.rows[0][3];
+        std::string upper = engine, lowerOptions = options;
+        for (auto& ch : upper) ch = static_cast<char>(g_ascii_toupper(ch));
+        for (auto& ch : lowerOptions) ch = static_cast<char>(g_ascii_tolower(ch));
+        if (type == "VIEW" || type == "SYSTEM VIEW") table.readOnly = EngineChanges::viewReason();
+        else if (type != "BASE TABLE" && type != "SYSTEM VERSIONED")
+            table.readOnly = "Only base tables can be edited here; " + name + " is a " + type + ".";
+        else if (!(upper == "INNODB" || upper == "ROCKSDB" ||
+                   (upper == "ARIA" && lowerOptions.find("transactional=0") == std::string::npos && (format.empty() || format == "Page"))))
+            table.readOnly = EngineChanges::engineReason(engine.empty() ? "unknown" : engine);
+        const auto columns = connection.rows("SELECT COLUMN_NAME, COLUMN_TYPE, DATA_TYPE, IS_NULLABLE, COLUMN_DEFAULT IS NOT NULL, EXTRA "
+            "FROM information_schema.COLUMNS" + where + " ORDER BY ORDINAL_POSITION", 4096);
+        for (const auto& row : columns.rows) {
+            std::string extra = row[5];
+            for (auto& ch : extra) ch = static_cast<char>(g_ascii_tolower(ch));
+            EngineChanges::Column column;
+            column.name = row[0];
+            column.type = row[1];
+            column.binary = binaryType(row[2]);
+            column.nullable = row[3] == "YES";
+            column.autoIncrement = extra.find("auto_increment") != std::string::npos;
+            column.generated = extra.find("virtual generated") != std::string::npos || extra.find("stored generated") != std::string::npos ||
+                extra.find("persistent generated") != std::string::npos || extra.find("row start") != std::string::npos ||
+                extra.find("row end") != std::string::npos;
+            column.hasDefault = row[4] == "1" || column.nullable || column.autoIncrement;
+            table.columns.push_back(std::move(column));
+        }
+        if (table.columns.empty()) throw std::runtime_error("This account can't see the columns of " + name + ".");
+        const auto indexes = connection.rows("SELECT INDEX_NAME, COALESCE(COLUMN_NAME, ''), NON_UNIQUE, SUB_PART IS NOT NULL "
+            "FROM information_schema.STATISTICS" + where + " ORDER BY INDEX_NAME <> 'PRIMARY', INDEX_NAME, SEQ_IN_INDEX", 4096);
+        std::vector<std::pair<std::string, std::vector<std::string>>> candidates;
+        std::set<std::string> unusable;
+        for (const auto& row : indexes.rows) {
+            const auto column = table.column(row[1]);
+            if (row[2] != "0" || row[3] != "0" || !column || column->nullable) unusable.insert(row[0]);
+            if (candidates.empty() || candidates.back().first != row[0]) candidates.push_back({row[0], {}});
+            candidates.back().second.push_back(row[1]);
+        }
+        for (const auto& [index, names] : candidates) {
+            if (unusable.contains(index)) continue;
+            table.key = names;
+            std::string list;
+            for (const auto& key : names) list += (list.empty() ? "" : ", ") + key;
+            table.keyDescription = index == "PRIMARY" ? "PRIMARY KEY (" + list + ")" : "UNIQUE NOT NULL key " + index + " (" + list + ")";
+            break;
+        }
+        for (auto& column : table.columns) column.key = std::ranges::find(table.key, column.name) != table.key.end();
+        if (table.key.empty()) table.noKey = "Updates and deletes need a PRIMARY KEY or a UNIQUE key on NOT NULL columns; this table has neither, so only inserts can be staged.";
+        return table;
+    }
+
+    EngineChanges::Table describe(const std::string& name, GCancellable* cancel) const {
+        Connection connection(*this, cancel);
+        return describe(connection, name);
+    }
+
+    // Re-reads one row by its key in the exact form, for the change staged on it (the original the apply compares with).
+    EngineChanges::Change capture(const std::string& name, EngineChanges::Kind kind, const std::vector<EngineChanges::Cell>& key,
+                                  GCancellable* cancel) const {
+        Connection connection(*this, cancel);
+        const auto table = describe(connection, name);
+        if (!table.keyed()) throw std::runtime_error(table.readOnly.empty() ? table.noKey : table.readOnly);
+        if (key.size() != table.key.size()) throw std::runtime_error("The table's key changed since the rows were read. Refresh the table.");
+        std::string select, where;
+        for (const auto& column : table.columns) select += (select.empty() ? "" : ", ") + exactForm(column);
+        for (size_t i = 0; i < key.size(); ++i) {
+            const auto& column = *table.column(table.key[i]);
+            if (key[i].type == EngineChanges::Cell::Type::null) throw std::runtime_error("The row's key is NULL, so the row can't be found again.");
+            where += (where.empty() ? "" : " AND ") + identifier(column.name) + " = " +
+                (column.binary ? "UNHEX(" + connection.literal(key[i].bytes) + ")" : connection.literal(key[i].bytes));
+        }
+        const auto rows = connection.exact("SELECT " + select + " FROM " + identifier(database) + "." + identifier(name) + " WHERE " + where + " LIMIT 2", 2);
+        if (rows.size() != 1) throw std::runtime_error("That row is no longer in " + name + ". Refresh the table.");
+        EngineChanges::Change change;
+        change.kind = kind;
+        change.table = name;
+        for (size_t i = 0; i < key.size(); ++i) change.key.emplace_back(table.key[i], key[i]);
+        for (size_t i = 0; i < table.columns.size(); ++i)
+            change.original.emplace_back(table.columns[i].name, rows[0][i] ? EngineChanges::Cell::text(*rows[0][i]) : EngineChanges::Cell::null());
+        return change;
+    }
+
+    struct Prepared { std::string sql; std::vector<std::optional<std::string>> parameters; };
+
+    // The statement a staged change runs: a key match plus every other column equal to its original, null-safely and in
+    // the exact form; inserts and assignments bind the typed text and let the server cast it.
+    Prepared prepare(const EngineChanges::Table& table, const EngineChanges::Change& change) const {
+        using EngineChanges::Kind;
+        if (!table.readOnly.empty()) throw std::runtime_error(table.readOnly);
+        const auto target = identifier(database) + "." + identifier(table.name);
+        Prepared prepared;
+        std::string assignments, names, placeholders;
+        for (const auto& value : change.values) {
+            const auto column = table.column(value.column);
+            if (!column) throw std::runtime_error(value.column + " is no longer a column of " + table.name + ". Discard the change and stage it again.");
+            if (column->generated) throw std::runtime_error(value.column + " is a generated column and can't be assigned.");
+            if (change.kind == Kind::update && column->key) throw std::runtime_error(value.column + " is part of the key and isn't edited here.");
+            if (!value.value && !column->nullable) throw std::runtime_error(value.column + " is required and can't be NULL.");
+            auto bound = value.value;
+            if (column->binary && bound) {
+                auto trimmed = *bound;
+                if (trimmed.starts_with("0x") || trimmed.starts_with("0X")) trimmed.erase(0, 2);
+                if (!EngineChanges::Cell::unhex(trimmed)) throw std::runtime_error("Enter " + value.column + " as hex digits, such as 00FF10.");
+                bound = trimmed;
+            }
+            const auto slot = column->binary ? std::string("UNHEX(?)") : std::string("?");
+            if (change.kind == Kind::insert) {
+                names += (names.empty() ? "" : ", ") + identifier(value.column);
+                placeholders += (placeholders.empty() ? "" : ", ") + slot;
+            } else assignments += (assignments.empty() ? "" : ", ") + identifier(value.column) + " = " + slot;
+            prepared.parameters.push_back(std::move(bound));
+        }
+        if (change.kind == Kind::insert) {
+            prepared.sql = "INSERT INTO " + target + " (" + names + ") VALUES (" + placeholders + ")";
+            return prepared;
+        }
+        if (!table.keyed()) throw std::runtime_error(table.noKey);
+        if (change.kind == Kind::update && change.values.empty()) throw std::runtime_error("There are no changed column values to stage.");
+        if (change.key.size() != table.key.size() || change.original.size() != table.columns.size())
+            throw std::runtime_error(table.name + " changed since the row was staged. Discard the change and stage it again.");
+        std::string where;
+        for (size_t i = 0; i < table.key.size(); ++i) {
+            const auto& column = *table.column(table.key[i]);
+            if (change.key[i].first != column.name) throw std::runtime_error(table.name + "'s key changed since the row was staged. Discard the change and stage it again.");
+            where += (where.empty() ? "" : " AND ") + identifier(column.name) + (column.binary ? " = UNHEX(?)" : " = ?");
+            prepared.parameters.push_back(change.key[i].second.bytes);
+        }
+        for (const auto& column : table.columns) {
+            if (column.key) continue;
+            const auto original = change.originalValue(column.name);
+            if (!original) throw std::runtime_error(table.name + " changed since the row was staged. Discard the change and stage it again.");
+            where += " AND " + exactForm(column) + " <=> ?";
+            prepared.parameters.push_back(original->type == EngineChanges::Cell::Type::null ? std::nullopt : std::optional(original->bytes));
+        }
+        prepared.sql = change.kind == Kind::update ? "UPDATE " + target + " SET " + assignments + " WHERE " + where
+                                                   : "DELETE FROM " + target + " WHERE " + where;
+        return prepared;
+    }
+
+    // The statements as the review shows them, with each parameter's value.
+    std::vector<EngineChanges::Statement> statements(const EngineChanges::Table& table, const EngineChanges::Change& change) const {
+        const auto prepared = prepare(table, change);
+        EngineChanges::Statement statement{prepared.sql, {}};
+        for (const auto& parameter : prepared.parameters)
+            statement.parameters.push_back(parameter ? EngineChanges::Cell::text(*parameter).parameter() : "NULL");
+        return {statement};
+    }
+
+    // Applies a reviewed batch on a separate write connection, in one transaction: each statement must match exactly one
+    // row, or the whole batch is rolled back.
+    void apply(const std::vector<EngineChanges::Change>& batch, GCancellable* cancel) const {
+        if (batch.empty()) return;
+        if (batch.size() > EngineChanges::batchLimit) throw std::runtime_error("A batch holds at most 1,000 changes.");
+        Connection connection(*this, cancel, true);
+        std::map<std::string, EngineChanges::Table> tables;
+        try {
+            for (const auto& change : batch) {
+                auto known = tables.find(change.table);
+                if (known == tables.end()) known = tables.emplace(change.table, describe(connection, change.table)).first;
+                const auto prepared = prepare(known->second, change);
+                long long matched = 0;
+                try { matched = connection.run(prepared.sql, prepared.parameters); }
+                catch (const StatementError& error) {
+                    if (denied(error) || error.code == 1370 || error.code == 1045) throw EngineChanges::denied(change.table, error.what());
+                    throw std::runtime_error(std::string(EngineChanges::kindName(change.kind)) + " on " + change.table + " failed: " + error.what() +
+                        " The entire batch was rolled back.");
+                }
+                if (matched != 1) throw EngineChanges::conflict(change, matched);
+            }
+            connection.execute("COMMIT");
+        } catch (...) {
+            connection.rollback();
+            throw;
+        }
     }
 
     Result query(const std::string& sql, bool plan, GCancellable* cancel) const {

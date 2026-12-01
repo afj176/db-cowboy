@@ -3,6 +3,7 @@
 #include "engine_uri.hpp"
 
 #include "database.hpp"
+#include "engine_changes.hpp"
 #include "sqlite_space.hpp"
 #include "sqlite_capabilities.hpp"
 #include "sqlite_search.hpp"
@@ -17,6 +18,7 @@
 #include <filesystem>
 #include <set>
 #include <sys/stat.h>
+#include <unistd.h>
 
 class SqliteWorkspace {
 public:
@@ -52,16 +54,26 @@ private:
         GCancellable* cancellation;
         gint64 deadline = g_get_monotonic_time() + 12 * G_TIME_SPAN_SECOND;
 
-        Connection(const SqliteWorkspace& workspace, GCancellable* cancellation) : cancellation(cancellation) {
+        // Read-only, as every browse is. write = true opens the same file read-write for one reviewed batch only
+        // (README, SQLite row edits): never created, extensions never loadable, and only after the file is confirmed to
+        // be the one the workspace opened.
+        Connection(const SqliteWorkspace& workspace, GCancellable* cancellation, bool write = false) : cancellation(cancellation) {
             workspace.requireOriginalFile();
             sqlite3* handle = nullptr;
-            const auto status = sqlite3_open_v2(workspace.path.c_str(), &handle, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nullptr);
+            const auto status = sqlite3_open_v2(workspace.path.c_str(), &handle,
+                (write ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY) | SQLITE_OPEN_NOMUTEX, nullptr);
             db.reset(handle);
             check(status);
             workspace.requireOriginalFile();
-            sqlite3_busy_timeout(db.get(), 4'000);
+            sqlite3_db_config(db.get(), SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 0, nullptr);
+            sqlite3_busy_timeout(db.get(), write ? 5'000 : 4'000);
             sqlite3_limit(db.get(), SQLITE_LIMIT_LENGTH, 16 * 1024 * 1024);
-            check(sqlite3_exec(db.get(), "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON", nullptr, nullptr, nullptr));
+            if (write) {
+                if (sqlite3_db_readonly(db.get(), "main") != 0)
+                    throw std::runtime_error("SQLite opened this file read-only, so the batch can't be applied. Nothing was written.");
+                deadline = g_get_monotonic_time() + 60 * G_TIME_SPAN_SECOND;
+                check(sqlite3_exec(db.get(), "PRAGMA trusted_schema=OFF", nullptr, nullptr, nullptr));
+            } else check(sqlite3_exec(db.get(), "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON", nullptr, nullptr, nullptr));
             sqlite3_progress_handler(db.get(), 2000, +[](void* context) -> int {
                 auto scope = static_cast<Connection*>(context);
                 return (scope->cancellation && g_cancellable_is_cancelled(scope->cancellation)) ||
@@ -83,10 +95,11 @@ private:
             return stmt;
         }
 
-        Result rows(const Statement& statement, size_t max, int textLimit = 800) const {
+        // hidden: the last columns are a row's key for staged edits; they go to the row's snapshot, typed, not the grid.
+        Result rows(const Statement& statement, size_t max, int textLimit = 800, int hidden = 0) const {
             if (!statement) throw std::invalid_argument("Enter one SQLite SELECT statement.");
             Result result;
-            const auto count = sqlite3_column_count(statement.get());
+            const auto count = sqlite3_column_count(statement.get()) - hidden;
             for (int i = 0; i < count; ++i) result.columns.emplace_back(sqlite3_column_name(statement.get(), i));
             int status;
             while ((status = sqlite3_step(statement.get())) == SQLITE_ROW) {
@@ -120,6 +133,11 @@ private:
                     row.emplace_back(valid.get());
                     if (limit < length) row.back() += "…";
                 }
+                if (hidden > 0) {
+                    std::vector<EngineChanges::Cell> key;
+                    for (int i = count; i < count + hidden; ++i) key.push_back(cell(statement.get(), i));
+                    result.snapshots.push_back(EngineChanges::Cell::encode(key));
+                }
                 result.rows.push_back(std::move(row));
                 result.nullColumns.push_back(std::move(nulls));
             }
@@ -127,6 +145,39 @@ private:
             return result;
         }
     };
+
+    // A value with its storage class, exactly: reals to 17 digits, text and blobs as their bytes.
+    static EngineChanges::Cell cell(sqlite3_stmt* statement, int column) {
+        using Type = EngineChanges::Cell::Type;
+        switch (sqlite3_column_type(statement, column)) {
+            case SQLITE_INTEGER: return {Type::integer, std::to_string(sqlite3_column_int64(statement, column))};
+            case SQLITE_FLOAT: {
+                char text[G_ASCII_DTOSTR_BUF_SIZE];
+                g_ascii_formatd(text, sizeof text, "%.17g", sqlite3_column_double(statement, column));
+                return {Type::real, text};
+            }
+            case SQLITE_TEXT: {
+                const auto value = reinterpret_cast<const char*>(sqlite3_column_text(statement, column));
+                return {Type::text, std::string(value ? value : "", static_cast<size_t>(sqlite3_column_bytes(statement, column)))};
+            }
+            case SQLITE_BLOB: {
+                const auto value = static_cast<const char*>(sqlite3_column_blob(statement, column));
+                return {Type::blob, std::string(value ? value : "", static_cast<size_t>(sqlite3_column_bytes(statement, column)))};
+            }
+            default: return {};
+        }
+    }
+
+    static int bind(sqlite3_stmt* statement, int index, const EngineChanges::Cell& value) {
+        using Type = EngineChanges::Cell::Type;
+        switch (value.type) {
+            case Type::integer: return sqlite3_bind_int64(statement, index, g_ascii_strtoll(value.bytes.c_str(), nullptr, 10));
+            case Type::real: return sqlite3_bind_double(statement, index, g_ascii_strtod(value.bytes.c_str(), nullptr));
+            case Type::text: return sqlite3_bind_text(statement, index, value.bytes.data(), static_cast<int>(value.bytes.size()), SQLITE_TRANSIENT);
+            case Type::blob: return sqlite3_bind_blob(statement, index, value.bytes.data(), static_cast<int>(value.bytes.size()), SQLITE_TRANSIENT);
+            default: return sqlite3_bind_null(statement, index);
+        }
+    }
 
     static std::string identifier(std::string_view name) {
         std::string quoted = "\"";
@@ -148,6 +199,7 @@ public:
     }
 
     std::string name() const { return path.filename().string(); }
+    std::string file() const { return path.string(); }
 
     // Saved connections store the file path; SQLite files carry no password.
     static SplitAddress splitPassword(const std::string& file) {
@@ -588,6 +640,209 @@ public:
         return reading;
     }
 
+    // ---- Reviewed row edits (README, SQLite row edits). The workspace's connections stay read-only; apply() opens the
+    // file read-write for one batch and closes it.
+
+    // What can be staged on a table, and why not: ordinary tables only; updates and deletes find a row by its rowid, or
+    // by the PRIMARY KEY of a WITHOUT ROWID table.
+    static EngineChanges::Table describe(const Connection& connection, const std::string& name) {
+        EngineChanges::Table table;
+        table.name = name;
+        auto lookup = connection.prepare("SELECT type, coalesce(sql, '') FROM main.sqlite_schema WHERE name = ?1 AND type IN ('table', 'view')");
+        sqlite3_bind_text(lookup.get(), 1, name.c_str(), static_cast<int>(name.size()), SQLITE_TRANSIENT);
+        const auto found = connection.rows(lookup, 1, std::numeric_limits<int>::max());
+        if (found.rows.empty()) throw std::runtime_error(name + " is no longer in this file. Refresh the schema.");
+        const auto& type = found.rows[0][0];
+        const auto& sql = found.rows[0][1];
+        if (type == "view") table.readOnly = EngineChanges::viewReason();
+        else if (g_ascii_strncasecmp(sql.c_str(), "CREATE VIRTUAL", 14) == 0) table.readOnly = EngineChanges::virtualReason();
+        else {
+            sqlite3_stmt* raw = nullptr;
+            const auto list = "PRAGMA main.table_list(" + identifier(name) + ")";
+            if (sqlite3_prepare_v2(connection.db.get(), list.c_str(), -1, &raw, nullptr) == SQLITE_OK && raw) {
+                Statement statement(raw, sqlite3_finalize);
+                const auto kinds = connection.rows(statement, 10, std::numeric_limits<int>::max());
+                for (const auto& row : kinds.rows)
+                    if (row.size() > 2 && row[0] == "main" && row[2] == "shadow")
+                        table.readOnly = "Shadow tables belong to a virtual table and are read-only here.";
+            } else sqlite3_finalize(raw);
+        }
+        const auto withoutRowid = type == "table" && SqliteTraits::options(sql).second;
+        const auto info = connection.rows(connection.prepare("PRAGMA main.table_xinfo(" + identifier(name) + ")"), 4000, std::numeric_limits<int>::max());
+        std::map<int, std::string> primary;
+        for (size_t i = 0; i < info.rows.size(); ++i) {
+            const auto& row = info.rows[i];
+            if (row[6] == "1") continue;  // a virtual table's hidden column
+            EngineChanges::Column column;
+            column.name = row[1];
+            column.type = row[2].empty() ? "ANY" : row[2];
+            column.generated = row[6] == "2" || row[6] == "3";
+            column.nullable = row[3] == "0";
+            if (row[5] != "0") primary.emplace(std::stoi(row[5]), row[1]);
+            column.hasDefault = !info.isNull(i, 4) || column.nullable;
+            table.columns.push_back(std::move(column));
+        }
+        if (table.columns.empty()) throw std::runtime_error(name + " has no columns this workspace can read.");
+        const auto lower = [](std::string text) { for (auto& ch : text) ch = static_cast<char>(g_ascii_tolower(ch)); return text; };
+        if (withoutRowid) {
+            std::string list;
+            for (const auto& [position, key] : primary) {
+                table.key.push_back(key);
+                list += (list.empty() ? "" : ", ") + key;
+            }
+            table.keyDescription = "PRIMARY KEY (" + list + ")";
+            for (auto& column : table.columns) {
+                column.key = std::ranges::find(table.key, column.name) != table.key.end();
+                if (column.key) column.nullable = false;
+            }
+        } else if (type == "table") {
+            // An INTEGER PRIMARY KEY is the rowid: assigned automatically when an insert leaves it out.
+            if (primary.size() == 1)
+                for (auto& column : table.columns)
+                    if (column.name == primary.begin()->second && lower(column.type) == "integer") column.autoIncrement = column.hasDefault = true;
+            for (const char* candidate : {"rowid", "_rowid_", "oid"}) {
+                if (std::ranges::any_of(table.columns, [&](const auto& column) { return lower(column.name) == candidate; })) continue;
+                table.key = {candidate};
+                table.rowid = true;
+                table.keyDescription = "rowid";
+                break;
+            }
+        }
+        if (table.key.empty() && table.readOnly.empty())
+            table.noKey = "Updates and deletes find a row by its rowid, but this table's columns hide all three rowid names, so only inserts can be staged.";
+        return table;
+    }
+
+    EngineChanges::Table describe(const std::string& name, GCancellable* cancel) const {
+        Connection connection(*this, cancel);
+        return describe(connection, name);
+    }
+
+    // Re-reads one row by its key, every value typed, for the change staged on it (the original the apply compares with).
+    EngineChanges::Change capture(const std::string& name, EngineChanges::Kind kind, const std::vector<EngineChanges::Cell>& key,
+                                  GCancellable* cancel) const {
+        Connection connection(*this, cancel);
+        const auto table = describe(connection, name);
+        if (!table.keyed()) throw std::runtime_error(table.readOnly.empty() ? table.noKey : table.readOnly);
+        if (key.size() != table.key.size()) throw std::runtime_error("The table's key changed since the rows were read. Refresh the table.");
+        std::string select, where;
+        for (const auto& column : table.columns) select += (select.empty() ? "" : ", ") + identifier(column.name);
+        for (size_t i = 0; i < key.size(); ++i)
+            where += (where.empty() ? "" : " AND ") + identifier(table.key[i]) + " = ?" + std::to_string(i + 1);
+        auto statement = connection.prepare("SELECT " + select + " FROM main." + identifier(name) + " WHERE " + where + " LIMIT 2");
+        for (size_t i = 0; i < key.size(); ++i) connection.check(bind(statement.get(), static_cast<int>(i + 1), key[i]));
+        auto status = sqlite3_step(statement.get());
+        if (status == SQLITE_DONE) throw std::runtime_error("That row is no longer in " + name + ". Refresh the table.");
+        if (status != SQLITE_ROW) connection.check(status);
+        EngineChanges::Change change;
+        change.kind = kind;
+        change.table = name;
+        for (size_t i = 0; i < key.size(); ++i) change.key.emplace_back(table.key[i], key[i]);
+        for (size_t i = 0; i < table.columns.size(); ++i) change.original.emplace_back(table.columns[i].name, cell(statement.get(), static_cast<int>(i)));
+        status = sqlite3_step(statement.get());
+        if (status == SQLITE_ROW) throw std::runtime_error("More than one row in " + name + " has that key. Refresh the table.");
+        if (status != SQLITE_DONE) connection.check(status);
+        return change;
+    }
+
+    struct Prepared { std::string sql; std::vector<EngineChanges::Cell> parameters; };
+
+    // The statement a staged change runs: the key, then each original column IS its original typed value. Assigned
+    // values are bound as text so the column's affinity applies; NULL stays NULL.
+    static Prepared prepare(const EngineChanges::Table& table, const EngineChanges::Change& change) {
+        using EngineChanges::Kind;
+        using EngineChanges::Cell;
+        if (!table.readOnly.empty()) throw std::runtime_error(table.readOnly);
+        const auto target = "main." + identifier(table.name);
+        Prepared prepared;
+        std::string assignments, names, placeholders;
+        for (const auto& value : change.values) {
+            const auto column = table.column(value.column);
+            if (!column) throw std::runtime_error(value.column + " is no longer a column of " + table.name + ". Discard the change and stage it again.");
+            if (column->generated) throw std::runtime_error(value.column + " is a generated column and can't be assigned.");
+            if (change.kind == Kind::update && column->key) throw std::runtime_error(value.column + " is part of the key and isn't edited here.");
+            if (!value.value && !column->nullable) throw std::runtime_error(value.column + " is required and can't be NULL.");
+            if (change.kind == Kind::insert) {
+                names += (names.empty() ? "" : ", ") + identifier(value.column);
+                placeholders += std::string(placeholders.empty() ? "" : ", ") + "?";
+            } else assignments += (assignments.empty() ? "" : ", ") + identifier(value.column) + " = ?";
+            prepared.parameters.push_back(value.value ? Cell::text(*value.value) : Cell::null());
+        }
+        if (change.kind == Kind::insert) {
+            prepared.sql = names.empty() ? "INSERT INTO " + target + " DEFAULT VALUES"
+                                         : "INSERT INTO " + target + " (" + names + ") VALUES (" + placeholders + ")";
+            return prepared;
+        }
+        if (!table.keyed()) throw std::runtime_error(table.noKey);
+        if (change.kind == Kind::update && change.values.empty()) throw std::runtime_error("There are no changed column values to stage.");
+        if (change.key.size() != table.key.size() || change.original.size() != table.columns.size())
+            throw std::runtime_error(table.name + " changed since the row was staged. Discard the change and stage it again.");
+        std::string where;
+        for (size_t i = 0; i < table.key.size(); ++i) {
+            if (change.key[i].first != table.key[i]) throw std::runtime_error(table.name + "'s key changed since the row was staged. Discard the change and stage it again.");
+            where += (where.empty() ? "" : " AND ") + identifier(table.key[i]) + " = ?";
+            prepared.parameters.push_back(change.key[i].second);
+        }
+        for (const auto& column : table.columns) {
+            if (column.key) continue;
+            const auto original = change.originalValue(column.name);
+            if (!original) throw std::runtime_error(table.name + " changed since the row was staged. Discard the change and stage it again.");
+            where += " AND " + identifier(column.name) + " IS ?";
+            prepared.parameters.push_back(*original);
+        }
+        prepared.sql = change.kind == Kind::update ? "UPDATE " + target + " SET " + assignments + " WHERE " + where
+                                                   : "DELETE FROM " + target + " WHERE " + where;
+        return prepared;
+    }
+
+    static std::vector<EngineChanges::Statement> statements(const EngineChanges::Table& table, const EngineChanges::Change& change) {
+        const auto prepared = prepare(table, change);
+        EngineChanges::Statement statement{prepared.sql, {}};
+        for (const auto& parameter : prepared.parameters) statement.parameters.push_back(parameter.parameter());
+        return {statement};
+    }
+
+    // Applies a reviewed batch: the same file opened read-write, BEGIN IMMEDIATE, each statement changing exactly one row,
+    // COMMIT, close. Any failure rolls the whole batch back.
+    void apply(const std::vector<EngineChanges::Change>& batch, GCancellable* cancel) const {
+        if (batch.empty()) return;
+        if (batch.size() > EngineChanges::batchLimit) throw std::runtime_error("A batch holds at most 1,000 changes.");
+        requireOriginalFile();
+        if (::access(path.c_str(), W_OK) != 0)
+            throw std::runtime_error("The SQLite file isn't writable, so the batch can't be applied. Nothing was written.");
+        if (::access(path.parent_path().c_str(), W_OK) != 0)
+            throw std::runtime_error("The folder holding the SQLite file isn't writable, and SQLite needs it for its journal, so the batch can't be applied. Nothing was written.");
+        Connection connection(*this, cancel, true);
+        const auto db = connection.db.get();
+        const auto begun = sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr);
+        if (begun == SQLITE_READONLY) throw std::runtime_error("SQLite opened this file read-only, so the batch can't be applied. Nothing was written.");
+        if (begun == SQLITE_BUSY) throw std::runtime_error("Another program is writing to this SQLite file. Try again in a moment; nothing was written.");
+        connection.check(begun);
+        try {
+            std::map<std::string, EngineChanges::Table> tables;
+            for (const auto& change : batch) {
+                auto known = tables.find(change.table);
+                if (known == tables.end()) known = tables.emplace(change.table, describe(connection, change.table)).first;
+                const auto prepared = prepare(known->second, change);
+                auto statement = connection.prepare(prepared.sql);
+                for (size_t i = 0; i < prepared.parameters.size(); ++i)
+                    connection.check(bind(statement.get(), static_cast<int>(i + 1), prepared.parameters[i]));
+                const auto status = sqlite3_step(statement.get());
+                if (status != SQLITE_DONE) {
+                    if (status == SQLITE_INTERRUPT) throw std::runtime_error("The apply was stopped; the entire batch was rolled back.");
+                    if (status == SQLITE_READONLY) throw std::runtime_error("SQLite opened this file read-only, so the batch can't be applied. Nothing was written.");
+                    throw std::runtime_error(std::string(EngineChanges::kindName(change.kind)) + " on " + change.table + " failed: " +
+                        sqlite3_errmsg(db) + ". The entire batch was rolled back.");
+                }
+                if (const auto changed = sqlite3_changes(db); changed != 1) throw EngineChanges::conflict(change, changed);
+            }
+            connection.check(sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr));
+        } catch (...) {
+            sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+            throw;
+        }
+    }
+
     Overview discover(GCancellable* cancel) const {
         Connection connection(*this, cancel);
         const auto catalog = connection.rows(connection.prepare(
@@ -660,11 +915,19 @@ public:
         Connection connection(*this, cancel);
         const auto schema = columns(connection, relation);
         std::map<int, std::string> keys;
-        for (const auto& row : schema.rows) if (row[5] != "0") keys.emplace(std::stoi(row[5]), identifier(row[1]));
+        for (const auto& row : schema.rows) if (row[5] != "0") keys.emplace(std::stoi(row[5]), "t." + identifier(row[1]));
         std::string order;
         for (const auto& [position, key] : keys) order += (position == keys.begin()->first ? " ORDER BY " : ", ") + key;
         const auto tail = " LIMIT " + std::to_string(pageSize + 1) + " OFFSET " + std::to_string(uint64_t{page} * pageSize);
-        return connection.rows(connection.prepare("SELECT * FROM main." + identifier(relation.name) + order + tail), pageSize);
+        // Each row carries its rowid, or its WITHOUT ROWID primary key, typed, for staged edits (README, SQLite row edits).
+        EngineChanges::Table table;
+        try { table = describe(connection, relation.name); }
+        catch (const std::runtime_error&) {}
+        std::string extra;
+        if (table.keyed())
+            for (const auto& key : table.key) extra += ", t." + identifier(key);
+        return connection.rows(connection.prepare("SELECT t.*" + extra + " FROM main." + identifier(relation.name) + " AS t" + order + tail),
+            pageSize, 800, table.keyed() ? static_cast<int>(table.key.size()) : 0);
     }
 
     Result query(const std::string& text, bool plan, GCancellable* cancel) const {

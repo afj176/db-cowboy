@@ -13,6 +13,7 @@
 #include "mysql_workspace.hpp"
 #include "mysql_extras_view.hpp"
 #include "relational_grid.hpp"
+#include "engine_changes_view.hpp"
 
 #include <functional>
 
@@ -36,6 +37,9 @@ class MySqlView : public EnginePage {
     std::vector<MySqlWorkspace::VersionPair> historyPairs;
     unsigned page = 0;
     bool paging = false, updating = false;
+    // Reviewed row edits (README, MySQL and MariaDB row edits): off until turned on for the open table.
+    std::unique_ptr<StagedRowEdits> edits;
+    std::string engineName = "MySQL";
 
     static GtkWidget* label(const char* value) {
         auto widget = gtk_label_new(value);
@@ -95,6 +99,29 @@ class MySqlView : public EnginePage {
         for (auto button : {copy, exportCsv, exportJson}) gtk_widget_set_sensitive(button, idle && !result.columns.empty());
         gtk_widget_set_sensitive(chart, idle && !result.rows.empty());
         gtk_widget_set_visible(cancel, !idle);
+        if (edits) edits->refresh();
+    }
+
+    // The engine for staged row edits, bound to the session open now.
+    std::optional<StagedRowEdits::Engine> editEngine() const {
+        if (!session) return std::nullopt;
+        StagedRowEdits::Engine engine;
+        engine.name = engineName;
+        engine.castNote = "Values are cast and validated by " + engineName + "; binary columns take hex digits.";
+        engine.describe = [current = session](const std::string& name, GCancellable* cancel) { return current->describe(name, cancel); };
+        engine.capture = [current = session](const std::string& name, EngineChanges::Kind kind, const std::vector<EngineChanges::Cell>& key,
+                                             GCancellable* cancel) { return current->capture(name, kind, key, cancel); };
+        engine.statements = [current = session](const EngineChanges::Table& table, const EngineChanges::Change& change) {
+            return current->statements(table, change);
+        };
+        engine.apply = [current = session](const std::vector<EngineChanges::Change>& batch, GCancellable* cancel) { current->apply(batch, cancel); };
+        return engine;
+    }
+
+    bool productionConnection() const {
+        if (!saved || !connectionLibrary() || saved->activeConnection().empty()) return false;
+        const auto item = connectionLibrary()->find(saved->activeConnection());
+        return item && item->production;
     }
 
     void work(const char* caption, std::function<void(GCancellable*)> background, std::function<void()> show) {
@@ -202,6 +229,8 @@ class MySqlView : public EnginePage {
             data->overview = data->workspace->discover(cancel);
         }, [this, data, endpoint] {
             session = std::move(data->workspace);
+            engineName = data->overview.engine;
+            if (edits) edits->connectionChanged();
             gtk_editable_set_text(GTK_EDITABLE(address), "");
             gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), "", 0);
             gtk_list_box_unselect_all(GTK_LIST_BOX(list));
@@ -212,20 +241,20 @@ class MySqlView : public EnginePage {
         });
     }
 
-    void browse(unsigned target, bool structure) {
+    void browse(unsigned target, bool structure, std::string message = {}) {
         if (!session || selection() < 0) return;
         auto data = std::make_shared<Result>();
         auto relation = relations.at(selection());
         work(structure ? "Reading column definitions…" : "Reading table rows…",
             [current = session, relation, target, structure, data](GCancellable* cancel) {
                 *data = structure ? current->structure(relation, cancel) : current->browse(relation, target, cancel);
-            }, [this, data, relation, structure, target] {
+            }, [this, data, relation, structure, target, message] {
                 page = target;
                 paging = !structure;
                 showResult(std::move(*data), structure ? relation.name + " · Columns" :
                     relation.name + " · Page " + std::to_string(page + 1));
-                set(notice, std::to_string(result.rows.size()) + (structure ? " columns" : " rows") +
-                    (result.truncated ? " · Preview limited" : ""));
+                set(notice, message.empty() ? std::to_string(result.rows.size()) + (structure ? " columns" : " rows") +
+                    (result.truncated ? " · Preview limited" : "") : message);
             });
     }
 
@@ -479,6 +508,7 @@ public:
         gtk_widget_add_css_class(connect, "suggested-action");
         disconnect = button(connection, "Disconnect", G_CALLBACK(+[](MySqlView* view) {
             view->session.reset();
+            if (view->edits) view->edits->connectionChanged();
             gtk_editable_set_text(GTK_EDITABLE(view->address), "");
             gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(view->editor)), "", 0);
             if (view->queries) view->queries->connect("");
@@ -646,6 +676,31 @@ public:
         gtk_widget_add_css_class(chart, "tool");
         for (auto tool : {previous, next, copy, exportCsv, exportJson}) gtk_widget_add_css_class(tool, "tool");
         gtk_box_append(GTK_BOX(desk), paging);
+        StagedRowEdits::Host editHost;
+        editHost.window = window;
+        editHost.work = [this](const char* caption, std::function<void(GCancellable*)> background, std::function<void()> done) {
+            work(caption, std::move(background), std::move(done));
+        };
+        editHost.idle = [this] { return !operation && session != nullptr; };
+        editHost.say = [this](const std::string& message) { set(notice, message); };
+        editHost.engine = [this] { return editEngine(); };
+        editHost.connection = [this] { return session ? engineName + " · " + session->identity() : std::string(); };
+        editHost.production = [this] { return productionConnection(); };
+        editHost.showingRows = [this] { return this->paging && selection() >= 0; };
+        editHost.rows = [this]() -> const Result& { return result; };
+        editHost.grid = [this] { return gtk_widget_get_first_child(table); };
+        editHost.reload = [this](const std::string& message) {
+            // After the apply's operation has finished: read the page again, then say what was committed.
+            struct Reload { MySqlView* view; std::string message; };
+            g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, +[](gpointer data) -> gboolean {
+                auto reload = static_cast<Reload*>(data);
+                if (reload->view->operation) return G_SOURCE_CONTINUE;
+                if (reload->view->paging) reload->view->browse(reload->view->page, false, reload->message);
+                return G_SOURCE_REMOVE;
+            }, new Reload{this, message}, +[](gpointer data) { delete static_cast<Reload*>(data); });
+        };
+        edits = std::make_unique<StagedRowEdits>(std::move(editHost));
+        gtk_box_append(GTK_BOX(desk), edits->widget());
         table = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
         gtk_widget_set_vexpand(table, true);
         gtk_box_append(GTK_BOX(table), relationalGrid(result, &gridOptions));
@@ -676,6 +731,9 @@ public:
                 gtk_widget_get_root(GTK_WIDGET(list)) != GTK_ROOT(view->window)) return;
             view->paging = false;
             view->showResult({}, "Results");
+            const auto index = item ? gtk_list_box_row_get_index(item) : -1;
+            view->edits->tableOpened(index >= 0 && static_cast<size_t>(index) < view->relations.size() ?
+                std::optional(view->relations[index].name) : std::nullopt);
             view->controls();
             if (item) view->browse(0, false);
         }), this);
