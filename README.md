@@ -125,9 +125,9 @@ The [Native builds](.github/workflows/build.yml) workflow builds, packages and v
 (`windows`, `mac`, `linux`): parsers, charts, packaging, and each app's window startup. The Windows job checks the
 packaged app's startup against PostgreSQL, MongoDB and SQLite on Windows. The `checks` job runs
 [`dev/checks/run.sh`](dev/checks/run.sh), described below, once per engine on Ubuntu, so every engine is checked on
-every edition's data layer in parallel. The `mac-data` job runs the packaged macOS app's own checks and startup
-against Homebrew servers, one engine per runner; it is the slowest part, so a pull request runs it only with the
-`mac-checks` label, and pushes to `main` and releases always do.
+every edition's data layer in parallel. The `mac` job also runs the packaged macOS app's own checks and startup
+against Homebrew servers; they are the slowest part, so a pull request runs them only with the `mac-checks` label, and
+pushes to `main` and releases always do.
 
 Everything that needs a database also runs locally with [`dev/checks/run.sh`](dev/checks/run.sh). It needs Docker and, for
 the Windows edition, the .NET 10 SDK; run it from Git Bash (or `dev/checks/run.ps1` from PowerShell). It starts
