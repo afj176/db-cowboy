@@ -1,4 +1,157 @@
 // `dbcowboy --check-arango`. Included inside main.cpp's anonymous namespace.
+// Reviewed document edits on cowboy_edits (.github/fixtures/arango-edits.js), run when DBCOWBOY_TEST_EDITS=1. The
+// writer's address is the reader's with cowboy_writer / cowboy-arango-writer and database cowboy_edits. A batch is one
+// stream transaction, so a conflict anywhere writes nothing.
+std::string arangoDocumentEditChecks(const std::string& readerUri) {
+    using DocumentEdits::Kind;
+    using DocumentEdits::Change;
+    const auto require = [](bool condition, const std::string& detail) { if (!condition) throw std::runtime_error("Document edits: " + detail); };
+    // The reader's URI with another account (or the same one) and database.
+    const auto derive = [&](const std::optional<std::pair<std::string, std::string>>& account, const std::string& database) {
+        const auto start = readerUri.find("://") + 3;
+        const auto slash = readerUri.find('/', start);
+        const auto at = readerUri.rfind('@', slash);
+        const auto userinfo = readerUri.substr(start, at - start);
+        const auto host = readerUri.substr(at + 1, slash - at - 1);
+        return readerUri.substr(0, start) + (account ? account->first + ":" + account->second : userinfo) + "@" + host + "/" + database;
+    };
+    const auto writerUri = derive(std::pair<std::string, std::string>{"cowboy_writer", "cowboy-arango-writer"}, "cowboy_edits");
+    const auto raw = std::make_shared<const ArangoWorkspace>(writerUri);
+    // AQL through the writer, for the reset and for someone else's concurrent change.
+    const auto aql = [&](const std::string& query) {
+        std::string body = "{\"query\":";
+        DocumentEdits::escape(body, query.c_str());
+        body += "}";
+        const auto reply = raw->send("_api/cursor", "POST", body, {}, nullptr);
+        if (reply.status < 200 || reply.status >= 300) throw std::runtime_error("Document edits: the writer's AQL failed: " + reply.body);
+        auto parsed = DocumentEdits::parse(reply.body);
+        return DocumentEdits::text(json_object_get_member(json_node_get_object(parsed.get()), "result"));
+    };
+    const auto reset = [&] {
+        for (const auto* name : {"parcels", "depots", "routes"}) aql(std::string("FOR d IN ") + name + " REMOVE d IN " + name);
+        aql(R"(FOR d IN [{"_key":"saddle","label":"Saddle","weight":2.5,"tags":["leather","brown"],"dims":{"w":40,"h":30},"active":true,"note":null},
+            {"_key":"lasso","label":"Lasso","weight":0.1,"tags":[],"dims":{"length":12}},{"_key":"spurs","label":"Spurs"}] INSERT d INTO parcels)");
+        aql(R"(FOR d IN [{"_key":"north","city":"Durango"},{"_key":"south","city":"Boise"}] INSERT d INTO depots)");
+        aql(R"(FOR d IN [{"_key":"saddle-north","_from":"parcels/saddle","_to":"depots/north","miles":12},
+            {"_key":"lasso-south","_from":"parcels/lasso","_to":"depots/south","miles":40}] INSERT d INTO routes)");
+    };
+    const auto refused = [&](const std::function<void()>& action, const std::string& expected, const std::string& what) {
+        try { action(); }
+        catch (const std::invalid_argument& error) {
+            require(std::string_view(error.what()).find(expected) != std::string_view::npos, what + " was refused with the wrong message: " + error.what());
+            return;
+        }
+        throw std::runtime_error("Document edits: " + what + " was not refused.");
+    };
+    const auto fails = [&](const std::function<void()>& apply, const std::string& what) -> DocumentEdits::ApplyError {
+        try { apply(); }
+        catch (const DocumentEdits::ApplyError& error) { return error; }
+        throw std::runtime_error("Document edits: " + what + " was applied.");
+    };
+    const auto lines = [](const Change& change) {
+        std::vector<std::string> out;
+        for (const auto& line : change.diff()) out.push_back(line.text());
+        return out;
+    };
+    const auto join = [](const std::vector<std::string>& parts) { std::string out; for (const auto& p : parts) out += (out.empty() ? "" : " / ") + p; return out; };
+    const auto edit = [&](const ArangoDocumentEdits& editor, const DocumentEdits::Collection& target, const std::string& key,
+                          const std::function<void(JsonObject*)>& change) {
+        const auto snapshot = editor.snapshot(target, Kind::edit, key, nullptr);
+        auto document = DocumentEdits::parse(*snapshot.originalShown);
+        change(json_node_get_object(document.get()));
+        return editor.check(target, snapshot, DocumentEdits::text(document.get(), true));
+    };
+
+    reset();
+    std::vector<std::string> names;
+    for (const auto& entry : raw->collections(nullptr)) names.push_back(entry.name);
+    std::ranges::sort(names);
+    require(names == std::vector<std::string>{"depots", "parcels", "routes"}, "cowboy_edits is not the fixture's database.");
+    ArangoDocumentEdits editor(raw);
+    require(!ArangoDocumentEdits::nonAtomic(nullptr), "ArangoDB batches must be atomic.");
+
+    const auto parcels = editor.inspect("parcels", nullptr), routes = editor.inspect("routes", nullptr), system = editor.inspect("_graphs", nullptr);
+    require(parcels.editable() && !parcels.edge && routes.editable() && routes.edge, "parcels or routes was read wrongly.");
+    require(!system.editable() && system.readOnly.find("system collection") != std::string::npos, "A system collection was not refused: " + system.readOnly);
+
+    // An edit: the diff (without _rev), the request with its If-Match.
+    const auto changed = edit(editor, parcels, "saddle", [](JsonObject* document) {
+        json_object_set_string_member(document, "label", "Saddle II");
+        json_object_set_int_member(json_object_get_object_member(document, "dims"), "w", 41);
+        json_object_remove_member(document, "note");
+        json_object_set_string_member(document, "color", "brown");
+        json_array_add_string_element(json_object_get_array_member(document, "tags"), "worn");
+    });
+    const auto diff = lines(changed);
+    require(diff == std::vector<std::string>{"~ label: \"Saddle\" → \"Saddle II\"", "+ tags[2]: \"worn\"", "~ dims.w: 40 → 41", "− note: null",
+        "+ color: \"brown\""}, "The field diff was wrong: " + join(diff));
+    const auto plan = editor.plan(changed).at(0);
+    require(plan.starts_with("PUT /_db/cowboy_edits/_api/document/parcels/saddle\nIf-Match: \"" + *changed.revision + "\"\n") &&
+        plan.find("\"_rev\"") == std::string::npos && plan.find("\"label\":\"Saddle II\"") != std::string::npos, "The request was not shown exactly: " + plan);
+
+    // Refusals before staging, edges' _from and _to among them.
+    refused([&] {
+        auto moved = *changed.originalShown;
+        moved.replace(moved.find("\"saddle\""), 8, "\"saddle2\"");
+        editor.check(parcels, changed, moved);
+    }, "_key can't change", "Changing the _key");
+    refused([&] { editor.check(parcels, std::nullopt, R"({"_id":"parcels/x"})"); }, "Leave out _id and _rev", "Inserting with an _id");
+    refused([&] { editor.check(parcels, std::nullopt, R"({"_key":"no spaces"})"); }, "_key must be", "An invalid _key");
+    refused([&] { editor.check(parcels, std::nullopt, R"({"_from":"parcels/saddle"})"); }, "only edges have _from and _to", "_from on a document");
+    refused([&] { editor.check(routes, std::nullopt, R"({"_to":"depots/north"})"); }, "An edge needs _from", "An edge without _from");
+    refused([&] { editor.check(routes, std::nullopt, R"({"_from":"saddle","_to":"depots/north"})"); }, "must be a document _id", "A _from without a collection");
+    refused([&] { editor.check(routes, std::nullopt, R"({"_from":"barns/one","_to":"depots/north"})"); }, "isn't a collection of cowboy_edits", "A _from into a missing collection");
+    refused([&] { editor.check(parcels, changed, *changed.originalShown); }, "No changed values", "An unchanged document");
+
+    // A batch: an edit, inserts of a document and an edge, an edge's new _to and a delete, in one transaction.
+    const auto boots = editor.check(parcels, std::nullopt, R"({"_key":"boots","label":"Boots","weight":1.2})");
+    const auto anonymous = editor.check(parcels, std::nullopt, R"({"label":"Unnamed"})");
+    const auto edge = editor.check(routes, std::nullopt, R"({"_key":"boots-north","_from":"parcels/boots","_to":"depots/north","miles":3})");
+    const auto moved = edit(editor, routes, "lasso-south", [](JsonObject* document) { json_object_set_string_member(document, "_to", "depots/north"); });
+    const auto spurs = editor.snapshot(parcels, Kind::remove, "spurs", nullptr);
+    require(editor.plan(boots).at(0).starts_with("POST /_db/cowboy_edits/_api/document/parcels\n") &&
+        editor.plan(spurs).at(0).starts_with("DELETE /_db/cowboy_edits/_api/document/parcels/spurs\nIf-Match: \"" + *spurs.revision + "\""),
+        "The insert or delete request was not shown.");
+    require(lines(moved) == std::vector<std::string>{"~ _to: \"depots/south\" → \"depots/north\""}, "The edge diff was wrong: " + join(lines(moved)));
+    editor.applyAll({changed, boots, anonymous, edge, moved, spurs}, nullptr);
+    const auto stored = aql("RETURN [DOCUMENT('parcels/saddle').label, HAS(DOCUMENT('parcels/saddle'), 'note'), DOCUMENT('parcels/saddle').dims.w, "
+        "DOCUMENT('parcels/boots').weight, DOCUMENT('routes/lasso-south')._to, DOCUMENT('parcels/spurs'), "
+        "LENGTH(FOR p IN parcels FILTER p.label == 'Unnamed' RETURN 1), DOCUMENT('routes/boots-north')._from]");
+    require(stored == R"([["Saddle II",false,41,1.2,"depots/north",null,1,"parcels/boots"]])", "The batch was written wrongly: " + stored);
+
+    // A conflict: someone else changes a staged document; the stream transaction aborts and writes nothing.
+    reset();
+    const auto first = editor.check(parcels, std::nullopt, R"({"_key":"first","label":"First"})");
+    const auto lasso = edit(editor, parcels, "lasso", [](JsonObject* document) { json_object_set_string_member(document, "label", "Riata"); });
+    aql("UPDATE 'lasso' WITH {label: 'Rope'} IN parcels");
+    const auto conflict = fails([&] { editor.applyAll({first, lasso}, nullptr); }, "A batch with a conflict");
+    const std::string message = conflict.what();
+    require(conflict.written == 0 && message.starts_with("Change 2 (Edit · parcels · lasso) conflicted: the document's _rev changed") &&
+        message.ends_with("The transaction was aborted; nothing was written."), "The conflict was unclear: " + message);
+    require(aql("RETURN DOCUMENT('parcels/first')") == "[null]", "The aborted transaction wrote its first change.");
+    const auto deleted = editor.snapshot(parcels, Kind::remove, "spurs", nullptr);
+    aql("REMOVE 'spurs' IN parcels");
+    const auto gone = fails([&] { editor.applyAll({deleted}, nullptr); }, "A delete of a deleted document");
+    require(std::string_view(gone.what()).find("conflicted: the document was deleted since it was staged") != std::string_view::npos,
+        std::string("The deleted document was unclear: ") + gone.what());
+    const auto again = editor.check(parcels, std::nullopt, R"({"_key":"saddle"})");
+    const auto taken = fails([&] { editor.applyAll({again}, nullptr); }, "A duplicate _key");
+    require(std::string_view(taken.what()).find("a document with this _key is already in parcels") != std::string_view::npos,
+        std::string("The duplicate _key was unclear: ") + taken.what());
+
+    // The read-only reader is refused.
+    reset();
+    ArangoDocumentEdits reader(std::make_shared<const ArangoWorkspace>(derive(std::nullopt, "cowboy_edits")));
+    const auto readerEdit = edit(reader, reader.inspect("parcels", nullptr), "spurs",
+        [](JsonObject* document) { json_object_set_string_member(document, "label", "Nope"); });
+    const auto denied = fails([&] { reader.applyAll({readerEdit}, nullptr); }, "The reader's edit");
+    require(std::string_view(denied.what()).starts_with("This account can't write to cowboy_edits.") && denied.written == 0,
+        std::string("The reader's refusal was unclear: ") + denied.what());
+    require(aql("RETURN DOCUMENT('parcels/spurs').label") == R"(["Spurs"])", "The reader wrote.");
+    reset();
+    return "ArangoDB document edits (one stream transaction, reader refused) passed.";
+}
+
 int runArangoCheck() {
         try {
             auto require = [](bool condition, const char* error) { if (!condition) throw std::runtime_error(error); };
@@ -346,6 +499,8 @@ int runArangoCheck() {
             }
             std::cout << "ArangoDB collection discovery, documents, typed filters, named graphs, AQL, server status, the graph explorer, services, search, "
                          "indexes, collection figures, schema rules, running and slow queries and profiles passed.\n";
+            // Reviewed document edits (DBCOWBOY_TEST_EDITS=1) on cowboy_edits, through the writer and the read-only reader.
+            if (g_strcmp0(g_getenv("DBCOWBOY_TEST_EDITS"), "1") == 0) std::cout << arangoDocumentEditChecks(address) << "\n";
             return 0;
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';

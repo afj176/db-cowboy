@@ -64,7 +64,7 @@ private:
     };
     static constexpr size_t responseLimit = 16 * 1024 * 1024;
     static constexpr int pageSize = 50;
-    std::string root, credentials, identity;
+    std::string root, credentials, identity, databaseName;
 
     static Json parse(const std::string& text) {
         std::unique_ptr<JsonParser, decltype(&g_object_unref)> parser(json_parser_new(), g_object_unref);
@@ -253,11 +253,69 @@ public:
         if (port > 0) host += ":" + std::to_string(port);
         root = std::string(scheme) + "://" + host + "/_db/" + quote(std::string(path.substr(1))) + "/";
         identity = host + std::string(path);
+        databaseName = std::string(path.substr(1));
         const char* password = g_uri_get_password(uri.get());
         credentials = std::string(user) + ":" + (password ? password : "");
     }
 
     const std::string& name() const { return identity; }
+    // The database's name, for document edits' messages.
+    const std::string& database() const { return databaseName; }
+    // A path in this database as a request line shows it: /_db/<database>/<path>.
+    std::string requestPath(const std::string& path) const { return "/_db/" + quote(databaseName) + "/" + path; }
+    static std::string escapePath(const std::string& value) { return quote(value); }
+
+    // A request for document edits (arango_document_edits.hpp): the status and body as they come, without throwing
+    // for an error status, with extra headers such as If-Match and x-arango-trx-id.
+    struct Response { long status = 0; std::string body; };
+    Response send(const std::string& path, const char* method, const std::string& body, const std::vector<std::string>& extra,
+                  GCancellable* cancel) const {
+        static const Http http;
+        std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
+        if (!handle) throw std::runtime_error("Could not initialize the ArangoDB connection.");
+        const auto url = root + path;
+        auto headers = curl_slist_append(nullptr, "Accept: application/json");
+        if (!body.empty()) headers = curl_slist_append(headers, "Content-Type: application/json");
+        for (const auto& header : extra) headers = curl_slist_append(headers, header.c_str());
+        std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> cleanHeaders(headers, curl_slist_free_all);
+        Response response;
+        curl_easy_setopt(handle.get(), CURLOPT_URL, url.c_str());
+        curl_easy_setopt(handle.get(), CURLOPT_HTTPAUTH, CURLAUTH_BASIC);
+        curl_easy_setopt(handle.get(), CURLOPT_USERPWD, credentials.c_str());
+        curl_easy_setopt(handle.get(), CURLOPT_PROTOCOLS_STR, "http,https");
+        curl_easy_setopt(handle.get(), CURLOPT_FOLLOWLOCATION, 0L);
+        curl_easy_setopt(handle.get(), CURLOPT_CONNECTTIMEOUT, 6L);
+        curl_easy_setopt(handle.get(), CURLOPT_TIMEOUT, 14L);
+        curl_easy_setopt(handle.get(), CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(handle.get(), CURLOPT_ACCEPT_ENCODING, "");
+        curl_easy_setopt(handle.get(), CURLOPT_HTTPHEADER, headers);
+        curl_easy_setopt(handle.get(), CURLOPT_CUSTOMREQUEST, method);
+        curl_easy_setopt(handle.get(), CURLOPT_WRITEFUNCTION, +[](char* data, size_t size, size_t count, void* context) -> size_t {
+            auto& output = *static_cast<std::string*>(context);
+            if (size != 0 && count > (responseLimit - output.size()) / size) return 0;
+            const auto length = size * count;
+            output.append(data, length);
+            return length;
+        });
+        curl_easy_setopt(handle.get(), CURLOPT_WRITEDATA, &response.body);
+        if (cancel) {
+            curl_easy_setopt(handle.get(), CURLOPT_NOPROGRESS, 0L);
+            curl_easy_setopt(handle.get(), CURLOPT_XFERINFOFUNCTION, +[](void* context, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int {
+                return g_cancellable_is_cancelled(G_CANCELLABLE(context)) ? 1 : 0;
+            });
+            curl_easy_setopt(handle.get(), CURLOPT_XFERINFODATA, cancel);
+        }
+        if (!body.empty()) {
+            curl_easy_setopt(handle.get(), CURLOPT_POSTFIELDS, body.data());
+            curl_easy_setopt(handle.get(), CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(body.size()));
+        }
+        const auto status = curl_easy_perform(handle.get());
+        if (status == CURLE_ABORTED_BY_CALLBACK) throw std::runtime_error("Cancelled.");
+        if (status == CURLE_WRITE_ERROR) throw std::runtime_error("The ArangoDB response exceeded the preview limit.");
+        if (status != CURLE_OK) throw std::runtime_error("Could not contact ArangoDB. Check the endpoint and TLS settings.");
+        curl_easy_getinfo(handle.get(), CURLINFO_RESPONSE_CODE, &response.status);
+        return response;
+    }
 
     // The server's version, license and mode, and the AQL queries running now and recently slow.
     ServerOverview serverStatus(GCancellable* cancel) const {
