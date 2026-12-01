@@ -114,6 +114,28 @@ struct MySqlWorkspace: Sendable {
             }
         }
 
+        /// Runs one staged statement as a prepared statement with its parameters bound, and returns the rows it affected.
+        func execute(_ statement: EngineChanges.Statement) throws -> UInt64 {
+            try Task.checkCancellation()
+            var texts: [String?] = []
+            for parameter in statement.parameters {
+                let text = parameter.editText
+                if let text, text.contains("\0") { throw Failure("A value contains a NUL character, which can't be sent.") }
+                texts.append(text)
+            }
+            let copies: [UnsafeMutablePointer<CChar>?] = texts.map { text in text.map { strdup($0) } }
+            defer { for copy in copies { free(copy) } }
+            let pointers: [UnsafePointer<CChar>?] = copies.map { copy in copy.map { UnsafePointer($0) } }
+            let lengths: [UInt] = texts.map { UInt($0?.utf8.count ?? 0) }
+            var affected: UInt64 = 0
+            let capacity = 1024
+            var message = [CChar](repeating: 0, count: capacity)
+            let code = cowboy_mysql_execute(handle, statement.sql, UInt(statement.sql.utf8.count), UInt32(texts.count),
+                                            pointers, lengths, &affected, &message, capacity)
+            guard code == 0 else { throw Failure(String(cString: message), code: code) }
+            return affected
+        }
+
         func quote(_ value: String) throws -> String {
             var storage = [CChar](repeating: 0, count: 2 * value.utf8.count + 1)
             let count = storage.withUnsafeMutableBufferPointer {
@@ -167,6 +189,20 @@ struct MySqlWorkspace: Sendable {
     }
 
     private func read<T>(_ action: (Connection) throws -> T) throws -> T {
+        try connect(flags: 0) { connection in
+            try connection.statement("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            try connection.statement("START TRANSACTION READ ONLY")
+            return try action(connection)
+        }
+    }
+
+    /// A connection of its own for applying a reviewed batch (README, Row edits), never the read-only browse transaction.
+    /// UPDATE reports the rows it found, so one that sets a column to its current value still counts its row.
+    private func write<T>(_ action: (Connection) throws -> T) throws -> T {
+        try connect(flags: cowboy_mysql_found_rows(), action)
+    }
+
+    private func connect<T>(flags: UInt, _ action: (Connection) throws -> T) throws -> T {
         try Task.checkCancellation()
         guard Driver.initialized, !mysql_thread_init() else { throw Failure("Could not initialize the MySQL worker.") }
         defer { mysql_thread_end() }
@@ -176,12 +212,9 @@ struct MySqlWorkspace: Sendable {
             throw Failure("Could not configure the MySQL connection.")
         }
         guard mysql_real_connect(handle, endpoint.host, endpoint.user, endpoint.password, endpoint.database,
-                                 endpoint.port, nil, 0) != nil
+                                 endpoint.port, nil, flags) != nil
         else { throw Failure("Could not connect. Check the database, credentials, TLS and permissions.") }
-        let connection = Connection(handle: handle)
-        try connection.statement("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
-        try connection.statement("START TRANSACTION READ ONLY")
-        return try action(connection)
+        return try action(Connection(handle: handle))
     }
 
     func discover() throws -> Overview {
@@ -240,9 +273,17 @@ struct MySqlWorkspace: Sendable {
                 SELECT column_name FROM information_schema.statistics WHERE table_schema = \(connection.quote(endpoint.database))
                   AND table_name = \(connection.quote(relation.name)) AND index_name = 'PRIMARY' ORDER BY seq_in_index
                 """, limit: 100)
-            let order = keys.rows.isEmpty ? "" : " ORDER BY " + keys.rows.map { Self.identifier($0[0]) }.joined(separator: ", ")
-            return try connection.read("SELECT * FROM \(Self.identifier(endpoint.database)).\(Self.identifier(relation.name))\(order) " +
-                                       "LIMIT 101 OFFSET \(page * Self.pageSize)", limit: Self.pageSize)
+            let order = keys.rows.isEmpty ? "" : " ORDER BY " + keys.rows.map { "t." + Self.identifier($0[0]) }.joined(separator: ", ")
+            // Each row's edit key in the exact form staging re-reads it by (README, Row edits), split off below.
+            var keyTerms: [String] = []
+            if relation.hasTableMetadata, let table = try? Self.editTable(connection, database: endpoint.database, name: relation.name) {
+                keyTerms = table.key.compactMap { name in table.column(name).map { Self.textForm($0) } }
+            }
+            let extra = keyTerms.isEmpty ? "" : ", " + keyTerms.joined(separator: ", ")
+            var result = try connection.read("SELECT t.*\(extra) FROM \(Self.identifier(endpoint.database)).\(Self.identifier(relation.name)) AS t\(order) " +
+                                             "LIMIT 101 OFFSET \(page * Self.pageSize)", limit: Self.pageSize)
+            if !keyTerms.isEmpty { Self.splitKeys(&result, count: keyTerms.count) }
+            return result
         }
     }
 
@@ -1184,6 +1225,7 @@ struct MySqlWorkspace: Sendable {
             throw Failure("The latest deadlock was not cut from InnoDB status.")
         }
         try checkExtras(uri, engine: engine, maria: maria)
+        if environment["DBCOWBOY_TEST_EDITS"] == "1" { try checkEdits(uri, engine: engine) }
     }
 
     /// Extras (README, MySQL and MariaDB extras): pure checks first, then the cowboy_extras database (mysql-extras.sql,
@@ -1362,6 +1404,425 @@ struct MySqlWorkspace: Sendable {
               !hidden.sections[0].table.rows.contains(where: { $0[4] == "Sleep" }), hidden.sections[0].table.rows.count < shownAll,
               hidden.facts.contains(where: { $0.name == "Sleeping" && $0.value != "0" }) else {
             throw Failure("\(engine) activity was read wrongly: \(activity.source) \(activity.note) \(activity.connections.map { "\($0.id):\($0.user):\($0.command)" })")
+        }
+    }
+}
+
+// MARK: Row edits (README, Row edits)
+
+extension MySqlWorkspace {
+    private static let binaryTypes: Set<String> = [
+        "binary", "varbinary", "tinyblob", "blob", "mediumblob", "longblob", "bit", "geometry", "point", "linestring",
+        "polygon", "multipoint", "multilinestring", "multipolygon", "geometrycollection", "geomcollection"
+    ]
+    private static let generatedMarkers = ["virtual generated", "stored generated", "persistent generated", "row start", "row end"]
+
+    /// A column in the form staging reads and compares it: server text, or hex for binary columns.
+    private static func textForm(_ column: EngineChanges.Column) -> String {
+        let name = "t." + identifier(column.name)
+        return column.binary ? "HEX(\(name))" : "CAST(\(name) AS CHAR)"
+    }
+
+    private static func splitKeys(_ result: inout QueryResult, count: Int) {
+        let width = result.columns.count - count
+        guard width >= 0 else { return }
+        result.columns.removeLast(count)
+        for index in result.rows.indices {
+            result.rowKeys.append(Array(result.rows[index][width...]))
+            result.rows[index].removeLast(count)
+            if result.nullColumns.indices.contains(index) {
+                result.nullColumns[index] = result.nullColumns[index].filter { $0 < width }
+            }
+        }
+    }
+
+    /// The columns, key and editability of a table or view for staged row edits.
+    func editTable(_ relation: Relation) throws -> EngineChanges.Table {
+        try read { connection in try Self.editTable(connection, database: endpoint.database, name: relation.name) }
+    }
+
+    private static func editTable(_ connection: Connection, database: String, name: String) throws -> EngineChanges.Table {
+        let predicate = "WHERE CAST(TABLE_SCHEMA AS BINARY) = CAST(\(try connection.quote(database)) AS BINARY) " +
+            "AND CAST(TABLE_NAME AS BINARY) = CAST(\(try connection.quote(name)) AS BINARY)"
+        let tables = try connection.read("SELECT TABLE_TYPE, coalesce(ENGINE,''), coalesce(CREATE_OPTIONS,'') FROM information_schema.TABLES \(predicate)",
+                                         limit: 1)
+        guard let kind = tables.rows.first else { throw Failure("\(name) is no longer in this database. Refresh the schema.") }
+        let described = try connection.read("""
+            SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, IF(COLUMN_DEFAULT IS NULL, '0', '1'), LOWER(EXTRA), LOWER(DATA_TYPE)
+            FROM information_schema.COLUMNS \(predicate) ORDER BY ORDINAL_POSITION
+            """, limit: 4096, textLimit: 1024)
+        var columns: [EngineChanges.Column] = []
+        for row in described.rows {
+            let extra = row[4]
+            let generated = generatedMarkers.contains { extra.contains($0) }
+            let autoIncrement = extra.contains("auto_increment")
+            let nullable = row[2] == "YES"
+            let hasDefault = row[3] == "1" || nullable || autoIncrement || generated
+            columns.append(EngineChanges.Column(name: row[0], type: row[1], nullable: nullable, hasDefault: hasDefault,
+                                                generated: generated, binary: binaryTypes.contains(row[5]), autoIncrement: autoIncrement))
+        }
+        let unique = try connection.read("""
+            SELECT INDEX_NAME, COLUMN_NAME, coalesce(SUB_PART, 0) FROM information_schema.STATISTICS \(predicate) AND NON_UNIQUE = 0
+            ORDER BY INDEX_NAME = 'PRIMARY' DESC, INDEX_NAME, SEQ_IN_INDEX
+            """, limit: 4096, textLimit: 1024)
+        // The primary key, else the first unique key whose parts are whole NOT NULL columns.
+        var candidates: [(name: String, columns: [String], usable: Bool)] = []
+        for (index, row) in unique.rows.enumerated() {
+            let column = columns.first { $0.name == row[1] }
+            let whole = !unique.isNull(row: index, column: 1) && row[2] == "0"
+            let usable = whole && column?.nullable == false
+            if let last = candidates.last, last.name == row[0] {
+                candidates[candidates.count - 1].columns.append(row[1])
+                candidates[candidates.count - 1].usable = last.usable && usable
+            } else {
+                candidates.append((row[0], [row[1]], usable))
+            }
+        }
+        let key = candidates.first { $0.usable }
+        var keyLabel = ""
+        if let key {
+            keyLabel = (key.name == "PRIMARY" ? "Primary key" : "Unique key \(key.name)") + " (" + key.columns.joined(separator: ", ") + ")"
+        }
+        let engine = kind[1]
+        let lowered = engine.lowercased()
+        let transactional = lowered == "innodb" || lowered == "rocksdb" || (lowered == "aria" && kind[2].lowercased().contains("transactional=1"))
+        var readOnly: String?
+        if kind[0] == "VIEW" {
+            readOnly = "\(name) is a view. Views are read-only here; open a base table to stage row edits."
+        } else if kind[0] != "BASE TABLE" && kind[0] != "SYSTEM VERSIONED" {
+            readOnly = "\(name) isn't a base table, so its rows are read-only here."
+        } else if !transactional {
+            let shown = engine.isEmpty ? "an unknown" : "the \(engine)"
+            readOnly = "\(name) uses \(shown) storage engine, which can't roll back a batch, so its rows are read-only here. Row edits need a transactional engine such as InnoDB."
+        }
+        var keyNote: String?
+        if key == nil {
+            keyNote = "\(name) has no primary key or unique key on NOT NULL columns, so its rows can't be edited or deleted here. Inserts can still be staged."
+        }
+        return EngineChanges.Table(name: name, columns: columns, key: key?.columns ?? [], keyLabel: keyLabel, readOnly: readOnly, keyNote: keyNote)
+    }
+
+    /// Re-reads a row by its key in server text form (binary columns as hex), the form the apply compares, so floats,
+    /// dates, JSON and bytes don't conflict with themselves. `key` is the row's key from the browse page.
+    func originalRow(_ table: EngineChanges.Table, key: [String]) throws -> (fields: [EngineChanges.Field], key: [EngineChanges.Cell]) {
+        guard !table.key.isEmpty, key.count == table.key.count else { throw Failure("This row's key wasn't read. Reload the page and try again.") }
+        return try read { connection in
+            var terms: [String] = []
+            for (name, value) in zip(table.key, key) {
+                guard let column = table.column(name) else { throw Failure("\(table.name) has no key column \(name).") }
+                let literal = try connection.quote(value)
+                let field = "t." + Self.identifier(name)
+                if column.binary {
+                    terms.append("\(field) = UNHEX(\(literal))")
+                } else {
+                    terms.append("\(field) = \(literal) AND CAST(CAST(\(field) AS CHAR) AS BINARY) = CAST(\(literal) AS BINARY)")
+                }
+            }
+            let projection = table.columns.map { Self.textForm($0) }.joined(separator: ", ")
+            let target = Self.identifier(endpoint.database) + "." + Self.identifier(table.name)
+            let found = try connection.read("SELECT \(projection) FROM \(target) AS t WHERE \(terms.joined(separator: " AND ")) LIMIT 2",
+                                            limit: 2, textLimit: Int.max)
+            guard found.rows.count == 1 else {
+                throw Failure(found.rows.isEmpty ? "The row is no longer in \(table.name). Reload the page." : "More than one row in \(table.name) matched the key.")
+            }
+            var fields: [EngineChanges.Field] = []
+            for (index, column) in table.columns.enumerated() {
+                let value: EngineChanges.Cell = found.isNull(row: 0, column: index) ? .null : .text(found.rows[0][index])
+                fields.append(EngineChanges.Field(name: column.name, value: value))
+            }
+            let cells: [EngineChanges.Cell] = table.key.map { name in fields.first { $0.name == name }?.value ?? .null }
+            return (fields, cells)
+        }
+    }
+
+    /// The statements a staged change runs, with their parameters; the review shows exactly these.
+    func statements(_ change: EngineChanges.Change, table: EngineChanges.Table) throws -> [EngineChanges.Statement] {
+        try Self.statements(change, table: table, database: endpoint.database)
+    }
+
+    private static func statements(_ change: EngineChanges.Change, table: EngineChanges.Table, database: String) throws -> [EngineChanges.Statement] {
+        let target = identifier(database) + "." + identifier(table.name)
+        var parameters: [EngineChanges.Cell] = []
+        var names: [String] = []
+        var slots: [String] = []
+        for value in change.values {
+            guard let column = table.column(value.name) else { throw Failure("\(table.name) has no column \(value.name).") }
+            if column.generated { throw Failure("\(value.name) is a generated column, so its value can't be set.") }
+            names.append(identifier(column.name))
+            slots.append(column.binary ? "UNHEX(?)" : "?")
+            let cell: EngineChanges.Cell = value.text.map { .text($0) } ?? .null
+            parameters.append(cell)
+        }
+        if change.kind == .insert {
+            let sql = "INSERT INTO \(target) (\(names.joined(separator: ", "))) VALUES (\(slots.joined(separator: ", ")))"
+            return [EngineChanges.Statement(sql: sql, parameters: parameters)]
+        }
+        guard !table.key.isEmpty, change.key.count == table.key.count, !change.original.isEmpty else {
+            throw Failure("Editing or deleting a row in \(table.name) needs its key and original values.")
+        }
+        // The key finds the row; every original column, compared null-safely in the form it was read, proves it unchanged.
+        var terms: [String] = []
+        for (name, cell) in zip(table.key, change.key) {
+            guard let column = table.column(name) else { throw Failure("\(table.name) has no key column \(name).") }
+            terms.append(identifier(name) + (column.binary ? " = UNHEX(?)" : " = ?"))
+            parameters.append(cell)
+        }
+        for field in change.original {
+            guard let column = table.column(field.name) else { throw Failure("\(table.name) has no column \(field.name) any more.") }
+            let name = identifier(field.name)
+            terms.append(column.binary ? "HEX(\(name)) <=> ?" : "CAST(CAST(\(name) AS CHAR) AS BINARY) <=> CAST(? AS BINARY)")
+            parameters.append(field.value)
+        }
+        let predicate = terms.joined(separator: " AND ")
+        if change.kind == .delete {
+            return [EngineChanges.Statement(sql: "DELETE FROM \(target) WHERE \(predicate)", parameters: parameters)]
+        }
+        let assignments = zip(names, slots).map { "\($0) = \($1)" }.joined(separator: ", ")
+        return [EngineChanges.Statement(sql: "UPDATE \(target) SET \(assignments) WHERE \(predicate)", parameters: parameters)]
+    }
+
+    /// Applies a reviewed batch in one transaction on a write connection of its own, and returns how many changes it
+    /// committed. Each statement must affect exactly one row; anything else rolls the whole batch back.
+    func apply(_ session: EngineChanges.Session) throws -> Int {
+        if let note = session.applyNote { throw Failure(note) }
+        var plan: [(change: EngineChanges.Change, statements: [EngineChanges.Statement])] = []
+        for change in session.changes {
+            guard let table = session.tables[change.table] else { throw Failure("The batch lost the table for a change to \(change.table).") }
+            plan.append((change, try statements(change, table: table)))
+        }
+        return try write { connection in
+            let version = try connection.read("SELECT VERSION()", limit: 1).rows.first?.first ?? ""
+            try connection.statement("SET SESSION innodb_lock_wait_timeout = 5")
+            // MySQL's max_execution_time covers only SELECT; MariaDB's max_statement_time covers writes too.
+            if version.localizedCaseInsensitiveContains("MariaDB") { try connection.statement("SET SESSION max_statement_time = 30") }
+            try connection.statement("START TRANSACTION")
+            var current = ""
+            do {
+                for step in plan {
+                    current = step.change.table
+                    for statement in step.statements {
+                        let affected = try connection.execute(statement)
+                        guard affected == 1 else { throw EngineChanges.conflict(step.change, matched: Int(affected)) }
+                    }
+                }
+            } catch {
+                _ = mysql_real_query(connection.handle, "ROLLBACK", 8)
+                throw Self.applyFailure(error, table: current)
+            }
+            do { try connection.statement("COMMIT") } catch let error as Failure {
+                if [2006, 2013].contains(error.code ?? 0) {
+                    throw Failure("The connection was lost during COMMIT, so the batch's outcome is unknown. Refresh the table before retrying.")
+                }
+                _ = mysql_real_query(connection.handle, "ROLLBACK", 8)
+                throw Failure((error.errorDescription ?? "COMMIT failed.") + " The entire batch was rolled back.")
+            }
+            return plan.count
+        }
+    }
+
+    private static func applyFailure(_ error: Error, table: String) -> Error {
+        if error is EngineChanges.Failure { return error }
+        if error is CancellationError { return Failure("Applying was stopped. The entire batch was rolled back.") }
+        guard let failure = error as? Failure else { return error }
+        let message = failure.errorDescription ?? "The server refused a statement."
+        // 1044, 1142, 1143: no access to the database, table or column; 1227: a missing privilege.
+        if [1044, 1142, 1143, 1227].contains(failure.code ?? 0) { return EngineChanges.permission(table, message) }
+        return Failure(message + " The entire batch was rolled back.")
+    }
+
+    /// Row edits against cowboy_edits (.github/fixtures/mysql-edits.sql) as cowboy_writer, when DBCOWBOY_TEST_EDITS is 1:
+    /// metadata and refusals, a batch across tables, exact round-trips, a conflict that rolls back, and the reader's
+    /// permission failure. The rows are reset through the writer first, so the check can run again.
+    private static func checkEdits(_ uri: String, engine: String) throws {
+        guard var parts = URLComponents(string: uri) else { throw Failure("The MySQL test URI can't be parsed.") }
+        parts.path = "/cowboy_edits"
+        guard let readerURI = parts.string else { throw Failure("The edits reader URI can't be built.") }
+        parts.user = "cowboy_writer"
+        parts.password = "cowboy-mysql-writer"
+        guard let writerURI = parts.string else { throw Failure("The edits writer URI can't be built.") }
+        let writer = try MySqlWorkspace(address: writerURI)
+        let reader = try MySqlWorkspace(address: readerURI)
+        try writer.resetEditFixture()
+
+        let overview = try writer.discover()
+        func relation(_ name: String) throws -> Relation {
+            guard let found = overview.relations.first(where: { $0.name == name }) else { throw Failure("cowboy_edits has no \(name).") }
+            return found
+        }
+        let parcels = try writer.editTable(relation("parcels"))
+        let routes = try writer.editTable(relation("routes"))
+        let badges = try writer.editTable(relation("badges"))
+        let loose = try writer.editTable(relation("loose_notes"))
+        let archive = try writer.editTable(relation("archive_log"))
+        let labels = try writer.editTable(relation("parcel_labels"))
+        let notes = parcels.columns.map { "\($0.name):\($0.notes)" }
+        guard parcels.key == ["id"], parcels.canChangeRows, parcels.column("label_upper")?.generated == true,
+              parcels.column("label_length")?.generated == true, parcels.column("id")?.autoIncrement == true else {
+            throw Failure("\(engine) parcels metadata was wrong: \(parcels.key) \(notes)")
+        }
+        guard parcels.column("tag")?.binary == true, parcels.column("note")?.hasDefault == true,
+              parcels.column("label")?.nullable == false, parcels.column("meta")?.binary == false else {
+            throw Failure("\(engine) parcels column types were wrong: \(notes)")
+        }
+        guard routes.key == ["zone", "code"], routes.canChangeRows, badges.key == ["code"], badges.canChangeRows,
+              badges.keyLabel == "Unique key badge_code (code)" else {
+            throw Failure("\(engine) composite or unique keys were wrong: \(routes.key) \(badges.key) \(badges.keyLabel)")
+        }
+        guard loose.canInsert, !loose.canChangeRows, loose.keyNote?.contains("no primary key") == true else {
+            throw Failure("\(engine) did not refuse edits to a table without a key: \(loose.keyNote ?? "-")")
+        }
+        guard !archive.canInsert, archive.readOnly?.contains("MyISAM") == true, !labels.canInsert,
+              labels.readOnly?.contains("is a view") == true else {
+            throw Failure("\(engine) refusals were wrong: \(archive.readOnly ?? "-") / \(labels.readOnly ?? "-")")
+        }
+
+        let page = try writer.browse(relation("parcels"), page: 0)
+        guard page.columns.count == 10, page.rows.count == 3, page.rows[0].count == 10, page.rowKeys == [["1"], ["2"], ["3"]] else {
+            throw Failure("\(engine) parcels page lost its columns or row keys: \(page.columns) \(page.rowKeys)")
+        }
+        let saddle = try writer.originalRow(parcels, key: page.rowKeys[0])
+        let lasso = try writer.originalRow(parcels, key: page.rowKeys[1])
+        let spurs = try writer.originalRow(parcels, key: page.rowKeys[2])
+        let saddleValues: [String] = saddle.fields.map { $0.value.editText ?? "NULL" }
+        guard saddleValues[2] == "2.5", saddleValues[3] == "19.99", saddleValues[4] == "2024-03-01 10:15:30.125",
+              saddleValues[5].contains("brown"), saddleValues[6] == "00FF10", saddle.key == [.text("1")] else {
+            throw Failure("\(engine) did not read the original row in server text form: \(saddleValues)")
+        }
+        let routeKeys = try writer.browse(relation("routes"), page: 0).rowKeys
+        let badgeKeys = try writer.browse(relation("badges"), page: 0).rowKeys
+        guard routeKeys.count == 3, routeKeys[1] == ["1", "2"], badgeKeys.contains(["B-2"]) else {
+            throw Failure("\(engine) composite or unique row keys were wrong: \(routeKeys) \(badgeKeys)")
+        }
+        let northEast = try writer.originalRow(routes, key: routeKeys[1])
+        let badge = try writer.originalRow(badges, key: ["B-2"])
+
+        typealias Change = EngineChanges.Change
+        typealias Value = EngineChanges.Value
+        var session = EngineChanges.Session()
+        do {
+            try session.stage(Change(table: "parcels", kind: .insert, values: [Value(name: "label", text: "Bridle")]), in: parcels)
+            throw Failure("A change was staged with row edits off.")
+        } catch let error as EngineChanges.Failure where error.errorDescription?.contains("Enable row edits") == true {}
+        session.enabled = true
+        let saddleEdit = [Value(name: "label", text: "Saddle bag"), Value(name: "tag", text: "BEEF")]
+        try session.stage(Change(table: "parcels", kind: .update, values: saddleEdit, original: saddle.fields, key: saddle.key), in: parcels)
+        // An edit to the value a column already has still matches its row.
+        let sameNote = [Value(name: "note", text: "coiled")]
+        try session.stage(Change(table: "parcels", kind: .update, values: sameNote, original: lasso.fields, key: lasso.key), in: parcels)
+        try session.stage(Change(table: "parcels", kind: .delete, original: spurs.fields, key: spurs.key), in: parcels)
+        let bridle = [Value(name: "label", text: "Bridle"), Value(name: "weight", text: "1.25"),
+                      Value(name: "meta", text: #"{"x": 1}"#), Value(name: "tag", text: "CAFE01")]
+        try session.stage(Change(table: "parcels", kind: .insert, values: bridle), in: parcels)
+        let west = [Value(name: "zone", text: "3"), Value(name: "code", text: "1"), Value(name: "name", text: "West")]
+        try session.stage(Change(table: "routes", kind: .insert, values: west), in: routes)
+        let renamed = [Value(name: "name", text: "North-east")]
+        try session.stage(Change(table: "routes", kind: .update, values: renamed, original: northEast.fields, key: northEast.key), in: routes)
+        try session.stage(Change(table: "badges", kind: .delete, original: badge.fields, key: badge.key), in: badges)
+        try session.stage(Change(table: "loose_notes", kind: .insert, values: [Value(name: "body", text: "third")]), in: loose)
+
+        let generated = Change(table: "parcels", kind: .insert, values: [Value(name: "label", text: "X"), Value(name: "label_upper", text: "X")])
+        let twice = Change(table: "parcels", kind: .update, values: [Value(name: "label", text: "Again")], original: saddle.fields, key: saddle.key)
+        let keyless = Change(table: "loose_notes", kind: .update, values: [Value(name: "body", text: "x")],
+                             original: [EngineChanges.Field(name: "body", value: .text("first"))])
+        let myisam = Change(table: "archive_log", kind: .insert, values: [Value(name: "id", text: "2")])
+        let view = Change(table: "parcel_labels", kind: .insert, values: [Value(name: "label", text: "x")])
+        let refusals: [(Change, EngineChanges.Table, String)] = [
+            (generated, parcels, "generated column"), (twice, parcels, "already has a pending change"),
+            (keyless, loose, "no primary key"), (myisam, archive, "MyISAM"), (view, labels, "is a view")
+        ]
+        for (change, target, expected) in refusals {
+            do {
+                try session.stage(change, in: target)
+                throw Failure("\(engine) staged a change it should refuse (\(expected)).")
+            } catch let error as EngineChanges.Failure where error.errorDescription?.contains(expected) == true {}
+        }
+        do {
+            _ = try writer.statements(generated, table: parcels)
+            throw Failure("A statement assigned a generated column.")
+        } catch let error as Failure where error.errorDescription?.contains("generated column") == true {}
+        guard session.summary == "8 pending changes · 3 inserts · 3 edits · 2 deletes · nothing has been written yet" else {
+            throw Failure("The batch summary was wrong: \(session.summary)")
+        }
+        let preview = try writer.statements(session.changes[0], table: parcels)
+        let expectedStart = "UPDATE `cowboy_edits`.`parcels` SET `label` = ?, `tag` = UNHEX(?) WHERE `id` = ? AND "
+        guard preview.count == 1, preview[0].sql.hasPrefix(expectedStart), preview[0].sql.contains("HEX(`tag`) <=> ?"),
+              preview[0].parameters.count == 3 + parcels.columns.count, preview[0].parameters[0] == .text("Saddle bag"),
+              preview[0].review.contains("1: 'Saddle bag'") else {
+            throw Failure("The reviewed statement was wrong: \(preview.map(\.review))")
+        }
+
+        // The reader can browse the database but not write: the batch fails with the permission message, nothing written.
+        do {
+            _ = try reader.apply(session)
+            throw Failure("\(engine) applied a batch as the read-only account.")
+        } catch let error as EngineChanges.Failure where error.errorDescription?.contains("can't write to the table") == true {}
+        let untouched = try writer.query("SELECT label FROM parcels WHERE id = 1", explain: false)
+        guard untouched.rows.first == ["Saddle"] else { throw Failure("The reader's failed batch wrote a row.") }
+
+        let applied = try writer.apply(session)
+        let after = try writer.query("SELECT label, HEX(tag), note, label_length, CAST(weight AS CHAR) FROM parcels ORDER BY id", explain: false)
+        let labelsAfter: [String] = after.rows.map { $0[0] }
+        guard applied == 8, labelsAfter == ["Saddle bag", "Lasso", "Bridle"] else {
+            throw Failure("\(engine) did not apply the batch as staged: \(after.rows)")
+        }
+        guard after.rows[0][1] == "BEEF", after.rows[1][2] == "coiled", after.rows[2][1] == "CAFE01", after.rows[2][3] == "6",
+              after.rows[2][4] == "1.25" else {
+            throw Failure("\(engine) wrote the wrong values: \(after.rows)")
+        }
+        let others = try writer.query("""
+            SELECT (SELECT GROUP_CONCAT(name ORDER BY zone, code) FROM routes), (SELECT COUNT(*) FROM badges), (SELECT COUNT(*) FROM loose_notes)
+            """, explain: false)
+        guard others.rows.first == ["North,North-east,South,West", "1", "3"] else {
+            throw Failure("\(engine) routes, badges or notes were wrong after the batch: \(others.rows)")
+        }
+
+        // A row changed between staging and apply: the whole batch rolls back and nothing is written.
+        let current = try writer.originalRow(parcels, key: ["1"])
+        var stale = EngineChanges.Session()
+        stale.enabled = true
+        let rolledBack = [Value(name: "zone", text: "4"), Value(name: "code", text: "1"), Value(name: "name", text: "Rolled back")]
+        try stale.stage(Change(table: "routes", kind: .insert, values: rolledBack), in: routes)
+        let blanket = [Value(name: "label", text: "Saddle blanket")]
+        try stale.stage(Change(table: "parcels", kind: .update, values: blanket, original: current.fields, key: current.key), in: parcels)
+        try writer.runForCheck(["UPDATE parcels SET weight = 3.5 WHERE id = 1"])
+        do {
+            _ = try writer.apply(stale)
+            throw Failure("\(engine) applied a batch over a row that changed.")
+        } catch let error as EngineChanges.Failure where error.errorDescription?.contains("a row may have changed; the entire batch was rolled back") == true {}
+        let unchanged = try writer.query("SELECT (SELECT label FROM parcels WHERE id = 1), (SELECT COUNT(*) FROM routes WHERE zone = 4)", explain: false)
+        guard unchanged.rows.first == ["Saddle bag", "0"] else {
+            throw Failure("\(engine) wrote part of a batch that should have rolled back: \(unchanged.rows)")
+        }
+        stale.enabled = false
+        guard stale.applyNote?.contains("Enable row edits") == true else { throw Failure("A batch could be applied with row edits off.") }
+        print("\(engine) row edits: batch, round-trip, conflict, permission and refusal checks passed")
+    }
+
+    /// Puts cowboy_edits back to the fixture's rows through the writer, so the edits check can run again.
+    private func resetEditFixture() throws {
+        try runForCheck([
+            "DELETE FROM parcels",
+            """
+            INSERT INTO parcels (id,label,weight,price,shipped_at,meta,tag,note) VALUES
+              (1,'Saddle',2.5,19.99,'2024-03-01 10:15:30.125','{"color": "brown", "sizes": [1, 2]}',X'00FF10',NULL),
+              (2,'Lasso',0.1,5.00,'2024-03-02 08:00:00.000','{"length": 12}',X'CAFE','coiled'),
+              (3,'Spurs',NULL,NULL,NULL,NULL,NULL,DEFAULT)
+            """,
+            "DELETE FROM routes",
+            "INSERT INTO routes VALUES (1,1,'North'),(1,2,'North east'),(2,1,'South')",
+            "DELETE FROM badges",
+            "INSERT INTO badges VALUES ('B-1','Ada'),('B-2',NULL)",
+            "DELETE FROM loose_notes",
+            "INSERT INTO loose_notes VALUES ('first'),('second')"
+        ])
+    }
+
+    /// Statements the edits check runs as the writer outside a reviewed batch, in one transaction.
+    private func runForCheck(_ statements: [String]) throws {
+        try write { connection in
+            try connection.statement("START TRANSACTION")
+            for statement in statements { try connection.statement(statement) }
+            try connection.statement("COMMIT")
         }
     }
 }

@@ -151,12 +151,13 @@ struct SqliteWorkspace: Sendable {
         openedIdentity = identity
     }
 
-    private func openConnection() throws -> Connection {
-        func requireOriginalFile() throws {
-            guard Self.fileIdentity(file) == openedIdentity else {
-                throw Failure("The SQLite file changed on disk. Reopen it to continue.")
-            }
+    private func requireOriginalFile() throws {
+        guard Self.fileIdentity(file) == openedIdentity else {
+            throw Failure("The SQLite file changed on disk. Reopen it to continue.")
         }
+    }
+
+    private func openConnection() throws -> Connection {
         try requireOriginalFile()
         let connection = try Connection(file)
         try requireOriginalFile()
@@ -237,8 +238,16 @@ struct SqliteWorkspace: Sendable {
             return (rank, Self.identifier(row[1]))
         }.sorted { $0.0 < $1.0 }.map(\.1)
         let order = keyColumns.isEmpty ? "" : " ORDER BY " + keyColumns.joined(separator: ", ")
-        return try connection.read("SELECT * FROM main.\(Self.identifier(object.name))\(order) LIMIT 101 OFFSET \(page * Self.pageSize)",
-                                   limit: Self.pageSize)
+        // Each row's edit key as an SQL literal (README, Row edits), split off below.
+        var keyTerms: [String] = []
+        if object.kind == "table", let table = try? Self.editTable(connection, object), table.readOnly == nil {
+            keyTerms = table.key.map { "quote(\(Self.keyTerm($0, table)))" }
+        }
+        let extra = keyTerms.isEmpty ? "" : ", " + keyTerms.joined(separator: ", ")
+        var result = try connection.read("SELECT *\(extra) FROM main.\(Self.identifier(object.name))\(order) LIMIT 101 OFFSET \(page * Self.pageSize)",
+                                         limit: Self.pageSize)
+        if !keyTerms.isEmpty { Self.splitKeys(&result, count: keyTerms.count) }
+        return result
     }
 
     func query(_ sql: String, explain: Bool) throws -> QueryResult {
@@ -1013,6 +1022,7 @@ struct SqliteWorkspace: Sendable {
         }
         try checkSearch(in: directory)
         try checkExtras(in: directory)
+        try checkEdits(in: directory)
         // A file without ANALYZE says so; the fixture's view and its traits are read without changing the file.
         let unanalysed = try session.traits()
         guard !unanalysed.analyzed, unanalysed.indexes.isEmpty, !unanalysed.unanalyzed.isEmpty,
@@ -1059,5 +1069,493 @@ struct SqliteWorkspace: Sendable {
                 throw Failure("SQLite accepted a blocked statement.")
             }
         }
+    }
+}
+
+// MARK: Row edits (README, Row edits)
+
+extension SqliteWorkspace {
+    private static let rowidNames = ["rowid", "_rowid_", "oid"]
+
+    /// A key column as SQL: a quoted column, or the bare rowid alias the table doesn't shadow.
+    private static func keyTerm(_ name: String, _ table: EngineChanges.Table) -> String {
+        table.column(name) == nil ? name : identifier(name)
+    }
+
+    private static func splitKeys(_ result: inout QueryResult, count: Int) {
+        let width = result.columns.count - count
+        guard width >= 0 else { return }
+        result.columns.removeLast(count)
+        for index in result.rows.indices {
+            result.rowKeys.append(Array(result.rows[index][width...]))
+            result.rows[index].removeLast(count)
+            if result.nullColumns.indices.contains(index) {
+                result.nullColumns[index] = result.nullColumns[index].filter { $0 < width }
+            }
+        }
+    }
+
+    /// The value an SQL literal from quote() stands for, or nil when it isn't one (for example a truncated preview).
+    static func literalCell(_ literal: String) -> EngineChanges.Cell? {
+        if literal == "NULL" { return .null }
+        if let number = Int64(literal) { return .integer(number) }
+        if literal.count >= 3, literal.hasPrefix("X'"), literal.hasSuffix("'") {
+            let hex = Array(literal.utf8.dropFirst(2).dropLast())
+            guard hex.count % 2 == 0 else { return nil }
+            var bytes: [UInt8] = []
+            var index = 0
+            while index < hex.count {
+                guard let byte = UInt8(String(decoding: hex[index...index + 1], as: UTF8.self), radix: 16) else { return nil }
+                bytes.append(byte)
+                index += 2
+            }
+            return .blob(bytes)
+        }
+        if literal.count >= 2, literal.hasPrefix("'"), literal.hasSuffix("'") {
+            let inner = String(literal.dropFirst().dropLast())
+            let text = inner.replacingOccurrences(of: "''", with: "'")
+            guard text.replacingOccurrences(of: "'", with: "''") == inner else { return nil }
+            return .text(text)
+        }
+        if let number = Double(literal), number.isFinite { return .real(number) }
+        return nil
+    }
+
+    /// Binds typed values: each value with the storage class it was read with, so `IS ?` compares like with like.
+    private static func bind(_ statement: OpaquePointer, _ cells: [EngineChanges.Cell]) -> Int32 {
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        for (offset, cell) in cells.enumerated() {
+            let index = Int32(offset + 1)
+            var status = SQLITE_OK
+            switch cell {
+            case .null: status = sqlite3_bind_null(statement, index)
+            case .integer(let number): status = sqlite3_bind_int64(statement, index, number)
+            case .real(let number): status = sqlite3_bind_double(statement, index, number)
+            case .text(let text): status = sqlite3_bind_text(statement, index, text, Int32(text.utf8.count), transient)
+            case .blob(let bytes):
+                if bytes.isEmpty {
+                    status = sqlite3_bind_zeroblob(statement, index, 0)
+                } else {
+                    status = bytes.withUnsafeBytes { sqlite3_bind_blob(statement, index, $0.baseAddress, Int32(bytes.count), transient) }
+                }
+            }
+            if status != SQLITE_OK { return status }
+        }
+        return SQLITE_OK
+    }
+
+    private static func cell(_ statement: OpaquePointer, _ column: Int32) -> EngineChanges.Cell {
+        switch sqlite3_column_type(statement, column) {
+        case SQLITE_INTEGER: return .integer(sqlite3_column_int64(statement, column))
+        case SQLITE_FLOAT: return .real(sqlite3_column_double(statement, column))
+        case SQLITE_TEXT:
+            guard let text = sqlite3_column_text(statement, column) else { return .text("") }
+            let count = Int(sqlite3_column_bytes(statement, column))
+            return .text(String(decoding: UnsafeBufferPointer(start: text, count: count), as: UTF8.self))
+        case SQLITE_BLOB:
+            guard let blob = sqlite3_column_blob(statement, column) else { return .blob([]) }
+            let count = Int(sqlite3_column_bytes(statement, column))
+            return .blob(Array(UnsafeRawBufferPointer(start: blob, count: count)))
+        default: return .null
+        }
+    }
+
+    /// The columns, key and editability of a table or view for staged row edits.
+    func editTable(_ object: Object) throws -> EngineChanges.Table {
+        try Self.editTable(openConnection(), object)
+    }
+
+    private static func editTable(_ connection: Connection, _ object: Object) throws -> EngineChanges.Table {
+        let name = object.name
+        if object.kind == "view" {
+            return EngineChanges.Table(name: name, columns: [], key: [], keyLabel: "",
+                                       readOnly: "\(name) is a view. Views are read-only here; open a table to stage row edits.", keyNote: nil)
+        }
+        let info = try connection.read("PRAGMA main.table_xinfo(\(identifier(name)))", limit: 2000, textLimit: .max)
+        var columns: [EngineChanges.Column] = []
+        var ranked: [(rank: Int, name: String, type: String)] = []
+        for (index, row) in info.rows.enumerated() where row[6] != "1" {
+            let generated = row[6] == "2" || row[6] == "3"
+            let nullable = row[3] == "0"
+            let hasDefault = !info.isNull(row: index, column: 4) || nullable || generated
+            if let rank = Int(row[5]), rank > 0 { ranked.append((rank, row[1], row[2])) }
+            columns.append(EngineChanges.Column(name: row[1], type: row[2].isEmpty ? "(no declared type)" : row[2], nullable: nullable,
+                                                hasDefault: hasDefault, generated: generated))
+        }
+        let primary = ranked.sorted { $0.rank < $1.rank }
+        var type = object.definition.uppercased().hasPrefix("CREATE VIRTUAL") ? "virtual" : "table"
+        var withoutRowid = SqliteTraits.options(object.definition).withoutRowid
+        if sqlite3_libversion_number() >= 3_037_000,
+           let listed = try? connection.read("PRAGMA main.table_list(\(identifier(name)))", limit: 2, textLimit: .max),
+           let row = listed.rows.first(where: { $0[0] == "main" }) {
+            type = row[2]
+            withoutRowid = row[4] != "0"
+        }
+        if type == "virtual" {
+            return EngineChanges.Table(name: name, columns: columns, key: [], keyLabel: "",
+                                       readOnly: "\(name) is a virtual table. Its module stores the rows, so they are read-only here.", keyNote: nil)
+        }
+        if type == "shadow" {
+            return EngineChanges.Table(name: name, columns: columns, key: [], keyLabel: "",
+                                       readOnly: "\(name) holds a virtual table's own data, so its rows are read-only here.", keyNote: nil)
+        }
+        var key: [String] = []
+        var keyLabel = ""
+        if withoutRowid {
+            key = primary.map(\.name)
+            keyLabel = "Primary key (" + key.joined(separator: ", ") + ")"
+        } else if primary.count == 1, primary[0].type.uppercased() == "INTEGER" {
+            key = [primary[0].name]
+            keyLabel = "Primary key (\(primary[0].name)), the rowid"
+        } else if let alias = rowidNames.first(where: { alias in !columns.contains { $0.name.lowercased() == alias } }) {
+            key = [alias]
+            keyLabel = "rowid"
+        }
+        let keyNote = key.isEmpty ? "\(name) has columns named rowid, _rowid_ and oid, so its rows can't be found by rowid and can't be edited or deleted here. Inserts can still be staged." : nil
+        return EngineChanges.Table(name: name, columns: columns, key: key, keyLabel: keyLabel, readOnly: nil, keyNote: keyNote)
+    }
+
+    /// Re-reads a row by its key with each value's storage class (integer, real, text, blob or NULL), the values the
+    /// apply binds to compare. `key` holds the row's key literals from the browse page.
+    func originalRow(_ table: EngineChanges.Table, key: [String]) throws -> (fields: [EngineChanges.Field], key: [EngineChanges.Cell]) {
+        guard !table.key.isEmpty, key.count == table.key.count else { throw Failure("This row's key wasn't read. Reload the page and try again.") }
+        var cells: [EngineChanges.Cell] = []
+        for literal in key {
+            guard let cell = Self.literalCell(literal) else { throw Failure("This row's key is too long to find again. Its rows can't be edited here.") }
+            cells.append(cell)
+        }
+        let connection = try openConnection()
+        let projection = (table.columns.map { Self.identifier($0.name) } + table.key.map { Self.keyTerm($0, table) }).joined(separator: ", ")
+        let terms = table.key.map { "\(Self.keyTerm($0, table)) = ?" }.joined(separator: " AND ")
+        let sql = "SELECT \(projection) FROM main.\(Self.identifier(table.name)) WHERE \(terms) LIMIT 2"
+        var rows: [[EngineChanges.Cell]] = []
+        try sql.withCString { pointer in
+            var statement: OpaquePointer?
+            let status = sqlite3_prepare_v2(connection.db, pointer, -1, &statement, nil)
+            defer { sqlite3_finalize(statement) }
+            try connection.check(status)
+            guard let statement else { throw Failure("SQLite could not read the row.") }
+            try connection.check(Self.bind(statement, cells))
+            var next = sqlite3_step(statement)
+            while next == SQLITE_ROW {
+                rows.append((0..<sqlite3_column_count(statement)).map { Self.cell(statement, $0) })
+                next = sqlite3_step(statement)
+            }
+            if next != SQLITE_DONE { try connection.check(next) }
+        }
+        guard rows.count == 1 else {
+            throw Failure(rows.isEmpty ? "The row is no longer in \(table.name). Reload the page." : "More than one row in \(table.name) matched the key.")
+        }
+        let row = rows[0]
+        var fields: [EngineChanges.Field] = []
+        for (index, column) in table.columns.enumerated() { fields.append(EngineChanges.Field(name: column.name, value: row[index])) }
+        return (fields, Array(row[table.columns.count...]))
+    }
+
+    /// The statements a staged change runs, with their parameters; the review shows exactly these. Entered values are
+    /// bound as text so the column's affinity stores them; originals are bound with the storage class they were read with.
+    static func statements(_ change: EngineChanges.Change, table: EngineChanges.Table) throws -> [EngineChanges.Statement] {
+        let target = "main." + identifier(table.name)
+        var parameters: [EngineChanges.Cell] = []
+        var names: [String] = []
+        for value in change.values {
+            guard let column = table.column(value.name) else { throw Failure("\(table.name) has no column \(value.name).") }
+            if column.generated { throw Failure("\(value.name) is a generated column, so its value can't be set.") }
+            names.append(identifier(column.name))
+            let cell: EngineChanges.Cell = value.text.map { .text($0) } ?? .null
+            parameters.append(cell)
+        }
+        if change.kind == .insert {
+            if names.isEmpty { return [EngineChanges.Statement(sql: "INSERT INTO \(target) DEFAULT VALUES", parameters: [])] }
+            let slots = Array(repeating: "?", count: names.count).joined(separator: ", ")
+            return [EngineChanges.Statement(sql: "INSERT INTO \(target) (\(names.joined(separator: ", "))) VALUES (\(slots))", parameters: parameters)]
+        }
+        guard !table.key.isEmpty, change.key.count == table.key.count, !change.original.isEmpty else {
+            throw Failure("Editing or deleting a row in \(table.name) needs its key and original values.")
+        }
+        // The key finds the row; every original column, compared with IS and its original type, proves it unchanged.
+        var terms: [String] = []
+        for (name, cell) in zip(table.key, change.key) {
+            terms.append("\(keyTerm(name, table)) = ?")
+            parameters.append(cell)
+        }
+        for field in change.original {
+            guard table.column(field.name) != nil else { throw Failure("\(table.name) has no column \(field.name) any more.") }
+            terms.append("\(identifier(field.name)) IS ?")
+            parameters.append(field.value)
+        }
+        let predicate = terms.joined(separator: " AND ")
+        if change.kind == .delete {
+            return [EngineChanges.Statement(sql: "DELETE FROM \(target) WHERE \(predicate)", parameters: parameters)]
+        }
+        let assignments = names.map { "\($0) = ?" }.joined(separator: ", ")
+        return [EngineChanges.Statement(sql: "UPDATE \(target) SET \(assignments) WHERE \(predicate)", parameters: parameters)]
+    }
+
+    /// Whether the current user may write `path` and its permissions allow writing at all; a file marked read-only is
+    /// refused even for an account that could override it.
+    private static func writable(_ path: String) -> Bool {
+        let manager = FileManager.default
+        guard manager.isWritableFile(atPath: path), let attributes = try? manager.attributesOfItem(atPath: path),
+              let permissions = attributes[.posixPermissions] as? NSNumber else { return false }
+        return permissions.intValue & 0o222 != 0
+    }
+
+    private final class Writer {
+        let db: OpaquePointer
+        init(_ db: OpaquePointer) { self.db = db }
+        deinit { sqlite3_close_v2(db) }
+        var message: String { String(cString: sqlite3_errmsg(db)) }
+    }
+
+    /// Applies a reviewed batch: opens the same file read-write for this batch only, checks it's still the file the
+    /// workspace opened, and runs every statement in one BEGIN IMMEDIATE transaction. Each must change exactly one row.
+    func apply(_ session: EngineChanges.Session) throws -> Int {
+        if let note = session.applyNote { throw Failure(note) }
+        var plan: [(change: EngineChanges.Change, statements: [EngineChanges.Statement])] = []
+        for change in session.changes {
+            guard let table = session.tables[change.table] else { throw Failure("The batch lost the table for a change to \(change.table).") }
+            plan.append((change, try Self.statements(change, table: table)))
+        }
+        try requireOriginalFile()
+        let path = file.path
+        guard Self.writable(path) else { throw Failure("The SQLite file isn't writable, so the batch can't be applied. Nothing was written.") }
+        guard Self.writable(file.deletingLastPathComponent().path) else {
+            throw Failure("The folder holding the SQLite file isn't writable, so SQLite can't keep its journal. Nothing was written.")
+        }
+        var handle: OpaquePointer?
+        let opened = sqlite3_open_v2(path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, nil)
+        guard opened == SQLITE_OK, let handle else {
+            let message = handle.map { String(cString: sqlite3_errmsg($0)) } ?? "SQLite could not open the file for writing."
+            if let handle { sqlite3_close_v2(handle) }
+            throw Failure(message)
+        }
+        let writer = Writer(handle)
+        try requireOriginalFile()
+        if sqlite3_db_readonly(writer.db, "main") != 0 {
+            throw Failure("SQLite opened the file read-only (for example a WAL file on read-only storage), so the batch can't be applied. Nothing was written.")
+        }
+        sqlite3_busy_timeout(writer.db, 5_000)
+        guard sqlite3_exec(writer.db, "PRAGMA trusted_schema=OFF", nil, nil, nil) == SQLITE_OK else { throw Failure(writer.message) }
+        let began = sqlite3_exec(writer.db, "BEGIN IMMEDIATE", nil, nil, nil)
+        if began == SQLITE_BUSY { throw Failure("Another program is writing to the file. Nothing was written; try again in a moment.") }
+        guard began == SQLITE_OK else { throw Failure(writer.message + " Nothing was written.") }
+        do {
+            for step in plan {
+                for statement in step.statements {
+                    let changed = try Self.run(statement, writer)
+                    guard changed == 1 else { throw EngineChanges.conflict(step.change, matched: changed) }
+                }
+            }
+            guard sqlite3_exec(writer.db, "COMMIT", nil, nil, nil) == SQLITE_OK else {
+                throw Failure(writer.message + " The entire batch was rolled back.")
+            }
+        } catch {
+            if sqlite3_get_autocommit(writer.db) == 0 { sqlite3_exec(writer.db, "ROLLBACK", nil, nil, nil) }
+            if error is CancellationError { throw Failure("Applying was stopped. The entire batch was rolled back.") }
+            throw error
+        }
+        return plan.count
+    }
+
+    private static func run(_ statement: EngineChanges.Statement, _ writer: Writer) throws -> Int {
+        try Task.checkCancellation()
+        return try statement.sql.withCString { pointer in
+            var prepared: OpaquePointer?
+            let status = sqlite3_prepare_v2(writer.db, pointer, -1, &prepared, nil)
+            defer { sqlite3_finalize(prepared) }
+            guard status == SQLITE_OK, let prepared else { throw Failure(writer.message + " The entire batch was rolled back.") }
+            guard bind(prepared, statement.parameters) == SQLITE_OK else { throw Failure(writer.message + " The entire batch was rolled back.") }
+            let stepped = sqlite3_step(prepared)
+            if stepped == SQLITE_READONLY {
+                throw Failure("The SQLite file is read-only, so this account can't write to the table. The entire batch was rolled back.")
+            }
+            guard stepped == SQLITE_DONE else { throw Failure(writer.message + " The entire batch was rolled back.") }
+            return Int(sqlite3_changes(writer.db))
+        }
+    }
+
+    // MARK: Row edit checks
+
+    /// Runs SQL on a plain read-write connection, as another program would: building the check's file and changing a
+    /// row behind a staged batch.
+    private static func writeForCheck(_ path: String, _ sql: String) throws {
+        var handle: OpaquePointer?
+        defer { sqlite3_close_v2(handle) }
+        guard sqlite3_open_v2(path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK, let handle else {
+            throw Failure("The check could not open its SQLite file.")
+        }
+        guard sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK else { throw Failure(String(cString: sqlite3_errmsg(handle))) }
+    }
+
+    /// Row edits on a file of its own: keys and refusals, a batch with typed values, a conflict that rolls back and
+    /// leaves the file unchanged, a read-only file, a replaced file, and a file untouched while edits are off.
+    private static func checkEdits(in directory: URL) throws {
+        let file = directory.appendingPathComponent("edits.db")
+        try writeForCheck(file.path, """
+            CREATE TABLE crates(id INTEGER PRIMARY KEY, label TEXT NOT NULL, weight REAL, size INTEGER, payload BLOB, note TEXT DEFAULT 'none',
+              label_upper TEXT GENERATED ALWAYS AS (upper(label)) VIRTUAL, label_length INTEGER GENERATED ALWAYS AS (length(label)) STORED);
+            INSERT INTO crates(id, label, weight, size, payload, note) VALUES
+              (1, 'Saddle', 0.1, 3, X'00FF', 'x'), (2, 'Lasso', 2.5, NULL, NULL, NULL), (3, 'Spurs', 1e-7, 12, X'', NULL);
+            CREATE TABLE lanes(zone INTEGER NOT NULL, code TEXT NOT NULL, name TEXT, PRIMARY KEY(zone, code)) WITHOUT ROWID;
+            INSERT INTO lanes VALUES (1, 'a', 'North'), (1, 'b''s', 'North east'), (2, 'a', 'South');
+            CREATE TABLE notes(body TEXT);
+            INSERT INTO notes VALUES ('first');
+            CREATE TABLE shadowed(rowid TEXT, _rowid_ TEXT, oid TEXT);
+            CREATE VIEW crate_labels AS SELECT id, label FROM crates;
+            CREATE VIRTUAL TABLE spots USING rtree(id, x0, x1);
+            """)
+        let workspace = try SqliteWorkspace(file: file)
+        let objects = try workspace.discover().objects
+        func object(_ name: String) throws -> Object {
+            guard let found = objects.first(where: { $0.name == name }) else { throw Failure("The edits file has no \(name).") }
+            return found
+        }
+        let crates = try workspace.editTable(object("crates"))
+        let lanes = try workspace.editTable(object("lanes"))
+        let notes = try workspace.editTable(object("notes"))
+        let shadowed = try workspace.editTable(object("shadowed"))
+        let view = try workspace.editTable(object("crate_labels"))
+        let spots = try workspace.editTable(object("spots"))
+        guard crates.key == ["id"], crates.canChangeRows, crates.column("label_upper")?.generated == true,
+              crates.column("label_length")?.generated == true, crates.column("label")?.nullable == false,
+              crates.column("note")?.hasDefault == true else {
+            throw Failure("SQLite crates metadata was wrong: \(crates.key) \(crates.columns.map { "\($0.name):\($0.notes)" })")
+        }
+        guard lanes.key == ["zone", "code"], lanes.canChangeRows, notes.key == ["rowid"], notes.canChangeRows,
+              shadowed.canInsert, !shadowed.canChangeRows else {
+            throw Failure("SQLite keys were wrong: \(lanes.key) \(notes.key) \(shadowed.keyNote ?? "-")")
+        }
+        guard view.readOnly?.contains("is a view") == true, spots.readOnly?.contains("virtual table") == true else {
+            throw Failure("SQLite refusals were wrong: \(view.readOnly ?? "-") / \(spots.readOnly ?? "-")")
+        }
+        let page = try workspace.browse(object("crates"), page: 0)
+        let lanePage = try workspace.browse(object("lanes"), page: 0)
+        let notePage = try workspace.browse(object("notes"), page: 0)
+        guard page.columns.count == 8, page.rows[0].count == 8, page.rowKeys == [["1"], ["2"], ["3"]],
+              lanePage.rowKeys.count == 3, lanePage.rowKeys[1] == ["1", "'b''s'"], notePage.rowKeys == [["1"]] else {
+            throw Failure("SQLite pages lost their columns or row keys: \(page.rowKeys) \(lanePage.rowKeys) \(notePage.rowKeys)")
+        }
+        let saddle = try workspace.originalRow(crates, key: page.rowKeys[0])
+        let lasso = try workspace.originalRow(crates, key: page.rowKeys[1])
+        let spurs = try workspace.originalRow(crates, key: page.rowKeys[2])
+        let northEast = try workspace.originalRow(lanes, key: lanePage.rowKeys[1])
+        let first = try workspace.originalRow(notes, key: notePage.rowKeys[0])
+        guard saddle.fields[2].value == .real(0.1), saddle.fields[3].value == .integer(3), saddle.fields[4].value == .blob([0, 255]),
+              spurs.fields[2].value == .real(1e-7), spurs.fields[4].value == .blob([]), saddle.key == [.integer(1)],
+              northEast.key == [.integer(1), .text("b's")], first.key == [.integer(1)] else {
+            throw Failure("SQLite did not read the original rows with their types: \(saddle.fields) \(spurs.fields) \(northEast.key)")
+        }
+
+        typealias Change = EngineChanges.Change
+        typealias Value = EngineChanges.Value
+        let before = try Data(contentsOf: file)
+        var session = EngineChanges.Session()
+        let bridle = Change(table: "crates", kind: .insert, values: [Value(name: "label", text: "Bridle"), Value(name: "size", text: "7"),
+                                                                     Value(name: "weight", text: "1.5")])
+        do {
+            try session.stage(bridle, in: crates)
+            throw Failure("SQLite staged a change with row edits off.")
+        } catch let error as EngineChanges.Failure where error.errorDescription?.contains("Enable row edits") == true {}
+        do {
+            _ = try workspace.apply(session)
+            throw Failure("SQLite applied an empty batch.")
+        } catch let error where error.localizedDescription.contains("no pending changes") {}
+        guard try Data(contentsOf: file) == before else { throw Failure("Reading for row edits changed the SQLite file.") }
+
+        session.enabled = true
+        let saddleEdit = [Value(name: "label", text: "Saddle bag"), Value(name: "weight", text: "0.25")]
+        try session.stage(Change(table: "crates", kind: .update, values: saddleEdit, original: saddle.fields, key: saddle.key), in: crates)
+        try session.stage(Change(table: "crates", kind: .delete, original: lasso.fields, key: lasso.key), in: crates)
+        try session.stage(Change(table: "crates", kind: .update, values: [Value(name: "note", text: "tiny")], original: spurs.fields, key: spurs.key), in: crates)
+        try session.stage(bridle, in: crates)
+        try session.stage(Change(table: "lanes", kind: .update, values: [Value(name: "name", text: "North-east")],
+                                 original: northEast.fields, key: northEast.key), in: lanes)
+        try session.stage(Change(table: "notes", kind: .update, values: [Value(name: "body", text: nil)], original: first.fields, key: first.key), in: notes)
+        try session.stage(Change(table: "notes", kind: .insert, values: [Value(name: "body", text: "second")]), in: notes)
+        let generated = Change(table: "crates", kind: .insert, values: [Value(name: "label", text: "X"), Value(name: "label_length", text: "1")])
+        let refusals: [(Change, EngineChanges.Table, String)] = [
+            (generated, crates, "generated column"),
+            (Change(table: "crate_labels", kind: .insert, values: [Value(name: "label", text: "x")]), view, "is a view"),
+            (Change(table: "spots", kind: .insert, values: [Value(name: "id", text: "1")]), spots, "virtual table"),
+            (Change(table: "crates", kind: .delete, original: saddle.fields, key: saddle.key), crates, "already has a pending change")
+        ]
+        for (change, table, expected) in refusals {
+            do {
+                try session.stage(change, in: table)
+                throw Failure("SQLite staged a change it should refuse (\(expected)).")
+            } catch let error as EngineChanges.Failure where error.errorDescription?.contains(expected) == true {}
+        }
+        let preview = try statements(session.changes[0], table: crates)
+        guard preview.count == 1, preview[0].sql.hasPrefix("UPDATE main.\"crates\" SET \"label\" = ?, \"weight\" = ? WHERE \"id\" = ? AND \"id\" IS ?"),
+              preview[0].parameters.count == 3 + crates.columns.count, preview[0].review.contains("2: '0.25'") else {
+            throw Failure("The reviewed SQLite statement was wrong: \(preview.map(\.review))")
+        }
+        guard session.summary == "7 pending changes · 2 inserts · 4 edits · 1 delete · nothing has been written yet" else {
+            throw Failure("The SQLite batch summary was wrong: \(session.summary)")
+        }
+        guard try Data(contentsOf: file) == before else { throw Failure("Staging changed the SQLite file.") }
+        session.enabled = false
+        do {
+            _ = try workspace.apply(session)
+            throw Failure("SQLite applied a batch with row edits off.")
+        } catch let error where error.localizedDescription.contains("Enable row edits") {}
+        guard try Data(contentsOf: file) == before else { throw Failure("The SQLite file changed while row edits were off.") }
+
+        // A file marked read-only is refused before anything is opened for writing.
+        session.enabled = true
+        let manager = FileManager.default
+        try manager.setAttributes([.posixPermissions: 0o444], ofItemAtPath: file.path)
+        do {
+            _ = try workspace.apply(session)
+            throw Failure("SQLite applied a batch to a read-only file.")
+        } catch let error where error.localizedDescription.contains("isn't writable") {}
+        try manager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+        guard try Data(contentsOf: file) == before else { throw Failure("The refused batch changed the SQLite file.") }
+
+        guard try workspace.apply(session) == 7 else { throw Failure("SQLite did not report the applied changes.") }
+        let crateRows = try workspace.query("""
+            SELECT id, label, typeof(weight), weight, typeof(size), size, label_length, note FROM crates ORDER BY id
+            """, explain: false).rows
+        guard crateRows.count == 3, crateRows[0] == ["1", "Saddle bag", "real", "0.25", "integer", "3", "10", "x"],
+              crateRows[1][1] == "Spurs", crateRows[1][7] == "tiny",
+              Array(crateRows[2][1...6]) == ["Bridle", "real", "1.5", "integer", "7", "6"] else {
+            throw Failure("SQLite did not apply the batch with column affinity: \(crateRows)")
+        }
+        let other = try workspace.query("""
+            SELECT (SELECT name FROM lanes WHERE zone = 1 AND code = 'b''s'), (SELECT count(*) FROM notes), (SELECT count(*) FROM notes WHERE body IS NULL)
+            """, explain: false).rows
+        guard other == [["North-east", "2", "1"]] else { throw Failure("SQLite lanes or notes were wrong after the batch: \(other)") }
+
+        // A row changed by another program between staging and apply: the whole batch rolls back, the file unchanged.
+        let current = try workspace.originalRow(crates, key: ["1"])
+        var stale = EngineChanges.Session()
+        stale.enabled = true
+        try stale.stage(Change(table: "notes", kind: .insert, values: [Value(name: "body", text: "rolled back")]), in: notes)
+        try stale.stage(Change(table: "crates", kind: .update, values: [Value(name: "label", text: "Saddle blanket")],
+                               original: current.fields, key: current.key), in: crates)
+        try writeForCheck(file.path, "UPDATE crates SET note = 'changed' WHERE id = 1")
+        let changed = try Data(contentsOf: file)
+        do {
+            _ = try workspace.apply(stale)
+            throw Failure("SQLite applied a batch over a row that changed.")
+        } catch let error as EngineChanges.Failure where error.errorDescription?.contains("a row may have changed; the entire batch was rolled back") == true {}
+        guard try Data(contentsOf: file) == changed else { throw Failure("A rolled-back SQLite batch changed the file.") }
+
+        // A file replaced on disk is not the file the workspace opened: the batch is refused.
+        let kept = directory.appendingPathComponent("edits-kept.db")
+        try manager.linkItem(at: file, to: kept)
+        try manager.removeItem(at: file)
+        try manager.copyItem(at: kept, to: file)
+        do {
+            _ = try workspace.apply(stale)
+            throw Failure("SQLite applied a batch to a replaced file.")
+        } catch let error where error.localizedDescription.contains("Reopen it to continue") {}
+        guard try Data(contentsOf: file) == changed else { throw Failure("The refused batch changed the replacement file.") }
+        guard literalCell("'it''s'") == .text("it's"), literalCell("'it's'") == nil, literalCell("X'0A'") == .blob([10]),
+              literalCell("'trunc…") == nil, literalCell("2.5") == .real(2.5) else {
+            throw Failure("SQLite key literals were read wrongly.")
+        }
+        print("SQLite row edits: batch, typed values, conflict, read-only, replaced-file and edits-off checks passed")
     }
 }
