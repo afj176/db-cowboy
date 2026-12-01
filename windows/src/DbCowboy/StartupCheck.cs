@@ -1286,6 +1286,7 @@ public sealed partial class MainWindow
         var indexes = RequireControl<Button>(CqlRoute, control => Equals(control.Content, "Indexes"));
         tables.SelectedItem = tables.Items.OfType<CqlWorkspace.Table>().Single(table => table.Name == "shipments");
         await AwaitStartupFixture(() => indexes.IsEnabled && output.Table?.Rows.Count == 100, "CQL browse before index inspection");
+        await VerifyEngineRowEditsToggle(CqlRoute, "shipments", () => cqlOperation is null, notice);
         Invoke(indexes);
         await AwaitStartupFixture(() => copy.IsEnabled && !next.IsEnabled && !previous.IsEnabled && output.Table is { Rows.Count: 1 } result &&
             result.Columns.Contains("Index") && Equals(result.Rows[0]["Index"], "shipment_note_idx") &&

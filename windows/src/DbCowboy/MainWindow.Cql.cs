@@ -92,6 +92,9 @@ public sealed partial class MainWindow
         var activeMode = CqlReadMode.Rows;
         int page = 0;
         bool replacing = false;
+        // Reviewed row edits (README, Cassandra and ScyllaDB row edits): the browsed rows' primary keys, read beside the grid.
+        EngineEditBar? edits = null;
+        IReadOnlyDictionary<DataRow, object?[]>? rowKeys = null;
 
         bool SameResultSource() => queryAddress is not null ? queryAddress == editor.Text :
             tableAddress is not null && ReferenceEquals(tableAddress, tables.SelectedItem);
@@ -122,6 +125,7 @@ public sealed partial class MainWindow
             var table = tables.SelectedItem as CqlWorkspace.Table;
             header.Set(cqlSession?.Identity ?? "", table?.Name ?? (connected ? cqlSession!.Engine : "Cassandra · ScyllaDB"), table is null ? null : "Table",
                 table is null ? (connected ? notice.Text : "Not connected") : heading.Text.Replace(table.Name + " · ", "") + (table.DefaultTtl > 0 ? $" · default TTL {table.DefaultTtl:N0} s" : ""));
+            edits?.Refresh();
             RefreshShell();
         }
 
@@ -134,14 +138,15 @@ public sealed partial class MainWindow
             previousStarts.Clear();
             page = 0;
             activeMode = CqlReadMode.Rows;
+            rowKeys = null;
             output.Show(new DataTable());
             heading.Text = "Results";
         }
 
-        async Task Work(string message, Func<CancellationToken, Task> action)
+        async Task Work(string message, Func<CancellationToken, Task> action, int seconds = 18)
         {
             if (cqlOperation is not null) return;
-            using var token = new CancellationTokenSource(TimeSpan.FromSeconds(18));
+            using var token = new CancellationTokenSource(TimeSpan.FromSeconds(seconds));
             cqlOperation = token;
             notice.Text = message;
             UpdateControls();
@@ -239,6 +244,7 @@ public sealed partial class MainWindow
                 _ => selected!.Name
             };
             heading.Text = $"{title} · Page {page:N0}";
+            rowKeys = mode == CqlReadMode.Rows ? response.Keys : null;
             output.Show(response.Rows);
             if (mode == CqlReadMode.Query && move == CqlPageMove.First)
                 editor.Record(source, "", response.Rows.Rows.Count, clock.ElapsedMilliseconds);
@@ -380,7 +386,12 @@ public sealed partial class MainWindow
             return cqlSession is not null && !ReferenceEquals(before, cqlSession);
         }, CqlWorkspace.SplitPassword, () => cqlSession?.Identity);
         connect.Click += async (_, _) => await ConnectCql();
-        Task ConnectCql() => Work("Opening CQL connection…", async token =>
+        async Task ConnectCql()
+        {
+            if (edits is not null && await edits.BlocksSwitch()) return;
+            await OpenCql();
+        }
+        Task OpenCql() => Work("Opening CQL connection…", async token =>
         {
             var full = endpoint.Password.Trim();
             var nextSession = new CqlWorkspace(full) { ReadConsistency = consistency.SelectedItem as string ?? "LOCAL_ONE" };
@@ -391,11 +402,14 @@ public sealed partial class MainWindow
             editor.Text = "";
             editor.Connect(nextSession.Identity);
             saved.Connected(full);
+            edits?.Reset();
             ShowCatalog(catalogue);
         });
-        disconnect.Click += (_, _) =>
+        disconnect.Click += async (_, _) =>
         {
+            if (edits is not null && await edits.BlocksSwitch()) return;
             cqlSession = null;
+            edits?.Reset();
             server.Hide();
             foreach (var pane in panes) pane.Hide();
             endpoint.Password = "";
@@ -421,6 +435,7 @@ public sealed partial class MainWindow
         tables.SelectionChanged += async (_, _) =>
         {
             if (replacing || cqlOperation is not null) return;
+            edits?.Reset();
             ClearResults();
             UpdateControls();
             if (tables.SelectedItem is not CqlWorkspace.Table selected) { details.Text = "Tables"; return; }
@@ -437,6 +452,18 @@ public sealed partial class MainWindow
         export.Click += (_, _) => Export(output.VisibleTable);
         cancel.Click += (_, _) => cqlOperation?.Cancel();
         runCqlQuery = async () => { if (run.IsEnabled) await Read(CqlReadMode.Query); };
+
+        edits = BuildEngineEdits("Cassandra or ScyllaDB", new EngineEditHost(
+            () => cqlSession,
+            () => cqlSession is not null && activeMode == CqlReadMode.Rows && tableAddress is { } shown && ReferenceEquals(shown, tables.SelectedItem) ? shown.Name : null,
+            output,
+            row => rowKeys is not null && rowKeys.TryGetValue(row, out var key) ? key : null,
+            () => cqlOperation is not null,
+            (message, seconds, operation) => Work(message, operation, seconds),
+            text => notice.Text = text,
+            () => Read(CqlReadMode.Rows),
+            () => activeEngineConnections.TryGetValue("cql", out var active) && active.Production,
+            UpdateControls));
 
         // ---- Sidebar, tabs and inspector ----
         engineExplorers[CqlRoute] = EngineExplorer(null, Row(refresh), SidebarGroup("Tables", first: true), SidebarList(tables));
@@ -487,7 +514,7 @@ public sealed partial class MainWindow
         var modeRow = CommandRow([views], [model.Open, options.Open, objects.Open, search.Open, chartToggle, previous, next, copyCsv, export]);
         var queryCard = Surface(Stack(editor.Editor, CommandRow([run, traceQuery, consistency, server.Open, cluster.Open, hotSpots.Open, health.Open, cancel], [editor.Library])), 14);
         heading.Visibility = details.Visibility = Visibility.Collapsed;
-        var layout = EnginePage(strip, header.Root, modeRow, queryCard, notice, objects.Over());
+        var layout = EnginePage(strip, header.Root, modeRow, edits.View, queryCard, notice, objects.Over());
         UpdateControls();
         return layout;
     }
