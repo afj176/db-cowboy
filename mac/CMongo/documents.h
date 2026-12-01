@@ -1,4 +1,6 @@
 #include <mongoc/mongoc.h>
+#include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -10,13 +12,74 @@ static inline char *cowboy_doc_error(const bson_error_t *error) {
     return bson_strdup_printf("%u:%s", error->code, error->message);
 }
 
+// Relaxed Extended JSON as the editor and the diff show it. libbson writes doubles with up to 20 significant digits
+// (0.1 as 0.10000000000000000555); here a finite double is written in the shortest form that reads back to the same
+// value, with ".0" kept on whole values (40.0) as the Windows edition writes them. NaN and Infinity, and every other
+// type, are written as libbson writes them ({"$numberDouble": "NaN"} and so on).
+static inline void cowboy_doc_relaxed_double(bson_string_t *out, double value) {
+    char text[40];
+    snprintf(text, sizeof text, "%.15g", value);
+    if (strtod(text, NULL) != value) snprintf(text, sizeof text, "%.17g", value);
+    bson_string_append(out, text);
+    if (!strpbrk(text, ".eE")) bson_string_append(out, ".0");
+}
+
+static inline void cowboy_doc_relaxed_entries(bson_string_t *out, bson_iter_t *entries, bool array);
+
+static inline void cowboy_doc_relaxed_value(bson_string_t *out, const bson_iter_t *iter) {
+    bson_type_t type = bson_iter_type(iter);
+    if (type == BSON_TYPE_DOUBLE && isfinite(bson_iter_double(iter))) { cowboy_doc_relaxed_double(out, bson_iter_double(iter)); return; }
+    if (type == BSON_TYPE_DOCUMENT || type == BSON_TYPE_ARRAY) {
+        bson_iter_t children;
+        if (bson_iter_recurse(iter, &children)) { cowboy_doc_relaxed_entries(out, &children, type == BSON_TYPE_ARRAY); return; }
+    }
+    // Everything else as libbson writes it: { "v" : <value> } without the wrapper.
+    bson_t wrapper = BSON_INITIALIZER;
+    bson_append_iter(&wrapper, "v", 1, iter);
+    char *text = bson_as_relaxed_extended_json(&wrapper, NULL);
+    bson_destroy(&wrapper);
+    if (!text) { bson_string_append(out, "null"); return; }
+    size_t length = strlen(text);
+    const char *prefix = "{ \"v\" : ";
+    size_t start = strncmp(text, prefix, strlen(prefix)) == 0 ? strlen(prefix) : 0;
+    size_t end = length >= 2 && strcmp(text + length - 2, " }") == 0 ? length - 2 : length;
+    char *value = bson_strndup(text + start, end > start ? end - start : 0);
+    bson_string_append(out, value);
+    bson_free(value);
+    bson_free(text);
+}
+
+static inline void cowboy_doc_relaxed_entries(bson_string_t *out, bson_iter_t *entries, bool array) {
+    bson_string_append(out, array ? "[ " : "{ ");
+    bool first = true;
+    while (bson_iter_next(entries)) {
+        if (!first) bson_string_append(out, ", ");
+        first = false;
+        if (!array) {
+            char *key = bson_utf8_escape_for_json(bson_iter_key(entries), -1);
+            bson_string_append_printf(out, "\"%s\" : ", key ? key : "");
+            bson_free(key);
+        }
+        cowboy_doc_relaxed_value(out, entries);
+    }
+    bson_string_append(out, array ? " ]" : " }");
+}
+
+static inline char *cowboy_doc_relaxed_json(const bson_t *document) {
+    bson_iter_t entries;
+    if (!bson_iter_init(&entries, document)) return NULL;
+    bson_string_t *out = bson_string_new(NULL);
+    cowboy_doc_relaxed_entries(out, &entries, false);
+    return bson_string_free(out, false);
+}
+
 // A document given as Extended JSON (canonical or relaxed) rendered again, relaxed or canonical; NULL with *error set
 // when it isn't valid Extended JSON.
 static inline char *cowboy_doc_convert(const char *json, bool relaxed, char **error) {
     bson_error_t failure;
     bson_t *document = bson_new_from_json((const uint8_t *)json, -1, &failure);
     if (!document) { *error = bson_strdup(failure.message); return NULL; }
-    char *text = relaxed ? bson_as_relaxed_extended_json(document, NULL) : bson_as_canonical_extended_json(document, NULL);
+    char *text = relaxed ? cowboy_doc_relaxed_json(document) : bson_as_canonical_extended_json(document, NULL);
     bson_destroy(document);
     return text;
 }
@@ -62,7 +125,7 @@ static inline bool cowboy_doc_same(const bson_iter_t *a, const bson_iter_t *b) {
     bson_t x = BSON_INITIALIZER, y = BSON_INITIALIZER;
     bson_append_iter(&x, "v", 1, a);
     bson_append_iter(&y, "v", 1, b);
-    char *p = bson_as_relaxed_extended_json(&x, NULL), *q = bson_as_relaxed_extended_json(&y, NULL);
+    char *p = cowboy_doc_relaxed_json(&x), *q = cowboy_doc_relaxed_json(&y);
     bool same = p && q && strcmp(p, q) == 0;
     bson_free(p); bson_free(q);
     bson_destroy(&x); bson_destroy(&y);

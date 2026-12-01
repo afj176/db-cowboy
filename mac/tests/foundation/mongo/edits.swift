@@ -125,6 +125,12 @@ enum MongoEditChecks {
         try refused("An unchanged document", "No changed values") { _ = try session.checkDocument(items, original: edit, text: edit.originalShown!) }
         try refused("Inserting into a view", "is a view") { _ = try session.checkDocument(view, original: nil, text: "{}") }
 
+        // Doubles read as their shortest form (libbson alone would write 0.10000000000000000555), whole ones with ".0".
+        let lassoShown = try await session.snapshotDocument(items, kind: .edit, key: key(#"{"$oid":"650000000000000000000002"}"#)).originalShown!
+        let lassoDocument = try JSON.parse(lassoShown)
+        try require(lassoDocument.member("weight") == .number("0.1") && lassoDocument.member("dims")?.member("length") == .number("12.0"),
+                    "Lasso's doubles were shown wrongly: \(lassoShown)")
+
         // A batch of an edit, two inserts and a delete.
         let generated = try session.checkDocument(items, original: nil, text: #"{"name":"Boots","price":{"$numberDecimal":"42.50"},"when":{"$date":"2025-05-01T00:00:00Z"}}"#)
         let named = try session.checkDocument(items, original: nil, text: #"{"_id":"poncho","name":"Poncho","sizes":[1,2]}"#)
