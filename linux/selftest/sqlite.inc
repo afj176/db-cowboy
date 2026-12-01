@@ -134,6 +134,255 @@ int runSqliteCheck() {
                 }
                 require(bytes(searchFile) == searchBefore, "Searching changed the SQLite file.");
             }
+            // JSON columns, R*Tree, table traits, triggers and views: a separate file with one of each, analysed.
+            {
+                const auto extrasFile = std::filesystem::path(isolated.get()) / "extras.db";
+                struct Removed { std::filesystem::path path; ~Removed() { std::error_code error; std::filesystem::remove(path, error); } } removed{extrasFile};
+                sqlite3* seed = nullptr;
+                require(sqlite3_open(extrasFile.c_str(), &seed) == SQLITE_OK, "Could not create the SQLite extras fixture.");
+                const auto made = sqlite3_exec(seed, R"sql(
+                    CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, customer TEXT NOT NULL, payload TEXT, total REAL,
+                      total_cents INTEGER GENERATED ALWAYS AS (CAST(total * 100 AS INTEGER)) VIRTUAL,
+                      label TEXT GENERATED ALWAYS AS (upper(customer)) STORED);
+                    INSERT INTO orders (customer, payload, total) VALUES
+                      ('ada', '{"items":[{"sku":"A-1","qty":2},{"sku":"B-7","qty":1}],"ship":{"city":"Leeds","express":true},"note":null}', 12.5),
+                      ('bo', '{"items":[],"ship":{"city":"York","express":false}}', 3),
+                      ('cy', '[1,2,3]', 7),
+                      ('di', NULL, 1);
+                    CREATE TABLE plain (id INTEGER PRIMARY KEY, word TEXT, number TEXT);
+                    INSERT INTO plain (word, number) VALUES ('hello', '5'), ('x', '6'), ('y', '7');
+                    CREATE TABLE readings (sensor TEXT, at INTEGER, value REAL, PRIMARY KEY (sensor, at)) STRICT, WITHOUT ROWID;
+                    INSERT INTO readings VALUES ('s1', 1, 0.5), ('s1', 2, 0.7), ('s2', 1, 0.1);
+                    CREATE TABLE "kind""s" (k TEXT) STRICT;
+                    CREATE INDEX orders_customer ON orders (customer);
+                    CREATE INDEX orders_total ON orders (total, customer);
+                    CREATE VIEW big_orders AS SELECT id, customer FROM orders WHERE total > 5;
+                    CREATE VIEW big_names AS SELECT b.customer, p.word FROM big_orders b JOIN plain p ON p.id = b.id;
+                    CREATE TRIGGER orders_audit AFTER INSERT ON orders FOR EACH ROW WHEN NEW.total > 100 BEGIN INSERT INTO plain (word) VALUES (NEW.customer); END;
+                    CREATE TRIGGER "keep readings" BEFORE DELETE ON readings BEGIN SELECT RAISE(ABORT, 'readings are kept'); END;
+                    CREATE TRIGGER big_orders_insert INSTEAD OF INSERT ON big_orders BEGIN
+                      INSERT INTO orders (customer, total) VALUES (NEW.customer, 10);
+                      UPDATE plain SET word = CASE WHEN id = 1 THEN 'x' ELSE word END WHERE id = 1;
+                    END;
+                    CREATE TRIGGER orders_touch AFTER UPDATE OF total, customer ON orders BEGIN UPDATE "plain" SET number = '0' WHERE id = NEW.id; END;
+                    ANALYZE;
+                    CREATE INDEX plain_word ON plain (word);
+                )sql", nullptr, nullptr, nullptr);
+                const bool rtreeBuilt = made == SQLITE_OK && sqlite3_exec(seed, R"sql(
+                    CREATE VIRTUAL TABLE zones USING rtree(id, minX, maxX, minY, maxY, +name);
+                    INSERT INTO zones VALUES (1, 0, 10, 0, 10, 'north'), (2, 5, 15, 5, 15, 'middle'), (3, 20, 30, 0, 5, 'east');
+                    CREATE VIRTUAL TABLE spans USING rtree_i32(id, lo, hi);
+                    INSERT INTO spans VALUES (1, 0, 4), (2, 2, 6), (3, 10, 12);
+                    CREATE VIRTUAL TABLE cubes USING rtree(id, x0, x1, y0, y1, z0, z1);
+                    INSERT INTO cubes VALUES (7, 0, 1, 0, 1, 0, 1);
+                )sql", nullptr, nullptr, nullptr) == SQLITE_OK;
+                // No R*Tree in this build: write the definition alone, as a file made elsewhere would have it.
+                const bool defined = rtreeBuilt || (made == SQLITE_OK && sqlite3_exec(seed, R"sql(
+                    PRAGMA writable_schema=ON;
+                    INSERT INTO sqlite_schema VALUES ('table', 'zones', 'zones', 0, 'CREATE VIRTUAL TABLE zones USING rtree(id, minX, maxX, minY, maxY, +name)');
+                    PRAGMA writable_schema=OFF;
+                )sql", nullptr, nullptr, nullptr) == SQLITE_OK);
+                sqlite3_close(seed);
+                require(made == SQLITE_OK && defined, "Could not fill the SQLite extras fixture.");
+                auto bytes = [](const std::filesystem::path& path) {
+                    std::ifstream in(path, std::ios::binary);
+                    return std::string(std::istreambuf_iterator<char>(in), {});
+                };
+                const auto extrasBefore = bytes(extrasFile);
+                const SqliteWorkspace extras(extrasFile);
+                auto column = [](const SqliteJson::Reading& reading, const char* label) {
+                    const auto found = std::ranges::find_if(reading.columns, [&](const auto& c) { return c.label() == label; });
+                    return found == reading.columns.end() ? SqliteJson::Column{} : *found;
+                };
+
+                // JSON: only orders.payload holds objects or arrays; plain.number holds numbers that are valid JSON but not structured.
+                const auto json = extras.json("", "", 0, nullptr);
+                std::vector<std::string> jsonColumns;
+                for (const auto& c : json.columns) if (SqliteJson::isJson(c)) jsonColumns.push_back(c.label());
+                const auto number = column(json, "plain.number"), payload = column(json, "orders.payload");
+                require(json.available && jsonColumns == std::vector<std::string>{"orders.payload"} &&
+                    number.sampled == 3 && number.valid == 3 && number.structured == 0 && payload.sampled == 3 && payload.valid == 3 && payload.structured == 3,
+                    "SQLite JSON columns were found wrongly.");
+                const auto value = extras.json("orders", "payload", 0, nullptr);
+                auto node = [&](const SqliteJson::Reading& reading, const char* path) {
+                    const auto found = std::ranges::find(reading.nodes, std::string(path), &SqliteJson::Node::path);
+                    return found == reading.nodes.end() ? SqliteJson::Node{} : *found;
+                };
+                const auto sku = node(value, "$.items[0].sku");
+                require(value.moreValues && !value.nodes.empty() && value.nodes[0].path == "$" && value.nodes[0].type == "object" &&
+                    sku.atom == "A-1" && sku.type == "text" && sku.key == "sku" && node(value, "$.ship.express").type == "true" &&
+                    node(value, "$.note").type == "null" && !value.truncated && value.valueBytes > 50,
+                    "The SQLite JSON tree was wrong.");
+                const auto expression = SqliteJson::extract("payload", sku.path);
+                require(expression == "\"payload\" ->> '$.items[0].sku'" &&
+                    extras.query("SELECT " + expression + " FROM orders WHERE id = 1", false, nullptr).rows.at(0).at(0) == "A-1",
+                    "The copied ->> expression didn't read the node's value.");
+                std::map<long long, const SqliteJson::Node*> byId;
+                for (const auto& n : value.nodes) byId[n.id] = &n;
+                const auto tree = SqliteJson::tree(value.nodes, 860);
+                require(std::ranges::count(tree.marks, std::string("Dot"), &FigureMark::kind) == static_cast<long>(value.nodes.size()) &&
+                    std::ranges::any_of(tree.marks, [](const auto& m) { return m.kind == "Dot" && m.key == "$.items[0].sku"; }) &&
+                    SqliteJson::nodeLabel(node(value, "$.items[1]"), byId) == "[1]" && SqliteJson::nodeLabel(value.nodes[0], byId) == "$" &&
+                    std::ranges::count(tree.marks, std::string("Line"), &FigureMark::kind) == 2 * (static_cast<long>(value.nodes.size()) - 1),
+                    "The SQLite JSON tree figure was drawn wrongly.");
+                const auto third = extras.json("orders", "payload", 2, nullptr);
+                const auto jsonReport = SqliteJson::report(third);
+                require(!third.moreValues && third.nodes.size() == 4 && third.nodes[0].type == "array" &&
+                    jsonReport.sections.at(0).table.rows.size() == 4 && jsonReport.sections.at(1).table.rows.size() >= 2 && jsonReport.figure,
+                    "The last SQLite JSON value or its report was wrong.");
+
+                // R*Tree: definitions always; entries, overlap and coverage only when this build has the module.
+                const auto parsed = SqliteRtree::parse("t", "rtree", "CREATE VIRTUAL TABLE t USING rtree(id, \"min x\", maxX, [min y], maxY, +label, +\"two words\")");
+                require(parsed.id == "id" && parsed.problem.empty() &&
+                    parsed.dimensions == std::vector<std::pair<std::string, std::string>>{{"min x", "maxX"}, {"min y", "maxY"}} &&
+                    parsed.auxiliary == std::vector<std::string>{"label", "two words"} &&
+                    !SqliteRtree::parse("u", "rtree", "CREATE VIRTUAL TABLE u USING rtree(id, a)").problem.empty(),
+                    "R*Tree definitions were parsed wrongly.");
+                const std::vector<SqliteRtree::Entry> sample{{1, {0, 0}, {10, 10}}, {2, {5, 5}, {15, 15}}, {3, {20, 0}, {30, 5}}};
+                const auto [pairs, coverage, overlapped] = SqliteRtree::overlap(sample, 0, 1);
+                const auto boxFigure = SqliteRtree::boxes(sample, parsed, 0, 1, 860, 320);
+                require(pairs == 1 && std::fabs(coverage - 225.0 / 450) < .03 && std::fabs(overlapped - 25.0 / 225) < .03 &&
+                    std::ranges::count(boxFigure.marks, std::string("accent"), &FigureMark::role) == 1 &&
+                    std::ranges::count(boxFigure.marks, std::string("Line"), &FigureMark::kind) == 12,
+                    "R*Tree overlap was measured wrongly.");
+                // What a build without R*Tree or JSON shows, whichever build runs this.
+                SqliteRtree::Reading withoutRtree;
+                withoutRtree.tables.push_back(parsed);
+                withoutRtree.chosen = parsed;
+                const auto missing = SqliteRtree::report(withoutRtree);
+                SqliteJson::Reading noJson;
+                noJson.available = false;
+                const auto withoutJson = SqliteJson::report(noJson);
+                require(!missing.figure && missing.caption.find("no R*Tree module") != std::string::npos && missing.sections.at(1).table.rows.size() == 1 &&
+                    withoutJson.caption.find("no JSON functions") != std::string::npos &&
+                    std::ranges::any_of(withoutJson.facts, [](const auto& f) { return f.name == "JSON in this build" && f.value == "No"; }),
+                    "A build without R*Tree or JSON didn't say so.");
+                const auto rtree = extras.rtree("zones", 0, 1, nullptr);
+                if (rtreeBuilt) {
+                    std::vector<std::string> names;
+                    for (const auto& t : rtree.tables) names.push_back(t.name);
+                    const auto zones = std::ranges::find(rtree.tables, std::string("zones"), &SqliteRtree::Table::name);
+                    const auto facts = SqliteRtree::report(rtree).facts;
+                    require(rtree.compiled && names == std::vector<std::string>{"cubes", "spans", "zones"} && zones != rtree.tables.end() &&
+                        zones->rows == 3 && zones->module == "rtree" && zones->auxiliary == std::vector<std::string>{"name"} &&
+                        rtree.chosen && rtree.chosen->name == "zones" && rtree.entries.size() == 3 && rtree.entries[1].min == std::vector<double>{5, 5} &&
+                        std::ranges::any_of(facts, [](const auto& f) { return f.name == "Overlapping pairs" && f.value == "1"; }),
+                        "R*Tree entries were read wrongly.");
+                    const auto cubes = extras.rtree("cubes", 0, 2, nullptr);
+                    const auto spans = extras.rtree("spans", 0, 1, nullptr);
+                    const auto spansReport = SqliteRtree::report(spans);
+                    require(cubes.x == 0 && cubes.y == 2 && cubes.entries.size() == 1 && cubes.entries[0].id == 7 && extras.rtree("cubes", 1, 1, nullptr).y == 2 &&
+                        spans.chosen && spans.chosen->module == "rtree_i32" && spans.chosen->dimensions.size() == 1 && spans.entries.size() == 3 &&
+                        spansReport.figure && std::ranges::count(spansReport.figure->marks, std::string("accent"), &FigureMark::role) == 2,
+                        "Other R*Tree dimensions or a one-dimensional table were drawn wrongly.");
+                } else {
+                    const auto report = SqliteRtree::report(rtree);
+                    require(!rtree.compiled && rtree.tables.size() == 1 && rtree.tables[0].name == "zones" && rtree.tables[0].rows == -1 &&
+                        rtree.entries.empty() && !report.figure && report.caption.find("no R*Tree module") != std::string::npos,
+                        "A build without R*Tree didn't say so.");
+                }
+
+                // Table traits and index statistics.
+                const auto traits = extras.traits(nullptr);
+                auto table = [&](const SqliteTraits::Reading& reading, const char* name) {
+                    const auto found = std::ranges::find(reading.tables, std::string(name), &SqliteTraits::TableTraits::name);
+                    if (found == reading.tables.end()) throw std::runtime_error(std::string("SQLite table traits missed ") + name + ".");
+                    return *found;
+                };
+                const auto orders = table(traits, "orders"), readings = table(traits, "readings"), plain = table(traits, "plain");
+                const auto totalIndex = std::ranges::find(traits.indexes, std::string("orders_total"), &SqliteTraits::IndexStat::index);
+                std::vector<std::string> readingBadges;
+                for (const auto& b : SqliteTraits::badges(readings)) readingBadges.push_back(b.text);
+                require(traits.tableList && traits.analyzed && orders.autoincrement && orders.sequence == 4 && !orders.strict && !orders.withoutRowid &&
+                    orders.virtualColumns == std::vector<std::string>{"total_cents"} && orders.storedColumns == std::vector<std::string>{"label"} &&
+                    readings.strict && readings.withoutRowid && !readings.autoincrement && table(traits, "kind\"s").strict &&
+                    !plain.strict && !plain.withoutRowid && !plain.autoincrement && readingBadges == std::vector<std::string>{"STRICT", "WITHOUT ROWID"} &&
+                    totalIndex != traits.indexes.end() && totalIndex->rows == 4 && totalIndex->columns == "total, customer" &&
+                    totalIndex->perValue == std::vector<double>{1, 1} &&
+                    std::ranges::any_of(traits.indexes, [](const auto& i) { return i.index == "orders_customer"; }) &&
+                    std::ranges::any_of(traits.unanalyzed, [](const auto& u) { return u.index == "plain_word"; }),
+                    "SQLite table traits were wrong.");
+                if (rtreeBuilt)
+                    require(table(traits, "zones").type == "virtual" && table(traits, "zones_node").type == "shadow", "Virtual and shadow tables weren't told apart.");
+                SqliteTraits::IndexStat stat{"t", "i", "a", 1000, {250, 1}};
+                auto oneColumn = stat, unique = stat;
+                oneColumn.perValue = {5};
+                unique.perValue = {1};
+                require(SqliteTraits::parseStat("1000 250 1 unordered") == std::pair<long long, std::vector<double>>{1000, {250, 1}} &&
+                    SqliteTraits::selectivity(stat).second.starts_with("Low") && SqliteTraits::selectivity(stat).second.ends_with("the full key finds one row") &&
+                    SqliteTraits::selectivity(unique).second.starts_with("Unique") && SqliteTraits::selectivity(oneColumn).second == "High" &&
+                    SqliteTraits::options("CREATE TABLE t (a) strict, without  rowid") == std::pair{true, true} &&
+                    SqliteTraits::declaresAutoincrement("CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT)") &&
+                    !SqliteTraits::declaresAutoincrement("CREATE TABLE \"autoincrement\" (a DEFAULT 'AUTOINCREMENT')"),
+                    "SQLite index statistics or CREATE TABLE options were read wrongly.");
+                const auto traitsReport = SqliteTraits::report(traits);
+                require(std::ranges::any_of(traitsReport.figure->marks, [](const auto& m) { return m.kind == "Label" && m.text == "AUTOINCREMENT" && m.key == "orders"; }) &&
+                    traitsReport.sections.at(0).table.rows.size() == traits.indexes.size() + traits.unanalyzed.size(),
+                    "The SQLite table traits report was wrong.");
+                const auto unanalysed = sqlite.traits(nullptr);
+                const auto unanalysedFacts = SqliteTraits::report(unanalysed).facts;
+                require(!unanalysed.analyzed && unanalysed.indexes.empty() && !unanalysed.unanalyzed.empty() &&
+                    std::ranges::any_of(unanalysedFacts, [](const auto& f) { return f.value == "ANALYZE hasn't run on this file"; }) &&
+                    table(unanalysed, "shipping lanes").withoutRowid && table(unanalysed, "ship\"ments").storedColumns == std::vector<std::string>{"copy"},
+                    "A file without ANALYZE didn't say so.");
+
+                // Triggers and views.
+                const auto logic = extras.triggersAndViews(nullptr);
+                auto trigger = [&](const char* name) {
+                    const auto found = std::ranges::find(logic.triggers, std::string(name), &SqliteTriggers::Trigger::name);
+                    if (found == logic.triggers.end()) throw std::runtime_error(std::string("SQLite triggers missed ") + name + ".");
+                    return *found;
+                };
+                const auto audit = trigger("orders_audit"), keep = trigger("keep readings"), instead = trigger("big_orders_insert"), touch = trigger("orders_touch");
+                require(logic.triggers.size() == 4 &&
+                    audit.timing == "AFTER" && audit.event == "INSERT" && audit.table == "orders" && audit.forEachRow && audit.when == "NEW.total > 100" &&
+                    audit.writes == std::vector<std::string>{"plain"} && audit.body.starts_with("INSERT INTO plain") &&
+                    keep.timing == "BEFORE" && keep.event == "DELETE" && keep.table == "readings" && !keep.forEachRow && keep.writes.empty() &&
+                    instead.timing == "INSTEAD OF" && instead.event == "INSERT" && instead.table == "big_orders" &&
+                    instead.writes == std::vector<std::string>{"orders", "plain"} && instead.body.ends_with("WHERE id = 1;") &&
+                    touch.timing == "AFTER" && touch.event == "UPDATE" && touch.columns == "total, customer" && touch.writes == std::vector<std::string>{"plain"},
+                    "SQLite triggers were read wrongly.");
+                auto view = [&](const char* name) {
+                    const auto found = std::ranges::find(logic.views, std::string(name), &SqliteTriggers::View::name);
+                    if (found == logic.views.end()) throw std::runtime_error(std::string("SQLite views missed ") + name + ".");
+                    return *found;
+                };
+                const auto bigOrders = view("big_orders");
+                auto bigNames = view("big_names");
+                std::ranges::sort(bigNames.reads);
+                require(bigOrders.reads == std::vector<std::string>{"orders"} && bigOrders.through.empty() && bigOrders.problem.empty() &&
+                    bigOrders.select.starts_with("SELECT id, customer FROM orders") &&
+                    bigNames.reads == std::vector<std::string>{"orders", "plain"} && bigNames.through == std::vector<std::string>{"big_orders"},
+                    "SQLite view reads were wrong.");
+                const auto logicReport = SqliteTriggers::report(logic);
+                const auto plainLogic = sqlite.triggersAndViews(nullptr);
+                require(std::ranges::count(logicReport.figure->marks, std::string("Dot"), &FigureMark::kind) >= 8 &&
+                    logicReport.sections.at(0).table.rows.size() == 4 && logicReport.sections.at(1).table.rows.size() == 2 &&
+                    plainLogic.triggers.empty() && plainLogic.views.size() == 1 && plainLogic.views[0].name == "outbound",
+                    "The SQLite triggers and views report was wrong.");
+                require(bytes(extrasFile) == extrasBefore, "Reading JSON, R*Tree, traits, triggers or views changed the SQLite file.");
+                std::cout << (rtreeBuilt ? "This SQLite build has R*Tree; entries were read and drawn.\n"
+                    : "This SQLite build has no R*Tree; the definitions-only path was checked.\n");
+            }
+
+            // Recent files: newest first, one per path, at most twelve; a drop opens the first dropped file.
+            {
+                const auto now = g_get_real_time();
+                constexpr gint64 hour = 3600LL * G_USEC_PER_SEC;
+                auto recent = SqliteRecent::add({}, "/data/a.db", 10, now - 3 * hour);
+                recent = SqliteRecent::add(recent, "/data/b.db", 2048, now - 2 * hour);
+                recent = SqliteRecent::add(recent, "/data/a.db", 4096, now);
+                for (int i = 0; i < 20; ++i) recent = SqliteRecent::add(recent, "/old/" + std::to_string(i) + ".db", i, now - (240 + i * 24) * hour);
+                std::unique_ptr<GDateTime, decltype(&g_date_time_unref)> local(g_date_time_new_from_unix_local(now / G_USEC_PER_SEC), g_date_time_unref);
+                std::unique_ptr<char, decltype(&g_free)> clock(g_date_time_format(local.get(), "%H:%M"), g_free);
+                require(recent.size() == SqliteRecent::kept && recent[0].path == "/data/a.db" && recent[0].bytes == 4096 && recent[1].path == "/data/b.db" &&
+                    std::ranges::count(recent, std::string("/data/a.db"), &SqliteRecent::RecentFile::path) == 1 &&
+                    SqliteRecent::fromJson(SqliteRecent::toJson(recent)) == recent && SqliteRecent::toJson(recent).find("\"opened\"") != std::string::npos &&
+                    SqliteRecent::label(recent[0], now) == std::string("a.db · 4.0 KB · today ") + clock.get() &&
+                    SqliteRecent::label(recent[1], now, "Bees").starts_with("Bees (b.db) · 2.0 KB") &&
+                    SqliteRecent::dropped({"/nowhere/missing.db", file}) == file && SqliteRecent::dropped({"/nowhere/missing.db"}).empty(),
+                    "SQLite recent files were kept wrongly.");
+            }
             const auto table = std::ranges::find(overview.relations, "ship\"ments", &SqliteWorkspace::Relation::name);
             require(table != overview.relations.end(), "SQLite did not find the quoted table.");
             const auto columns = sqlite.structure(*table, nullptr);

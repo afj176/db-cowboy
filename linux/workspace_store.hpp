@@ -770,6 +770,24 @@ public:
         writeSettingsFile(engineConnectionsFile, text.data(), text.size());
     }
 
+    // A settings file's text, or nothing when there is none yet. A file that can't be read throws, so it is never replaced.
+    std::optional<std::string> settingsText(const std::string& name) const {
+        gchar* contents = nullptr;
+        gsize size = 0;
+        GError* error = nullptr;
+        if (!g_file_get_contents((directory + "/" + name).c_str(), &contents, &size, &error)) {
+            if (g_error_matches(error, G_FILE_ERROR, G_FILE_ERROR_NOENT)) {
+                g_clear_error(&error);
+                return std::nullopt;
+            }
+            fail(error);
+        }
+        String owned(contents, g_free);
+        return std::string(contents, size);
+    }
+
+    void saveSettingsText(const std::string& name, const std::string& text) const { writeSettingsFile(name, text.data(), text.size()); }
+
     static constexpr const char* engineSavedQueriesFile = "engine-saved-queries.json";
 
     std::vector<EngineSavedQuery> engineSavedQueries() const {

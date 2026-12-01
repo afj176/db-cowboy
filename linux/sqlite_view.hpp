@@ -9,12 +9,14 @@
 #include "workspace_shortcut.hpp"
 
 #include "sqlite_workspace.hpp"
+#include "sqlite_recent.hpp"
 #include "relational_grid.hpp"
 #include "sql_language.hpp"
 
 #include <gtk/gtk.h>
 
 #include <functional>
+#include <mutex>
 
 class SqliteView : public EnginePage {
     struct Operation { std::function<void(GCancellable*)> work; std::function<void()> show; std::string error; };
@@ -25,6 +27,9 @@ class SqliteView : public EnginePage {
     GtkWidget *choose{}, *close{}, *refresh{}, *browse{}, *columns{}, *definition{}, *previous{}, *next{};
     GtkWidget *indexes{}, *foreignKeys{};
     GtkWidget *runQuery{}, *plan{}, *integrity{}, *space{}, *capabilities{}, *search{}, *cancel{}, *exportCsv{}, *exportJson{}, *chart{};
+    GtkWidget *jsonTool{}, *rtreeTool{}, *traitsTool{}, *logicTool{}, *recentButton{}, *recentList{};
+    std::vector<SqliteRecent::RecentFile> recent;
+    bool recentReadable = true;
     std::unique_ptr<GCancellable, decltype(&g_object_unref)> operation{nullptr, g_object_unref};
     std::shared_ptr<const SqliteWorkspace> session;
     std::vector<SqliteWorkspace::Relation> relations;
@@ -71,7 +76,9 @@ class SqliteView : public EnginePage {
     void controls() const {
         const bool idle = !operation, loaded = session != nullptr, relation = selected() != nullptr;
         gtk_widget_set_sensitive(choose, idle);
-        for (auto widget : {close, refresh, relationList, editor, integrity, space, capabilities, search}) gtk_widget_set_sensitive(widget, idle && loaded);
+        for (auto widget : {close, refresh, relationList, editor, integrity, space, capabilities, search, jsonTool, rtreeTool, traitsTool, logicTool})
+            gtk_widget_set_sensitive(widget, idle && loaded);
+        gtk_widget_set_sensitive(recentButton, idle);
         if (queries) queries->setSensitive(idle && loaded);
         for (auto widget : {browse, columns, definition}) gtk_widget_set_sensitive(widget, idle && relation);
         for (auto widget : {indexes, foreignKeys}) gtk_widget_set_sensitive(widget, idle && relation && selected()->kind == "table");
@@ -162,8 +169,352 @@ class SqliteView : public EnginePage {
             if (queries) queries->connect(path);
             showSchema(std::move(file->overview));
             announceConnected(path, session->name());
+            remember(std::filesystem::absolute(path).string(), static_cast<long long>(file->overview.bytes));
         });
     }
+
+    // Recent files (README, SQLite recent files): kept in local settings only, newest first, with size and when opened.
+    void loadRecent() {
+        const auto settings = connectionLibrary() ? connectionLibrary()->settings() : nullptr;
+        if (!settings) return;
+        try {
+            if (const auto text = settings->settingsText(SqliteRecent::file)) recent = SqliteRecent::fromJson(*text);
+        } catch (const std::exception&) {
+            recent.clear();
+            recentReadable = false;  // left as it is, never replaced by a shorter list
+        }
+    }
+
+    void remember(const std::string& path, long long bytes) {
+        recent = SqliteRecent::add(recent, path, bytes, g_get_real_time());
+        keepRecent();
+    }
+
+    void keepRecent() {
+        const auto settings = connectionLibrary() ? connectionLibrary()->settings() : nullptr;
+        if (!settings || !recentReadable) return;
+        try { settings->saveSettingsText(SqliteRecent::file, SqliteRecent::toJson(recent)); }
+        catch (const std::exception&) { set(status, gtk_label_get_text(GTK_LABEL(status)) + std::string(" · Recent files are kept for this session only.")); }
+    }
+
+    // Fills the Recent files popover each time it opens, so "today" and saved names stay current.
+    void showRecent() {
+        while (auto child = gtk_widget_get_first_child(recentList)) gtk_box_remove(GTK_BOX(recentList), child);
+        const auto now = g_get_real_time();
+        for (const auto& file : recent) {
+            std::string savedName;
+            if (connectionLibrary())
+                for (const auto& item : connectionLibrary()->forEngine("sqlite")) if (item.address == file.path) { savedName = item.name; break; }
+            std::error_code error;
+            const bool exists = std::filesystem::is_regular_file(file.path, error);
+            auto item = gtk_button_new_with_label((SqliteRecent::label(file, now, savedName) + (exists ? "" : " · missing")).c_str());
+            gtk_widget_add_css_class(item, "flat");
+            gtk_label_set_xalign(GTK_LABEL(gtk_button_get_child(GTK_BUTTON(item))), 0);
+            gtk_widget_set_tooltip_text(item, file.path.c_str());
+            gtk_widget_set_sensitive(item, exists && !operation);
+            g_object_set_data_full(G_OBJECT(item), "recent-path", g_strdup(file.path.c_str()), g_free);
+            g_signal_connect(item, "clicked", G_CALLBACK(+[](GtkButton* button, gpointer data) {
+                auto view = static_cast<SqliteView*>(data);
+                gtk_menu_button_popdown(GTK_MENU_BUTTON(view->recentButton));
+                view->connectAddress(static_cast<const char*>(g_object_get_data(G_OBJECT(button), "recent-path")));
+            }), this);
+            gtk_box_append(GTK_BOX(recentList), item);
+        }
+        if (recent.empty()) {
+            auto empty = label("No recent files yet");
+            gtk_widget_add_css_class(empty, "dim-label");
+            gtk_box_append(GTK_BOX(recentList), empty);
+            return;
+        }
+        auto clear = gtk_button_new_with_label("Clear recent files");
+        gtk_widget_add_css_class(clear, "flat");
+        g_signal_connect(clear, "clicked", G_CALLBACK(+[](GtkButton*, gpointer data) {
+            auto view = static_cast<SqliteView*>(data);
+            view->recent.clear();
+            view->keepRecent();
+            gtk_menu_button_popdown(GTK_MENU_BUTTON(view->recentButton));
+        }), this);
+        gtk_box_append(GTK_BOX(recentList), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+        gtk_box_append(GTK_BOX(recentList), clear);
+    }
+
+    // Selects a table or view in the sidebar from a figure, closing the window it was picked in.
+    void openRelation(const std::shared_ptr<InsightWindow::State>& state, const std::string& name) {
+        const auto match = std::ranges::find(relations, name, &SqliteWorkspace::Relation::name);
+        if (match == relations.end()) return;
+        gtk_window_destroy(GTK_WINDOW(state->window));
+        auto list = GTK_LIST_BOX(relationList);
+        gtk_list_box_select_row(list, gtk_list_box_get_row_at_index(list, static_cast<int>(match - relations.begin())));
+    }
+
+    static GtkWidget* picker(const char* name, int width) {
+        auto widget = gtk_drop_down_new(G_LIST_MODEL(gtk_string_list_new(nullptr)), nullptr);
+        gtk_accessible_update_property(GTK_ACCESSIBLE(widget), GTK_ACCESSIBLE_PROPERTY_LABEL, name, -1);
+        gtk_widget_set_tooltip_text(widget, name);
+        gtk_widget_set_size_request(widget, width, -1);
+        return widget;
+    }
+
+    static void fill(GtkWidget* dropDown, const std::vector<std::string>& items, guint selected) {
+        auto list = gtk_string_list_new(nullptr);
+        for (const auto& item : items) gtk_string_list_append(list, item.c_str());
+        gtk_drop_down_set_model(GTK_DROP_DOWN(dropDown), G_LIST_MODEL(list));
+        g_object_unref(list);
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(dropDown), items.empty() ? GTK_INVALID_LIST_POSITION : selected);
+    }
+
+    // What the JSON window asks for and what its last read found; the worker thread reads it under the lock.
+    struct JsonRequest {
+        std::mutex lock;
+        std::string table, column;
+        long long position = 0;
+        bool more = false, filling = false;
+        std::vector<SqliteJson::Column> columns;
+        GtkWidget *picker{}, *previous{}, *next{};
+        std::weak_ptr<InsightWindow::State> window;
+        SqliteView* view{};
+    };
+
+    struct RtreeRequest {
+        std::mutex lock;
+        std::string table;
+        int x = 0, y = 1;
+        bool filling = false;
+        std::vector<std::string> tables;
+        std::vector<std::pair<int, int>> pairs;
+        std::vector<std::string> pairLabels;
+        GtkWidget *tablePicker{}, *axesPicker{};
+        std::weak_ptr<InsightWindow::State> window;
+    };
+
+public:
+    // JSON columns (README, SQLite JSON): one value of a JSON column as a tree; clicking a node copies its ->> expression.
+    std::shared_ptr<InsightWindow::State> openJson() {
+        if (!session) return nullptr;
+        auto request = std::make_shared<JsonRequest>();
+        request->view = this;
+        auto tools = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        request->picker = picker("SQLite JSON column", 280);
+        request->previous = gtk_button_new_with_label("Previous value");
+        request->next = gtk_button_new_with_label("Next value");
+        for (auto widget : {request->picker, request->previous, request->next}) gtk_box_append(GTK_BOX(tools), widget);
+        auto state = InsightWindow::open(window, "SQLite JSON", session->name() + " · JSON columns",
+            [request, current = session](GCancellable* cancel) {
+                std::string table, column;
+                long long position;
+                {
+                    std::lock_guard guard(request->lock);
+                    table = request->table; column = request->column; position = request->position;
+                }
+                auto reading = current->json(table, column, position, cancel);
+                if (!reading.chosen) {
+                    const auto first = std::ranges::find_if(reading.columns, SqliteJson::isJson);
+                    if (first != reading.columns.end()) reading = current->json(first->table, first->name, 0, cancel);
+                }
+                std::lock_guard guard(request->lock);
+                request->columns.clear();
+                for (const auto& c : reading.columns) if (SqliteJson::isJson(c)) request->columns.push_back(c);
+                request->table = reading.chosen ? reading.chosen->table : "";
+                request->column = reading.chosen ? reading.chosen->name : "";
+                request->position = reading.position;
+                request->more = reading.moreValues;
+                return SqliteJson::report(reading);
+            },
+            [this, request](const std::shared_ptr<InsightWindow::State>&, const std::string& path) {
+                std::lock_guard guard(request->lock);
+                if (request->column.empty()) return;
+                const auto expression = SqliteJson::extract(request->column, path);
+                gdk_clipboard_set_text(gtk_widget_get_clipboard(GTK_WIDGET(window)), expression.c_str());
+                set(status, "Copied " + expression);
+            }, tools);
+        request->window = state;
+        state->after = [request](const std::shared_ptr<InsightWindow::State>&) {
+            std::vector<std::string> labels;
+            guint selected = 0;
+            bool previous, next;
+            {
+                std::lock_guard guard(request->lock);
+                for (size_t i = 0; i < request->columns.size(); ++i) {
+                    labels.push_back(request->columns[i].label());
+                    if (request->columns[i].table == request->table && request->columns[i].name == request->column) selected = static_cast<guint>(i);
+                }
+                previous = !request->column.empty() && request->position > 0;
+                next = !request->column.empty() && request->more;
+            }
+            request->filling = true;
+            fill(request->picker, labels, selected);
+            request->filling = false;
+            gtk_widget_set_sensitive(request->previous, previous);
+            gtk_widget_set_sensitive(request->next, next);
+            if (request->view) set(request->view->status, std::to_string(labels.size()) + " JSON columns");
+        };
+        gtk_widget_set_sensitive(request->previous, false);
+        gtk_widget_set_sensitive(request->next, false);
+        auto holder = new std::shared_ptr<JsonRequest>(request);
+        g_object_set_data_full(G_OBJECT(state->window), "sqlite-json-request", holder, +[](gpointer data) {
+            auto held = static_cast<std::shared_ptr<JsonRequest>*>(data);
+            (*held)->view = nullptr;
+            delete held;
+        });
+        g_signal_connect(request->picker, "notify::selected", G_CALLBACK(+[](GtkDropDown* dropDown, GParamSpec*, gpointer data) {
+            auto request = static_cast<JsonRequest*>(data);
+            if (request->filling) return;
+            const auto index = gtk_drop_down_get_selected(dropDown);
+            auto state = request->window.lock();
+            if (!state || state->pending) return;
+            {
+                std::lock_guard guard(request->lock);
+                if (index >= request->columns.size()) return;
+                request->table = request->columns[index].table;
+                request->column = request->columns[index].name;
+                request->position = 0;
+            }
+            InsightWindow::read(state);
+        }), request.get());
+        for (auto [button, step] : {std::pair{request->previous, -1}, std::pair{request->next, 1}}) {
+            g_object_set_data(G_OBJECT(button), "json-step", GINT_TO_POINTER(step));
+            g_signal_connect(button, "clicked", G_CALLBACK(+[](GtkButton* button, gpointer data) {
+                auto request = static_cast<JsonRequest*>(data);
+                auto state = request->window.lock();
+                if (!state || state->pending) return;
+                {
+                    std::lock_guard guard(request->lock);
+                    request->position = std::max(0LL, request->position + GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "json-step")));
+                }
+                InsightWindow::read(state);
+            }), request.get());
+        }
+        return state;
+    }
+
+    // R*Tree (README, SQLite R*Tree): entries drawn as boxes on two dimensions.
+    std::shared_ptr<InsightWindow::State> openRtree() {
+        if (!session) return nullptr;
+        auto request = std::make_shared<RtreeRequest>();
+        auto tools = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        request->tablePicker = picker("SQLite R*Tree table", 240);
+        request->axesPicker = picker("R*Tree dimensions drawn", 300);
+        gtk_box_append(GTK_BOX(tools), request->tablePicker);
+        gtk_box_append(GTK_BOX(tools), request->axesPicker);
+        auto state = InsightWindow::open(window, "SQLite R*Tree", session->name() + " · R*Tree tables",
+            [request, current = session](GCancellable* cancel) {
+                std::string table;
+                int x, y;
+                {
+                    std::lock_guard guard(request->lock);
+                    table = request->table; x = request->x; y = request->y;
+                }
+                const auto reading = current->rtree(table, x, y, cancel);
+                std::lock_guard guard(request->lock);
+                request->tables.clear();
+                for (const auto& t : reading.tables) request->tables.push_back(t.name);
+                request->table = reading.chosen ? reading.chosen->name : "";
+                request->x = reading.x;
+                request->y = reading.y;
+                request->pairs.clear();
+                request->pairLabels.clear();
+                if (reading.chosen) {
+                    const auto& d = reading.chosen->dimensions;
+                    for (int i = 0; i < static_cast<int>(d.size()); ++i)
+                        for (int j = i + 1; j < static_cast<int>(d.size()); ++j) {
+                            request->pairs.emplace_back(i, j);
+                            request->pairLabels.push_back(d[i].first + "–" + d[i].second + " across, " + d[j].first + "–" + d[j].second + " up");
+                        }
+                }
+                return SqliteRtree::report(reading);
+            }, {}, tools, 340);
+        request->window = state;
+        state->after = [request, this](const std::shared_ptr<InsightWindow::State>& current) {
+            std::vector<std::string> tables, pairs;
+            guint table = 0, pair = 0;
+            {
+                std::lock_guard guard(request->lock);
+                tables = request->tables;
+                pairs = request->pairLabels;
+                if (const auto at = std::ranges::find(tables, request->table); at != tables.end()) table = static_cast<guint>(at - tables.begin());
+                const std::pair<int, int> drawn{std::min(request->x, request->y), std::max(request->x, request->y)};
+                if (const auto at = std::ranges::find(request->pairs, drawn); at != request->pairs.end()) pair = static_cast<guint>(at - request->pairs.begin());
+            }
+            request->filling = true;
+            fill(request->tablePicker, tables, table);
+            fill(request->axesPicker, pairs, pair);
+            request->filling = false;
+            gtk_widget_set_sensitive(request->axesPicker, pairs.size() > 1);
+            if (current->window && pageShown) {
+                const auto& facts = current->report.facts;
+                const auto compiled = std::ranges::find(facts, std::string("R*Tree in this build"), &ServerFact::name);
+                set(status, tables.empty() ? "No R*Tree tables in this file." :
+                    compiled != facts.end() && compiled->value == "No" ? "This SQLite build has no R*Tree module." : "R*Tree entries drawn");
+            }
+        };
+        auto holder = new std::shared_ptr<RtreeRequest>(request);
+        g_object_set_data_full(G_OBJECT(state->window), "sqlite-rtree-request", holder, +[](gpointer data) {
+            delete static_cast<std::shared_ptr<RtreeRequest>*>(data);
+        });
+        g_signal_connect(request->tablePicker, "notify::selected", G_CALLBACK(+[](GtkDropDown* dropDown, GParamSpec*, gpointer data) {
+            auto request = static_cast<RtreeRequest*>(data);
+            if (request->filling) return;
+            auto state = request->window.lock();
+            if (!state || state->pending) return;
+            {
+                std::lock_guard guard(request->lock);
+                const auto index = gtk_drop_down_get_selected(dropDown);
+                if (index >= request->tables.size()) return;
+                request->table = request->tables[index];
+                request->x = 0;
+                request->y = 1;
+            }
+            InsightWindow::read(state);
+        }), request.get());
+        g_signal_connect(request->axesPicker, "notify::selected", G_CALLBACK(+[](GtkDropDown* dropDown, GParamSpec*, gpointer data) {
+            auto request = static_cast<RtreeRequest*>(data);
+            if (request->filling) return;
+            auto state = request->window.lock();
+            if (!state || state->pending) return;
+            {
+                std::lock_guard guard(request->lock);
+                const auto index = gtk_drop_down_get_selected(dropDown);
+                if (index >= request->pairs.size()) return;
+                std::tie(request->x, request->y) = request->pairs[index];
+            }
+            InsightWindow::read(state);
+        }), request.get());
+        return state;
+    }
+
+    // Table traits (README, SQLite table traits): badges per table and each index's selectivity from sqlite_stat1.
+    std::shared_ptr<InsightWindow::State> openTraits() {
+        if (!session) return nullptr;
+        auto state = InsightWindow::open(window, "SQLite table traits", session->name() + " · table traits and index selectivity",
+            [current = session](GCancellable* cancel) { return SqliteTraits::report(current->traits(cancel)); },
+            [this](const std::shared_ptr<InsightWindow::State>& state, const std::string& table) { openRelation(state, table); });
+        state->after = [this](const std::shared_ptr<InsightWindow::State>& current) {
+            if (!current->window || !pageShown) return;
+            const auto& facts = current->report.facts;
+            const auto tables = std::ranges::find(facts, std::string("Tables"), &ServerFact::name);
+            const auto stats = std::ranges::find(facts, std::string("Index statistics"), &ServerFact::name);
+            if (tables != facts.end() && stats != facts.end()) set(status, tables->value + " tables · " + stats->value);
+        };
+        return state;
+    }
+
+    // Triggers and views (README, SQLite triggers and views).
+    std::shared_ptr<InsightWindow::State> openLogic() {
+        if (!session) return nullptr;
+        auto state = InsightWindow::open(window, "SQLite triggers and views", session->name() + " · triggers and views",
+            [current = session](GCancellable* cancel) { return SqliteTriggers::report(current->triggersAndViews(cancel)); },
+            [this](const std::shared_ptr<InsightWindow::State>& state, const std::string& name) { openRelation(state, name); });
+        state->after = [this](const std::shared_ptr<InsightWindow::State>& current) {
+            if (!current->window || !pageShown) return;
+            const auto& facts = current->report.facts;
+            const auto triggers = std::ranges::find(facts, std::string("Triggers"), &ServerFact::name);
+            const auto views = std::ranges::find(facts, std::string("Views"), &ServerFact::name);
+            if (triggers != facts.end() && views != facts.end()) set(status, triggers->value + " triggers · " + views->value + " views");
+        };
+        return state;
+    }
+
+private:
 
     void read(unsigned target, bool showStructure) {
         if (!session || !selected()) return;
@@ -319,6 +670,25 @@ public:
         const auto enabled = [](GtkWidget* widget) { return gtk_widget_is_sensitive(widget); };
         openPath(path);
         if (!wait() || !session || relations.size() != 4 || !enabled(integrity)) return false;
+        // The JSON, R*Tree, traits and triggers-and-views windows read the fixture; the file is remembered as recent.
+        const auto fact = [](const InsightReport& report, const char* name) {
+            const auto found = std::ranges::find(report.facts, std::string(name), &ServerFact::name);
+            return found == report.facts.end() ? std::string() : found->value;
+        };
+        for (auto [opener, name, value] : {std::tuple{&SqliteView::openJson, "JSON columns", "0"}, std::tuple{&SqliteView::openRtree, "R*Tree tables", "0"},
+                std::tuple{&SqliteView::openTraits, "Index statistics", "ANALYZE hasn't run on this file"}, std::tuple{&SqliteView::openLogic, "Views", "1"}}) {
+            auto insight = (this->*opener)();
+            if (!insight || !awaitOperation([&] { return static_cast<bool>(insight->pending); }) || fact(insight->report, name) != value) {
+                g_printerr("SQLite %s window read wrongly.\n", name);
+                return false;
+            }
+            gtk_window_destroy(GTK_WINDOW(insight->window));
+        }
+        if (recent.empty() || recent.front().path != std::filesystem::absolute(path).string() || recent.front().bytes <= 0) return false;
+        if (const auto settings = connectionLibrary() ? connectionLibrary()->settings() : nullptr) {
+            const auto saved = settings->settingsText(SqliteRecent::file);
+            if (!saved || SqliteRecent::fromJson(*saved).front() != recent.front()) return false;
+        }
         const auto table = std::ranges::find(relations, "ship\"ments", &SqliteWorkspace::Relation::name);
         if (table == relations.end()) return false;
         auto list = GTK_LIST_BOX(relationList);
@@ -443,6 +813,17 @@ public:
             view->announceDisconnected();
             view->controls();
         }));
+        recentButton = gtk_menu_button_new();
+        gtk_menu_button_set_label(GTK_MENU_BUTTON(recentButton), "Recent files");
+        gtk_widget_set_tooltip_text(recentButton, "SQLite files opened recently. You can also drop a file on the window to open it.");
+        gtk_accessible_update_property(GTK_ACCESSIBLE(recentButton), GTK_ACCESSIBLE_PROPERTY_LABEL, "Recent SQLite files", -1);
+        recentList = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+        auto recentPopover = gtk_popover_new();
+        gtk_popover_set_child(GTK_POPOVER(recentPopover), recentList);
+        gtk_menu_button_set_popover(GTK_MENU_BUTTON(recentButton), recentPopover);
+        g_signal_connect_swapped(recentPopover, "show", G_CALLBACK(+[](SqliteView* view) { view->showRecent(); }), this);
+        gtk_box_append(GTK_BOX(connection), recentButton);
+        loadRecent();
         cancel = button(connection, "Cancel", G_CALLBACK(+[](SqliteView* view) {
             if (view->operation) g_cancellable_cancel(view->operation.get());
         }));
@@ -511,6 +892,18 @@ public:
         gtk_widget_set_tooltip_text(search, "FTS5 tables with their tokenizer, and a full-text search ranked by bm25 with the matches marked");
         for (auto tool : {refresh, integrity, space, capabilities, search}) gtk_widget_add_css_class(tool, "flat");
         gtk_box_append(GTK_BOX(explorer), schemaTools);
+        auto fileTools = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+        gtk_widget_add_css_class(fileTools, "sidebar-tools");
+        jsonTool = button(fileTools, "JSON", G_CALLBACK(+[](SqliteView* view) { view->openJson(); }));
+        gtk_widget_set_tooltip_text(jsonTool, "Columns that hold JSON, found with json_valid over a sample, and one value drawn as a tree with each node's ->> path");
+        rtreeTool = button(fileTools, "R*Tree", G_CALLBACK(+[](SqliteView* view) { view->openRtree(); }));
+        gtk_widget_set_tooltip_text(rtreeTool, "R*Tree tables with their entries drawn as boxes, so coverage and overlap show");
+        traitsTool = button(fileTools, "Traits", G_CALLBACK(+[](SqliteView* view) { view->openTraits(); }));
+        gtk_widget_set_tooltip_text(traitsTool, "STRICT, WITHOUT ROWID, AUTOINCREMENT and generated columns for each table, and each index's selectivity from sqlite_stat1");
+        logicTool = button(fileTools, "Triggers and views", G_CALLBACK(+[](SqliteView* view) { view->openLogic(); }));
+        gtk_widget_set_tooltip_text(logicTool, "Each trigger's timing, event and body, and each view's definition and the tables it reads");
+        for (auto tool : {jsonTool, rtreeTool, traitsTool, logicTool}) gtk_widget_add_css_class(tool, "flat");
+        gtk_box_append(GTK_BOX(explorer), fileTools);
         sidebarRoot = explorer;
 
         // Content: Rows / Columns / Indexes / Foreign keys, the SQL editor, then results.
