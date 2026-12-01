@@ -5,6 +5,8 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Windows.ApplicationModel.DataTransfer;
+using Windows.Storage;
 using Windows.Storage.Pickers;
 
 namespace DbCowboy;
@@ -52,6 +54,38 @@ public sealed partial class MainWindow
         var search = new InsightPane(capabilities.Over(), "Search", "Search this file's full-text tables",
             "FTS5 tables with their tokenizer, and a full-text search ranked by bm25 with the matches marked",
             Row(searchTable, searchText, runSearch));
+        // JSON columns (README, SQLite JSON): one value of a JSON column as a tree; clicking a node copies its ->> expression.
+        var jsonColumn = new ComboBox { Header = "JSON column", MinWidth = 220 };
+        AutomationProperties.SetName(jsonColumn, "SQLite JSON column");
+        var jsonPrevious = Button("Previous value");
+        var jsonNext = Button("Next value");
+        jsonPrevious.VerticalAlignment = jsonNext.VerticalAlignment = VerticalAlignment.Bottom;
+        var json = new InsightPane(search.Over(), "JSON", "Show the JSON columns in this SQLite file",
+            "Columns that hold JSON, found with json_valid over a sample, and one value drawn as a tree with each node's ->> path",
+            Row(jsonColumn, jsonPrevious, jsonNext));
+        // R*Tree (README, SQLite R*Tree): entries drawn as boxes on two dimensions.
+        var rtreeTable = new ComboBox { Header = "R*Tree table", MinWidth = 200 };
+        AutomationProperties.SetName(rtreeTable, "SQLite R*Tree table");
+        var rtreeAxes = new ComboBox { Header = "Dimensions drawn", MinWidth = 240 };
+        AutomationProperties.SetName(rtreeAxes, "R*Tree dimensions drawn");
+        var rtree = new InsightPane(json.Over(), "R*Tree", "Show this SQLite file's R*Tree tables",
+            "R*Tree tables with their entries drawn as boxes, so coverage and overlap show", Row(rtreeTable, rtreeAxes), figureHeight: 340);
+        // Table traits (README, SQLite table traits) and triggers and views (README, SQLite triggers and views).
+        var traits = new InsightPane(rtree.Over(), "Traits", "Show each SQLite table's traits and how selective each index is",
+            "STRICT, WITHOUT ROWID, AUTOINCREMENT and generated columns for each table, and each index's selectivity from sqlite_stat1");
+        var logic = new InsightPane(traits.Over(), "Triggers and views", "Show this SQLite file's triggers and views",
+            "Each trigger's timing, event and body, and each view's definition and the tables it reads");
+        InsightPane[] panes = [space, capabilities, search, json, rtree, traits, logic];
+        void Present(InsightPane pane, InsightReport report)
+        {
+            foreach (var other in panes) if (other != pane) other.Hide();
+            pane.Show(report);
+        }
+        List<SqliteJson.Column> jsonColumns = [];
+        long jsonPosition = 0;
+        bool jsonMore = false, filling = false;
+        List<(int X, int Y)> rtreePairs = [];
+        List<SqliteRecentFile> recentList = Store.Load<List<SqliteRecentFile>>(SqliteRecent.File, []) ?? [];
         AutomationProperties.SetName(relations, "SQLite tables and views");
         var resultHeading = Text("Results", 15);
         var rows = Button("Rows");
@@ -68,7 +102,7 @@ public sealed partial class MainWindow
         var export = Button("Export visible rows");
         bool replacing = false, pagination = false, more = false, showingPlan = false;
         // Any other result replaces a plan on screen.
-        output.ViewChanged += () => { space.Hide(); capabilities.Hide(); search.Hide(); };
+        output.ViewChanged += () => { foreach (var pane in panes) pane.Hide(); };
         output.ViewChanged += () => { if (planView.Visibility == Visibility.Visible && !showingPlan) { planView.Visibility = Visibility.Collapsed; chartHost.Visibility = Visibility.Visible; } };
         int page = 0;
 
@@ -79,6 +113,11 @@ public sealed partial class MainWindow
             openFile.IsEnabled = idle;
             closeFile.IsEnabled = refresh.IsEnabled = relations.IsEnabled = integrity.IsEnabled = space.Open.IsEnabled = space.Refresh.IsEnabled = capabilities.Open.IsEnabled = capabilities.Refresh.IsEnabled =
                 search.Open.IsEnabled = search.Refresh.IsEnabled = runSearch.IsEnabled = idle && connected;
+            foreach (var pane in new[] { json, rtree, traits, logic }) pane.Open.IsEnabled = pane.Refresh.IsEnabled = idle && connected;
+            jsonColumn.IsEnabled = rtreeTable.IsEnabled = idle && connected;
+            rtreeAxes.IsEnabled = idle && connected && rtreePairs.Count > 1;
+            jsonPrevious.IsEnabled = idle && connected && jsonColumn.SelectedItem is not null && jsonPosition > 0;
+            jsonNext.IsEnabled = idle && connected && jsonColumn.SelectedItem is not null && jsonMore;
             sql.IsEnabled = idle && connected;
             rows.IsEnabled = structure.IsEnabled = definition.IsEnabled = idle && selected;
             indexes.IsEnabled = foreignKeys.IsEnabled = idle && selected && relations.SelectedItem is SqliteWorkspace.Relation { Kind: "table" };
@@ -205,7 +244,7 @@ public sealed partial class MainWindow
             if (sqliteSession is not { } session) return;
             var measure = await Task.Run(() => session.Space(token), token);
             token.ThrowIfCancellationRequested();
-            space.Show(SqliteSpace.Report(measure));
+            Present(space, SqliteSpace.Report(measure));
             notice.Text = measure.Measured ? $"{measure.Items.Count:N0} tables and indexes measured" : "This SQLite build has no dbstat table; showing file totals.";
         }, seconds: 60);
         space.Open.Click += async (_, _) => await MeasureSpace();
@@ -214,7 +253,7 @@ public sealed partial class MainWindow
             if (sqliteSession is not { } session) return;
             var reading = await Task.Run(() => session.Capabilities(token), token);
             token.ThrowIfCancellationRequested();
-            capabilities.Show(SqliteCapabilities.Report(reading, Path.GetFileName(session.FilePath)));
+            Present(capabilities, SqliteCapabilities.Report(reading, Path.GetFileName(session.FilePath)));
             notice.Text = $"SQLite {reading.Version} · {reading.Options.Count:N0} compile options";
         }, seconds: 60);
         capabilities.Open.Click += async (_, _) => await ReadCapabilities();
@@ -232,7 +271,7 @@ public sealed partial class MainWindow
             if (run && searchTable.SelectedItem is string table && !string.IsNullOrWhiteSpace(searchText.Text))
                 found = await Task.Run(() => session.FullText(table, searchText.Text, SearchHits.DefaultLimit, token), token);
             token.ThrowIfCancellationRequested();
-            search.Show(SqliteSearch.Report(reading, found, ""));
+            Present(search, SqliteSearch.Report(reading, found, ""));
             notice.Text = found is null ? $"{names.Count:N0} FTS5 tables" : $"{found.Hits.Count:N0} matches in {found.Target}";
         }, seconds: 60);
         search.Open.Click += async (_, _) => await Search(false);
@@ -240,12 +279,95 @@ public sealed partial class MainWindow
         runSearch.Click += async (_, _) => await Search(true);
         searchText.KeyDown += async (_, e) => { if (e.Key == Windows.System.VirtualKey.Enter) { e.Handled = true; await Search(true); } };
         space.RefreshRequested += async () => await MeasureSpace();
-        space.Figure.Picked += key =>
+        void OpenRelation(InsightPane pane, string key)
         {
             if ((relations.ItemsSource as IEnumerable<SqliteWorkspace.Relation>)?.FirstOrDefault(r => r.Name == key) is not { } relation) return;
-            space.Hide();
+            pane.Hide();
             relations.SelectedItem = relation;
+        }
+        space.Figure.Picked += key => OpenRelation(space, key);
+
+        Task ReadJson(long position) => Work("Reading JSON columns…", async token =>
+        {
+            if (sqliteSession is not { } session) return;
+            var chosen = jsonColumns.FirstOrDefault(c => c.Label == jsonColumn.SelectedItem as string);
+            var reading = await Task.Run(() =>
+            {
+                var read = session.Json(chosen?.Table, chosen?.Name, position, token);
+                return read.Chosen is null && read.Columns.FirstOrDefault(SqliteJson.IsJson) is { } first ? session.Json(first.Table, first.Name, 0, token) : read;
+            }, token);
+            token.ThrowIfCancellationRequested();
+            jsonColumns = reading.Columns.Where(SqliteJson.IsJson).ToList();
+            jsonPosition = reading.Position;
+            jsonMore = reading.MoreValues;
+            filling = true;
+            jsonColumn.ItemsSource = jsonColumns.Select(c => c.Label).ToList();
+            jsonColumn.SelectedItem = reading.Chosen?.Label;
+            filling = false;
+            Present(json, SqliteJson.Report(reading));
+            notice.Text = !reading.Available ? "This SQLite build has no JSON functions." : $"{jsonColumns.Count:N0} JSON columns";
+        }, seconds: 60);
+        json.Open.Click += async (_, _) => await ReadJson(jsonPosition);
+        json.RefreshRequested += async () => await ReadJson(jsonPosition);
+        jsonColumn.SelectionChanged += async (_, _) => { if (!filling) await ReadJson(0); };
+        jsonPrevious.Click += async (_, _) => await ReadJson(Math.Max(0, jsonPosition - 1));
+        jsonNext.Click += async (_, _) => await ReadJson(jsonPosition + 1);
+        json.Figure.Picked += path =>
+        {
+            if (jsonColumns.FirstOrDefault(c => c.Label == jsonColumn.SelectedItem as string) is not { } column) return;
+            var data = new DataPackage();
+            var expression = SqliteJson.Extract(column.Name, path);
+            data.SetText(expression);
+            SafeClipboard.Set(data);
+            notice.Text = $"Copied {expression}";
         };
+
+        Task ReadRtree() => Work("Reading R*Tree tables…", async token =>
+        {
+            if (sqliteSession is not { } session) return;
+            var name = rtreeTable.SelectedItem as string;
+            var (x, y) = rtreeAxes.SelectedIndex is >= 0 and var index && index < rtreePairs.Count ? rtreePairs[index] : (0, 1);
+            var reading = await Task.Run(() => session.Rtree(name, x, y, token), token);
+            token.ThrowIfCancellationRequested();
+            filling = true;
+            rtreeTable.ItemsSource = reading.Tables.Select(t => t.Name).ToList();
+            rtreeTable.SelectedItem = reading.Chosen?.Name;
+            var dimensions = reading.Chosen?.Dimensions ?? [];
+            rtreePairs = [.. Enumerable.Range(0, dimensions.Count).SelectMany(i => Enumerable.Range(i + 1, Math.Max(0, dimensions.Count - i - 1)).Select(j => (i, j)))];
+            rtreeAxes.ItemsSource = rtreePairs.Select(p => $"{dimensions[p.X].Min}–{dimensions[p.X].Max} across, {dimensions[p.Y].Min}–{dimensions[p.Y].Max} up").ToList();
+            rtreeAxes.SelectedIndex = rtreePairs.IndexOf((Math.Min(reading.X, reading.Y), Math.Max(reading.X, reading.Y)));
+            filling = false;
+            Present(rtree, SqliteRtree.Report(reading));
+            notice.Text = reading.Tables.Count == 0 ? "No R*Tree tables in this file." : !reading.Compiled ? "This SQLite build has no R*Tree module." : $"{reading.Entries.Count:N0} entries drawn";
+        }, seconds: 60);
+        rtree.Open.Click += async (_, _) => await ReadRtree();
+        rtree.RefreshRequested += async () => await ReadRtree();
+        rtreeTable.SelectionChanged += async (_, _) => { if (!filling) { filling = true; rtreeAxes.SelectedIndex = -1; filling = false; await ReadRtree(); } };
+        rtreeAxes.SelectionChanged += async (_, _) => { if (!filling) await ReadRtree(); };
+
+        Task ReadTraits() => Work("Reading table traits…", async token =>
+        {
+            if (sqliteSession is not { } session) return;
+            var reading = await Task.Run(() => session.Traits(token), token);
+            token.ThrowIfCancellationRequested();
+            Present(traits, SqliteTraits.Report(reading));
+            notice.Text = reading.Analyzed ? $"{reading.Tables.Count:N0} tables · {reading.Indexes.Count:N0} indexes analysed" : $"{reading.Tables.Count:N0} tables · ANALYZE hasn't run on this file";
+        }, seconds: 60);
+        traits.Open.Click += async (_, _) => await ReadTraits();
+        traits.RefreshRequested += async () => await ReadTraits();
+        traits.Figure.Picked += key => OpenRelation(traits, key);
+
+        Task ReadLogic() => Work("Reading triggers and views…", async token =>
+        {
+            if (sqliteSession is not { } session) return;
+            var reading = await Task.Run(() => session.TriggersAndViews(token), token);
+            token.ThrowIfCancellationRequested();
+            Present(logic, SqliteTriggers.Report(reading));
+            notice.Text = $"{reading.Triggers.Count:N0} triggers · {reading.Views.Count:N0} views";
+        }, seconds: 60);
+        logic.Open.Click += async (_, _) => await ReadLogic();
+        logic.RefreshRequested += async () => await ReadLogic();
+        logic.Figure.Picked += key => OpenRelation(logic, key);
 
         Task CheckIntegrity() => Work("Checking SQLite file integrity…", async token =>
         {
@@ -270,11 +392,68 @@ public sealed partial class MainWindow
             await OpenPath(path);
             return sqliteSession is not null && !ReferenceEquals(before, sqliteSession);
         }, path => (path, ""), () => sqliteSession is { } open ? Path.GetFileName(open.FilePath) : null);
+        // Recent files (README, SQLite recent files): kept in local settings only, newest first, with size and when opened.
+        var recentFiles = new DropDownButton { Content = "Recent files", VerticalAlignment = VerticalAlignment.Bottom };
+        AutomationProperties.SetName(recentFiles, "Recent SQLite files");
+        ToolTipService.SetToolTip(recentFiles, "SQLite files opened recently. You can also drop a file on the window to open it.");
+        var recentMenu = new MenuFlyout();
+        recentFiles.Flyout = recentMenu;
+        recentMenu.Opening += (_, _) =>
+        {
+            recentMenu.Items.Clear();
+            foreach (var file in recentList)
+            {
+                var savedName = EngineConnections.Ordered(engineConnections, "sqlite").FirstOrDefault(c => string.Equals(c.Address, file.Path, StringComparison.OrdinalIgnoreCase))?.Name;
+                var exists = File.Exists(file.Path);
+                var item = new MenuFlyoutItem { Text = SqliteRecent.Label(file, DateTimeOffset.Now, savedName) + (exists ? "" : " · missing"), IsEnabled = exists && sqliteOperation is null };
+                ToolTipService.SetToolTip(item, file.Path);
+                var path = file.Path;
+                item.Click += async (_, _) => await OpenPath(path);
+                recentMenu.Items.Add(item);
+            }
+            if (recentList.Count == 0) { recentMenu.Items.Add(new MenuFlyoutItem { Text = "No recent files yet", IsEnabled = false }); return; }
+            recentMenu.Items.Add(new MenuFlyoutSeparator());
+            var clear = new MenuFlyoutItem { Text = "Clear recent files" };
+            clear.Click += (_, _) => { recentList = []; KeepRecent(); };
+            recentMenu.Items.Add(clear);
+        };
+        void KeepRecent()
+        {
+            try { Store.Write(SqliteRecent.File, recentList); }
+            catch (Exception) { notice.Text += " · Recent files are kept for this session only."; }
+        }
+        // Dropping a file anywhere on the window opens it here, read-only.
+        root.AllowDrop = true;
+        root.DragOver += (_, e) =>
+        {
+            if (!e.DataView.Contains(StandardDataFormats.StorageItems)) return;
+            e.AcceptedOperation = DataPackageOperation.Link;
+            e.DragUIOverride.Caption = "Open in SQLite (read-only)";
+        };
+        root.Drop += async (_, e) =>
+        {
+            if (!e.DataView.Contains(StandardDataFormats.StorageItems)) return;
+            var deferral = e.GetDeferral();
+            IReadOnlyList<IStorageItem> items;
+            try { items = await e.DataView.GetStorageItemsAsync(); }
+            finally { deferral.Complete(); }
+            if (SqliteRecent.Dropped(items.OfType<IStorageFile>().Select(f => f.Path)) is not { } dropped) { status.Text = "Drop a SQLite database file to open it."; return; }
+            Navigate(SqliteRoute);
+            await OpenPath(dropped);
+        };
+
         Task OpenPath(string path) => Work("Reading SQLite file…", async token =>
         {
             var session = new SqliteWorkspace(path);
             var schema = await Task.Run(() => session.Discover(token), token);
             token.ThrowIfCancellationRequested();
+            foreach (var pane in panes) pane.Hide();
+            jsonColumns = []; jsonPosition = 0; jsonMore = false; rtreePairs = [];
+            filling = true;
+            jsonColumn.ItemsSource = null; rtreeTable.ItemsSource = null; rtreeAxes.ItemsSource = null;
+            filling = false;
+            recentList = SqliteRecent.Add(recentList, session.FilePath, schema.FileBytes, DateTimeOffset.Now);
+            KeepRecent();
             relations.ItemsSource = null;
             sqliteSession = session;
             sql.Text = "";
@@ -372,13 +551,13 @@ public sealed partial class MainWindow
         inspectors[SqliteRoute] = RowInspector(output, () => (relations.SelectedItem as SqliteWorkspace.Relation)?.Name ?? "Result", "Select a row to see each value here.");
 
         // ---- Page: file strip, object header, view switch, query, result ----
-        var strip = Surface(ScrollTools(Row(saved.Picker, openFile, closeFile, integrity, saved.Save, saved.Remove, saved.Badge)), 12);
+        var strip = Surface(ScrollTools(Row(saved.Picker, openFile, recentFiles, closeFile, integrity, saved.Save, saved.Remove, saved.Badge)), 12);
         engineConnectionStrips[SqliteRoute] = strip;
         var views = SegmentedButtons(0, rows, structure, indexes, foreignKeys);
-        var modeRow = CommandRow([views], [space.Open, capabilities.Open, search.Open, chartToggle, definition, previous, next, export]);
+        var modeRow = CommandRow([views], [space.Open, capabilities.Open, search.Open, json.Open, rtree.Open, traits.Open, logic.Open, chartToggle, definition, previous, next, export]);
         var sqlCard = Surface(Stack(sql.Editor, CommandRow([execute, explain, cancel], [sql.Library])), 14);
         resultHeading.Visibility = Visibility.Collapsed;
-        var layout = EnginePage(strip, header.Root, modeRow, sqlCard, notice, search.Over());
+        var layout = EnginePage(strip, header.Root, modeRow, sqlCard, notice, logic.Over());
         UpdateControls();
         return layout;
     }

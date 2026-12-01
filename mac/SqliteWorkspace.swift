@@ -490,6 +490,448 @@ struct SqliteWorkspace: Sendable {
         guard try Data(contentsOf: file) == before else { throw Failure("Searching changed the SQLite file.") }
     }
 
+    private struct TableKind { var name: String, type: String, columns: Int64, withoutRowid: Bool, strict: Bool }
+
+    private static func tableSql(_ connection: Connection) throws -> [String: String] {
+        var sql: [String: String] = [:]
+        for row in try connection.read("SELECT name, coalesce(sql, '') FROM main.sqlite_schema WHERE type = 'table' AND substr(name, 1, 7) <> 'sqlite_'",
+                                       limit: 100_000, textLimit: .max).rows { sql[row[0]] = row[1] }
+        return sql
+    }
+
+    /// The file's tables as PRAGMA table_list names them (table, virtual or shadow), or from sqlite_schema before SQLite 3.37.
+    private static func tableKinds(_ connection: Connection, _ sqlOf: [String: String]) throws -> (tables: [TableKind], tableList: Bool) {
+        func ordered(_ list: [TableKind]) -> [TableKind] { list.sorted { $0.name.lowercased() != $1.name.lowercased() ? $0.name.lowercased() < $1.name.lowercased() : $0.name < $1.name } }
+        if sqlite3_libversion_number() >= 3_037_000, let listed = try? connection.read("PRAGMA main.table_list", limit: 100_000, textLimit: .max) {
+            let tables = listed.rows.filter { !$0[1].hasPrefix("sqlite_") && $0[2] != "view" }.map {
+                TableKind(name: $0[1], type: $0[2], columns: Int64($0[3]) ?? -1, withoutRowid: $0[4] != "0", strict: $0[5] != "0")
+            }
+            return (ordered(tables), true)
+        }
+        let tables = sqlOf.map { name, sql -> TableKind in
+            let options = SqliteTraits.options(sql)
+            return TableKind(name: name, type: sql.uppercased().hasPrefix("CREATE VIRTUAL") ? "virtual" : "table", columns: -1,
+                             withoutRowid: options.withoutRowid, strict: options.strict)
+        }
+        return (ordered(tables), false)
+    }
+
+    /// The file's JSON columns, found with json_valid over a sample of each table, and when a column is given, the value
+    /// at `position` among its JSON values as json_tree nodes (README, SQLite JSON).
+    func json(table: String?, column: String?, position: Int64) throws -> SqliteJson.Reading {
+        let connection = try openConnection()
+        connection.deadline = ContinuousClock.now.advanced(by: .seconds(60))
+        var reading = SqliteJson.Reading()
+        reading.version = String(cString: sqlite3_libversion())
+        do {
+            _ = try connection.read("SELECT json_valid('[]')", limit: 1)
+        } catch let error as Failure where error.errorDescription?.contains("no such function") == true {
+            reading.available = false
+            return reading
+        }
+        let sqlOf = try Self.tableSql(connection)
+        for kind in try Self.tableKinds(connection, sqlOf).tables where kind.type == "table" && reading.columns.count < 400 {
+            let columns = try connection.read("PRAGMA main.table_xinfo(\(Self.identifier(kind.name)))", limit: 2000, textLimit: .max).rows.filter { $0[6] != "1" }
+            for column in columns {
+                try Task.checkCancellation()
+                let counts = try connection.read(SqliteJson.sampleQuery(table: Self.identifier(kind.name), column: Self.identifier(column[1])), limit: 1).rows.first ?? []
+                func count(_ i: Int) -> Int64 { i < counts.count ? Int64(counts[i]) ?? 0 : 0 }
+                reading.columns.append(SqliteJson.Column(table: kind.name, name: column[1], declaredType: column[2], sampled: count(0), valid: count(1), structured: count(2)))
+            }
+        }
+        guard let table, let column else { return reading }
+        reading.chosen = reading.columns.first { $0.table == table && $0.name == column }
+            ?? SqliteJson.Column(table: table, name: column, declaredType: "", sampled: 0, valid: 0, structured: 0)
+        reading.position = max(0, position)
+        let values = try connection.read("SELECT v FROM (SELECT \(Self.identifier(column)) AS v FROM main.\(Self.identifier(table))) WHERE typeof(v) = 'text' AND json_valid(v) LIMIT 2 OFFSET \(reading.position)",
+                                         limit: 2, textLimit: .max)
+        reading.moreValues = values.rows.count > 1
+        guard let value = values.rows.first?.first else { return reading }
+        reading.valueBytes = value.utf8.count
+        let tree = try connection.read("SELECT id, coalesce(parent, -1), coalesce(key, ''), type, coalesce(atom, ''), fullkey FROM json_tree(?1) ORDER BY id LIMIT \(SqliteJson.nodeLimit + 1)",
+                                       limit: SqliteJson.nodeLimit, textLimit: .max, bindings: [value])
+        reading.truncated = tree.truncated
+        reading.nodes = tree.rows.map { SqliteJson.Node(id: Int64($0[0]) ?? 0, parent: Int64($0[1]) ?? -1, key: $0[2], type: $0[3], atom: $0[4], path: $0[5]) }
+        return reading
+    }
+
+    /// The file's R*Tree tables from their definitions, and when this build has R*Tree, the entries of one table (README,
+    /// SQLite R*Tree). x and y are the dimensions to draw.
+    func rtree(table: String?, x: Int, y: Int) throws -> SqliteRtree.Reading {
+        let connection = try openConnection()
+        connection.deadline = ContinuousClock.now.advanced(by: .seconds(60))
+        var reading = SqliteRtree.Reading()
+        reading.compiled = try connection.read("PRAGMA compile_options", limit: 1000).rows.contains { $0[0] == "ENABLE_RTREE" }
+        for row in try connection.read("SELECT name, sql FROM main.sqlite_schema WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%' ORDER BY name",
+                                       limit: 10_000, textLimit: .max).rows {
+            let module = SqliteCapabilities.moduleOf(row[1])
+            if module == "rtree" || module == "rtree_i32" { reading.tables.append(SqliteRtree.parse(name: row[0], module: module, sql: row[1])) }
+        }
+        var i = 0
+        while i < reading.tables.count && reading.compiled {
+            try Task.checkCancellation()
+            if reading.tables[i].problem.isEmpty {
+                do {
+                    reading.tables[i].rows = Int64(try connection.read("SELECT count(*) FROM main.\(Self.identifier(reading.tables[i].name))", limit: 1).rows.first?.first ?? "") ?? -1
+                } catch let error as Failure {
+                    let message = error.errorDescription ?? ""
+                    if message.contains("no such module") { reading.compiled = false } else { reading.tables[i].problem = message }
+                }
+            }
+            i += 1
+        }
+        reading.chosen = reading.tables.first { $0.name == table } ?? reading.tables.first
+        guard let chosen = reading.chosen, chosen.problem.isEmpty, reading.compiled else { return reading }
+        let dimensions = chosen.dimensions.count
+        reading.x = min(max(x, 0), dimensions - 1)
+        if dimensions < 2 {
+            reading.y = 0
+        } else {
+            let picked = min(max(y, 0), dimensions - 1)
+            reading.y = picked != reading.x ? picked : (reading.x + 1) % dimensions
+        }
+        let columns = ([chosen.id] + chosen.dimensions.flatMap { [$0.min, $0.max] }).map(Self.identifier).joined(separator: ", ")
+        let entries = try connection.read("SELECT \(columns) FROM main.\(Self.identifier(chosen.name)) ORDER BY 1 LIMIT \(SqliteRtree.entryLimit + 1)",
+                                          limit: SqliteRtree.entryLimit, textLimit: .max)
+        reading.truncated = entries.truncated
+        reading.entries = entries.rows.map { row in
+            SqliteRtree.Entry(id: Int64(row[0]) ?? 0, min: (0..<dimensions).map { Double(row[1 + 2 * $0]) ?? 0 },
+                              max: (0..<dimensions).map { Double(row[2 + 2 * $0]) ?? 0 })
+        }
+        return reading
+    }
+
+    /// Each table's traits (STRICT, WITHOUT ROWID, generated columns, AUTOINCREMENT) and each index's sqlite_stat1
+    /// statistics when ANALYZE has run (README, SQLite table traits).
+    func traits() throws -> SqliteTraits.Reading {
+        let connection = try openConnection()
+        connection.deadline = ContinuousClock.now.advanced(by: .seconds(60))
+        var reading = SqliteTraits.Reading()
+        let sqlOf = try Self.tableSql(connection)
+        let (tables, tableList) = try Self.tableKinds(connection, sqlOf)
+        reading.tableList = tableList
+        let internals = Set(try connection.read("SELECT name FROM main.sqlite_schema WHERE type = 'table' AND substr(name, 1, 7) = 'sqlite_'",
+                                                limit: 1000, textLimit: .max).rows.map { $0[0] })
+        var sequences: [String: Int64] = [:]
+        if internals.contains("sqlite_sequence") {
+            let read = try connection.read("SELECT name, seq FROM main.sqlite_sequence", limit: 100_000, textLimit: .max)
+            for (index, row) in read.rows.enumerated() where !read.isNull(row: index, column: 0) { sequences[row[0]] = Int64(row[1]) ?? 0 }
+        }
+        for kind in tables {
+            try Task.checkCancellation()
+            var generatedVirtual: [String] = [], generatedStored: [String] = []
+            var columns = kind.columns
+            if kind.type != "virtual" {
+                columns = 0
+                for row in try connection.read("PRAGMA main.table_xinfo(\(Self.identifier(kind.name)))", limit: 2000, textLimit: .max).rows where row[6] != "1" {
+                    columns += 1
+                    if row[6] == "2" { generatedVirtual.append(row[1]) }
+                    if row[6] == "3" { generatedStored.append(row[1]) }
+                }
+            }
+            let autoincrement = kind.type == "table" && (SqliteTraits.declaresAutoincrement(sqlOf[kind.name] ?? "") || sequences[kind.name] != nil)
+            reading.tables.append(SqliteTraits.TableTraits(name: kind.name, type: kind.type, strict: kind.strict, withoutRowid: kind.withoutRowid,
+                                                           virtualColumns: generatedVirtual, storedColumns: generatedStored,
+                                                           autoincrement: autoincrement, sequence: sequences[kind.name], columns: columns))
+        }
+        reading.analyzed = internals.contains("sqlite_stat1")
+        var stats: [String: String] = [:]
+        if reading.analyzed {
+            let read = try connection.read("SELECT idx, stat FROM main.sqlite_stat1 WHERE idx IS NOT NULL", limit: 100_000, textLimit: .max)
+            for (index, row) in read.rows.enumerated() where !read.isNull(row: index, column: 1) { stats[row[0]] = row[1] }
+        }
+        for index in try connection.read("SELECT name, tbl_name FROM main.sqlite_schema WHERE type = 'index' ORDER BY tbl_name, name", limit: 100_000, textLimit: .max).rows {
+            let info = try connection.read("PRAGMA main.index_info(\(Self.identifier(index[0])))", limit: 2000, textLimit: .max)
+            let columns = info.rows.enumerated().map { info.isNull(row: $0.offset, column: 2) ? "(expression)" : $0.element[2] }.joined(separator: ", ")
+            if let stat = stats[index[0]] {
+                let parsed = SqliteTraits.parseStat(stat)
+                reading.indexes.append(SqliteTraits.IndexStat(table: index[1], index: index[0], columns: columns, rows: parsed.rows, perValue: parsed.perValue))
+            } else {
+                reading.unanalyzed.append(SqliteTraits.Unanalyzed(table: index[1], index: index[0], columns: columns))
+            }
+        }
+        return reading
+    }
+
+    private final class ReadLog {
+        var reads: [(table: String, origin: String)] = []
+    }
+
+    /// Every trigger and view with its definition, and the tables each view reads: SQLite reports each table it would
+    /// read to the authorizer while preparing SELECT * from the view, which is never run (README, SQLite triggers and views).
+    func triggersAndViews() throws -> SqliteTriggers.Reading {
+        let connection = try openConnection()
+        connection.deadline = ContinuousClock.now.advanced(by: .seconds(60))
+        var reading = SqliteTriggers.Reading()
+        let objects = try connection.read("SELECT type, name, tbl_name, coalesce(sql, '') FROM main.sqlite_schema WHERE type IN ('trigger', 'view', 'table') ORDER BY name COLLATE NOCASE, name",
+                                          limit: 100_000, textLimit: .max).rows
+        reading.tables = objects.filter { $0[0] == "table" && !$0[1].hasPrefix("sqlite_") }.map { $0[1] }
+        let viewNames = Set(objects.filter { $0[0] == "view" }.map { $0[1].lowercased() })
+        reading.triggers = objects.filter { $0[0] == "trigger" }.map { SqliteTriggers.parseTrigger(name: $0[1], table: $0[2], sql: $0[3]) }
+        let log = ReadLog()
+        try connection.check(sqlite3_set_authorizer(connection.db, { context, action, first, function, _, origin in
+            if action == SQLITE_READ, let context {
+                Unmanaged<ReadLog>.fromOpaque(context).takeUnretainedValue().reads.append((first.map { String(cString: $0) } ?? "", origin.map { String(cString: $0) } ?? ""))
+            }
+            if action == SQLITE_SELECT || action == SQLITE_READ || action == SQLITE_RECURSIVE { return SQLITE_OK }
+            if action == SQLITE_FUNCTION, function.map({ String(cString: $0).lowercased() }) != "load_extension" { return SQLITE_OK }
+            return SQLITE_DENY
+        }, Unmanaged.passUnretained(log).toOpaque()))
+        defer { _ = sqlite3_set_authorizer(connection.db, nil, nil) }
+        for object in objects where object[0] == "view" {
+            try Task.checkCancellation()
+            log.reads.removeAll()
+            var statement: OpaquePointer?
+            let status = sqlite3_prepare_v2(connection.db, "SELECT * FROM main.\(Self.identifier(object[1]))", -1, &statement, nil)
+            let problem = status == SQLITE_OK ? "" : String(cString: sqlite3_errmsg(connection.db))
+            sqlite3_finalize(statement)
+            var reads: [String] = [], through: [String] = []
+            func add(_ name: String, to list: inout [String]) {
+                if !name.isEmpty, !list.contains(where: { $0.lowercased() == name.lowercased() }) { list.append(name) }
+            }
+            for read in log.reads where !viewNames.contains(read.table.lowercased()) { add(read.table, to: &reads) }
+            for name in log.reads.map(\.origin) + log.reads.map(\.table).filter({ viewNames.contains($0.lowercased()) })
+                where name.lowercased() != object[1].lowercased() { add(name, to: &through) }
+            reading.views.append(SqliteTriggers.View(name: object[1], sql: object[3], select: SqliteTriggers.viewSelect(object[3]),
+                                                     reads: reads, through: through, problem: problem))
+        }
+        withExtendedLifetime(log) {}
+        return reading
+    }
+
+    /// JSON columns, R*Tree, table traits, triggers and views against their own small file, analysed. R*Tree tables are
+    /// made when this build has the module; otherwise only a definition is written, as a file made elsewhere would have
+    /// it. The file must be unchanged afterwards. Also checks the recent-files list.
+    private static func checkExtras(in directory: URL) throws {
+        let file = directory.appendingPathComponent("extras.db")
+        var writer: OpaquePointer?
+        guard sqlite3_open_v2(file.path, &writer, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK, let writer else {
+            throw Failure("Couldn't create the extras fixture.")
+        }
+        let seed = #"""
+            CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, customer TEXT NOT NULL, payload TEXT, total REAL,
+              total_cents INTEGER GENERATED ALWAYS AS (CAST(total * 100 AS INTEGER)) VIRTUAL,
+              label TEXT GENERATED ALWAYS AS (upper(customer)) STORED);
+            INSERT INTO orders (customer, payload, total) VALUES
+              ('ada', '{"items":[{"sku":"A-1","qty":2},{"sku":"B-7","qty":1}],"ship":{"city":"Leeds","express":true},"note":null}', 12.5),
+              ('bo', '{"items":[],"ship":{"city":"York","express":false}}', 3),
+              ('cy', '[1,2,3]', 7),
+              ('di', NULL, 1);
+            CREATE TABLE plain (id INTEGER PRIMARY KEY, word TEXT, number TEXT);
+            INSERT INTO plain (word, number) VALUES ('hello', '5'), ('x', '6'), ('y', '7');
+            CREATE TABLE readings (sensor TEXT, at INTEGER, value REAL, PRIMARY KEY (sensor, at)) STRICT, WITHOUT ROWID;
+            INSERT INTO readings VALUES ('s1', 1, 0.5), ('s1', 2, 0.7), ('s2', 1, 0.1);
+            CREATE TABLE "kind""s" (k TEXT) STRICT;
+            CREATE INDEX orders_customer ON orders (customer);
+            CREATE INDEX orders_total ON orders (total, customer);
+            CREATE VIEW big_orders AS SELECT id, customer FROM orders WHERE total > 5;
+            CREATE VIEW big_names AS SELECT b.customer, p.word FROM big_orders b JOIN plain p ON p.id = b.id;
+            CREATE TRIGGER orders_audit AFTER INSERT ON orders FOR EACH ROW WHEN NEW.total > 100 BEGIN INSERT INTO plain (word) VALUES (NEW.customer); END;
+            CREATE TRIGGER "keep readings" BEFORE DELETE ON readings BEGIN SELECT RAISE(ABORT, 'readings are kept'); END;
+            CREATE TRIGGER big_orders_insert INSTEAD OF INSERT ON big_orders BEGIN
+              INSERT INTO orders (customer, total) VALUES (NEW.customer, 10);
+              UPDATE plain SET word = CASE WHEN id = 1 THEN 'x' ELSE word END WHERE id = 1;
+            END;
+            CREATE TRIGGER orders_touch AFTER UPDATE OF total, customer ON orders BEGIN UPDATE "plain" SET number = '0' WHERE id = NEW.id; END;
+            ANALYZE;
+            CREATE INDEX plain_word ON plain (word);
+            """#
+        guard sqlite3_exec(writer, seed, nil, nil, nil) == SQLITE_OK else {
+            let message = String(cString: sqlite3_errmsg(writer))
+            sqlite3_close_v2(writer)
+            throw Failure("Couldn't create the extras fixture: \(message)")
+        }
+        let rtreeBuilt = sqlite3_exec(writer, """
+            CREATE VIRTUAL TABLE zones USING rtree(id, minX, maxX, minY, maxY, +name);
+            INSERT INTO zones VALUES (1, 0, 10, 0, 10, 'north'), (2, 5, 15, 5, 15, 'middle'), (3, 20, 30, 0, 5, 'east');
+            CREATE VIRTUAL TABLE spans USING rtree_i32(id, lo, hi);
+            INSERT INTO spans VALUES (1, 0, 4), (2, 2, 6), (3, 10, 12);
+            CREATE VIRTUAL TABLE cubes USING rtree(id, x0, x1, y0, y1, z0, z1);
+            INSERT INTO cubes VALUES (7, 0, 1, 0, 1, 0, 1);
+            """, nil, nil, nil) == SQLITE_OK
+        if !rtreeBuilt {
+            // No R*Tree in this build: write the definition alone, as a file made elsewhere would have it.
+            let defined = sqlite3_exec(writer, """
+                PRAGMA writable_schema=ON;
+                INSERT INTO sqlite_schema VALUES ('table', 'zones', 'zones', 0, 'CREATE VIRTUAL TABLE zones USING rtree(id, minX, maxX, minY, maxY, +name)');
+                PRAGMA writable_schema=OFF;
+                """, nil, nil, nil)
+            guard defined == SQLITE_OK else {
+                let message = String(cString: sqlite3_errmsg(writer))
+                sqlite3_close_v2(writer)
+                throw Failure("Couldn't write the R*Tree definition: \(message)")
+            }
+        }
+        sqlite3_close_v2(writer)
+        let before = try Data(contentsOf: file)
+        let extras = try SqliteWorkspace(file: file)
+
+        // JSON: only orders.payload holds objects or arrays; plain.number holds numbers that are valid JSON but not structured.
+        let json = try extras.json(table: nil, column: nil, position: 0)
+        func describe(_ columns: [SqliteJson.Column]) -> String { columns.map { "\($0.label):\($0.sampled):\($0.valid):\($0.structured)" }.joined(separator: " / ") }
+        guard json.available, json.columns.filter(SqliteJson.isJson).map(\.label) == ["orders.payload"],
+              json.columns.contains(where: { $0.label == "plain.number" && $0.sampled == 3 && $0.valid == 3 && $0.structured == 0 }),
+              json.columns.contains(where: { $0.label == "orders.payload" && $0.sampled == 3 && $0.valid == 3 && $0.structured == 3 }) else {
+            throw Failure("SQLite JSON columns were found wrongly: \(describe(json.columns))")
+        }
+        let value = try extras.json(table: "orders", column: "payload", position: 0)
+        let sku = value.nodes.first { $0.path == "$.items[0].sku" }
+        guard value.moreValues, value.nodes.first?.path == "$", value.nodes.first?.type == "object",
+              sku?.atom == "A-1", sku?.type == "text", sku?.key == "sku",
+              value.nodes.contains(where: { $0.path == "$.ship.express" && $0.type == "true" }),
+              value.nodes.contains(where: { $0.path == "$.note" && $0.type == "null" }), !value.truncated, value.valueBytes > 50, let sku else {
+            throw Failure("The SQLite JSON tree was wrong: \(value.nodes.map { "\($0.id)<\($0.parent):\($0.path):\($0.type):\($0.atom)" }.joined(separator: " / "))")
+        }
+        let expression = SqliteJson.extract("payload", sku.path)
+        guard expression == "\"payload\" ->> '$.items[0].sku'",
+              try extras.query("SELECT \(expression) FROM orders WHERE id = 1", explain: false).rows.first?.first == "A-1" else {
+            throw Failure("The copied ->> expression didn't read the node's value.")
+        }
+        var byId: [Int64: SqliteJson.Node] = [:]
+        for node in value.nodes { byId[node.id] = node }
+        let tree = SqliteJson.tree(value.nodes, width: 860)
+        guard tree.marks.filter({ $0.kind == "Dot" }).count == value.nodes.count, tree.marks.contains(where: { $0.kind == "Dot" && $0.key == "$.items[0].sku" }),
+              let second = value.nodes.first(where: { $0.path == "$.items[1]" }), SqliteJson.nodeLabel(second, byId) == "[1]",
+              SqliteJson.nodeLabel(value.nodes[0], byId) == "$", tree.marks.filter({ $0.kind == "Line" }).count == 2 * (value.nodes.count - 1) else {
+            throw Failure("The SQLite JSON tree figure was drawn wrongly.")
+        }
+        let third = try extras.json(table: "orders", column: "payload", position: 2)
+        let jsonReport = SqliteJson.report(third)
+        guard !third.moreValues, third.nodes.first?.type == "array", third.nodes.count == 4, jsonReport.sections[0].table.rows.count == 4,
+              jsonReport.sections[1].table.rows.count >= 2, jsonReport.figure != nil else {
+            throw Failure("The last SQLite JSON value or its report was wrong.")
+        }
+
+        // R*Tree: definitions always; entries, overlap and coverage only when this build has the module.
+        let parsed = SqliteRtree.parse(name: "t", module: "rtree", sql: "CREATE VIRTUAL TABLE t USING rtree(id, \"min x\", maxX, [min y], maxY, +label, +\"two words\")")
+        guard parsed.id == "id", parsed.problem.isEmpty, parsed.dimensions == [.init(min: "min x", max: "maxX"), .init(min: "min y", max: "maxY")],
+              parsed.auxiliary == ["label", "two words"], !SqliteRtree.parse(name: "u", module: "rtree", sql: "CREATE VIRTUAL TABLE u USING rtree(id, a)").problem.isEmpty else {
+            throw Failure("R*Tree definitions were parsed wrongly.")
+        }
+        let boxes = [SqliteRtree.Entry(id: 1, min: [0, 0], max: [10, 10]), SqliteRtree.Entry(id: 2, min: [5, 5], max: [15, 15]), SqliteRtree.Entry(id: 3, min: [20, 0], max: [30, 5])]
+        let measured = SqliteRtree.overlap(boxes, x: 0, y: 1)
+        let boxFigure = SqliteRtree.boxes(boxes, table: parsed, x: 0, y: 1, width: 860, height: 320)
+        guard measured.pairs == 1, abs(measured.coverage - 225.0 / 450) < 0.03, abs(measured.overlapped - 25.0 / 225) < 0.03,
+              boxFigure.marks.filter({ $0.role == "accent" }).count == 1, boxFigure.marks.filter({ $0.kind == "Line" }).count == 12 else {
+            throw Failure("R*Tree overlap was measured wrongly: \(measured.pairs) pairs, \(measured.coverage) covered, \(measured.overlapped) overlapped.")
+        }
+        // What a build without R*Tree or JSON shows, whichever build runs this.
+        var withoutRtree = SqliteRtree.Reading()
+        withoutRtree.chosen = parsed
+        withoutRtree.tables = [parsed]
+        let missing = SqliteRtree.report(withoutRtree)
+        var noJson = SqliteJson.Reading()
+        noJson.available = false
+        let withoutJson = SqliteJson.report(noJson)
+        guard missing.figure == nil, missing.caption.contains("no R*Tree module"), missing.sections[1].table.rows.count == 1,
+              withoutJson.caption.contains("no JSON functions"), withoutJson.facts.contains(where: { $0.name == "JSON in this build" && $0.value == "No" }) else {
+            throw Failure("A build without R*Tree or JSON didn't say so.")
+        }
+        let rtree = try extras.rtree(table: "zones", x: 0, y: 1)
+        if rtreeBuilt {
+            guard let zones = rtree.tables.first(where: { $0.name == "zones" }), rtree.compiled, rtree.tables.map(\.name) == ["cubes", "spans", "zones"],
+                  zones.rows == 3, zones.module == "rtree", zones.auxiliary == ["name"], rtree.chosen == zones, rtree.entries.count == 3,
+                  rtree.entries[1].min == [5, 5], SqliteRtree.report(rtree).facts.contains(where: { $0.name == "Overlapping pairs" && $0.value == "1" }) else {
+                throw Failure("R*Tree entries were read wrongly: \(rtree.tables.map { "\($0.name):\($0.rows):\($0.problem)" }.joined(separator: " / "))")
+            }
+            let cubes = try extras.rtree(table: "cubes", x: 0, y: 2)
+            let spans = try extras.rtree(table: "spans", x: 0, y: 1)
+            guard cubes.x == 0, cubes.y == 2, cubes.entries.map(\.id) == [7], try extras.rtree(table: "cubes", x: 1, y: 1).y == 2,
+                  spans.chosen?.module == "rtree_i32", spans.chosen?.dimensions.count == 1, spans.entries.count == 3,
+                  SqliteRtree.report(spans).figure?.marks.filter({ $0.role == "accent" }).count == 2 else {
+                throw Failure("Other R*Tree dimensions or a one-dimensional table were drawn wrongly.")
+            }
+        } else {
+            let report = SqliteRtree.report(rtree)
+            guard !rtree.compiled, rtree.tables.map(\.name) == ["zones"], rtree.tables[0].rows == -1, rtree.entries.isEmpty,
+                  report.figure == nil, report.caption.contains("no R*Tree module") else {
+                throw Failure("A build without R*Tree didn't say so.")
+            }
+        }
+
+        // Table traits and index statistics.
+        let traits = try extras.traits()
+        guard let orders = traits.tables.first(where: { $0.name == "orders" }), let readings = traits.tables.first(where: { $0.name == "readings" }),
+              let plain = traits.tables.first(where: { $0.name == "plain" }), let totalIndex = traits.indexes.first(where: { $0.index == "orders_total" }),
+              traits.tableList, traits.analyzed,
+              orders.autoincrement, orders.sequence == 4, !orders.strict, !orders.withoutRowid, orders.virtualColumns == ["total_cents"], orders.storedColumns == ["label"],
+              readings.strict, readings.withoutRowid, !readings.autoincrement, traits.tables.contains(where: { $0.name == "kind\"s" && $0.strict }),
+              !plain.strict, !plain.withoutRowid, !plain.autoincrement, SqliteTraits.badges(readings).map(\.text) == ["STRICT", "WITHOUT ROWID"],
+              totalIndex.rows == 4, totalIndex.columns == "total, customer", totalIndex.perValue == [1, 1],
+              traits.indexes.contains(where: { $0.index == "orders_customer" }), traits.unanalyzed.contains(where: { $0.index == "plain_word" }) else {
+            throw Failure("SQLite table traits were wrong: \(traits.tables.map { "\($0.name):\($0.type):\($0.strict):\($0.withoutRowid):\($0.autoincrement):\($0.sequence ?? -1)" }.joined(separator: " / ")); " +
+                          "indexes \(traits.indexes.map { "\($0.index):\($0.rows):\($0.perValue)" }.joined(separator: " / "))")
+        }
+        if rtreeBuilt, !(traits.tables.contains { $0.name == "zones" && $0.type == "virtual" } && traits.tables.contains { $0.name == "zones_node" && $0.type == "shadow" }) {
+            throw Failure("Virtual and shadow tables weren't told apart.")
+        }
+        let stat = SqliteTraits.IndexStat(table: "t", index: "i", columns: "a", rows: 1000, perValue: [250, 1])
+        var unique = stat, high = stat
+        unique.perValue = [1]
+        high.perValue = [5]
+        let parsedStat = SqliteTraits.parseStat("1000 250 1 unordered")
+        let options = SqliteTraits.options("CREATE TABLE t (a) strict, without  rowid")
+        guard parsedStat.rows == 1000, parsedStat.perValue == [250, 1], SqliteTraits.selectivity(stat).verdict.hasPrefix("Low"),
+              SqliteTraits.selectivity(stat).verdict.hasSuffix("the full key finds one row"), SqliteTraits.selectivity(unique).verdict.hasPrefix("Unique"),
+              SqliteTraits.selectivity(high).verdict == "High", options.strict, options.withoutRowid,
+              SqliteTraits.declaresAutoincrement("CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT)"),
+              !SqliteTraits.declaresAutoincrement("CREATE TABLE \"autoincrement\" (a DEFAULT 'AUTOINCREMENT')") else {
+            throw Failure("SQLite index statistics or CREATE TABLE options were read wrongly.")
+        }
+        let traitsReport = SqliteTraits.report(traits)
+        guard traitsReport.figure?.marks.contains(where: { $0.kind == "Label" && $0.text == "AUTOINCREMENT" && $0.key == "orders" }) == true,
+              traitsReport.sections[0].table.rows.count == traits.indexes.count + traits.unanalyzed.count else {
+            throw Failure("The SQLite table traits report was wrong.")
+        }
+
+        // Triggers and views.
+        let logic = try extras.triggersAndViews()
+        func trigger(_ name: String) -> SqliteTriggers.Trigger? { logic.triggers.first { $0.name == name } }
+        guard logic.triggers.count == 4,
+              let audit = trigger("orders_audit"), let keep = trigger("keep readings"), let instead = trigger("big_orders_insert"), let touch = trigger("orders_touch"),
+              audit.timing == "AFTER", audit.event == "INSERT", audit.table == "orders", audit.forEachRow, audit.when == "NEW.total > 100",
+              audit.writes == ["plain"], audit.body.hasPrefix("INSERT INTO plain"),
+              keep.timing == "BEFORE", keep.event == "DELETE", keep.table == "readings", !keep.forEachRow, keep.writes.isEmpty,
+              instead.timing == "INSTEAD OF", instead.event == "INSERT", instead.table == "big_orders", instead.writes == ["orders", "plain"],
+              instead.body.hasSuffix("WHERE id = 1;"),
+              touch.timing == "AFTER", touch.event == "UPDATE", touch.columns == "total, customer", touch.writes == ["plain"] else {
+            throw Failure("SQLite triggers were read wrongly: \(logic.triggers.map { "\($0.name):\($0.timing):\($0.event):\($0.columns):\($0.table):\($0.when):\($0.writes)" }.joined(separator: " / "))")
+        }
+        guard let bigOrders = logic.views.first(where: { $0.name == "big_orders" }), let bigNames = logic.views.first(where: { $0.name == "big_names" }),
+              bigOrders.reads == ["orders"], bigOrders.through.isEmpty, bigOrders.problem.isEmpty,
+              bigOrders.select.hasPrefix("SELECT id, customer FROM orders"),
+              bigNames.reads.sorted() == ["orders", "plain"], bigNames.through == ["big_orders"] else {
+            throw Failure("SQLite view reads were wrong: \(logic.views.map { "\($0.name):\($0.reads):\($0.through):\($0.problem)" }.joined(separator: " / "))")
+        }
+        let logicReport = SqliteTriggers.report(logic)
+        guard (logicReport.figure?.marks.filter { $0.kind == "Dot" }.count ?? 0) >= 8, logicReport.sections[0].table.rows.count == 4,
+              logicReport.sections[1].table.rows.count == 2 else {
+            throw Failure("The SQLite triggers and views report was wrong.")
+        }
+        guard try Data(contentsOf: file) == before else { throw Failure("Reading JSON, R*Tree, traits, triggers or views changed the SQLite file.") }
+        print(rtreeBuilt ? "This SQLite build has R*Tree; entries were read and drawn." : "This SQLite build has no R*Tree; the definitions-only path was checked.")
+
+        // Recent files: newest first, one per path, at most twelve; a drop opens the first dropped file.
+        let now = Date()
+        var recent = SqliteRecent.add([], path: "/data/a.db", bytes: 10, opened: now.addingTimeInterval(-3 * 3600))
+        recent = SqliteRecent.add(recent, path: "/data/b.db", bytes: 2048, opened: now.addingTimeInterval(-2 * 3600))
+        recent = SqliteRecent.add(recent, path: "/data/a.db", bytes: 4096, opened: now)
+        for i in 0..<20 { recent = SqliteRecent.add(recent, path: "/old/\(i).db", bytes: Int64(i), opened: now.addingTimeInterval(-86_400 * Double(10 + i))) }
+        let encoded = try JSONEncoder().encode(recent)
+        let time = DateFormatter()
+        time.locale = Locale(identifier: "en_US_POSIX")
+        time.dateFormat = "HH:mm"
+        guard recent.count == SqliteRecent.kept, recent[0].path == "/data/a.db", recent[0].bytes == 4096, recent[1].path == "/data/b.db",
+              recent.filter({ $0.path == "/data/a.db" }).count == 1, try JSONDecoder().decode([SqliteRecentFile].self, from: encoded) == recent,
+              String(decoding: encoded, as: UTF8.self).contains("\"opened\""),
+              SqliteRecent.label(recent[0], now: now) == "a.db · 4.0 KB · today \(time.string(from: now))",
+              SqliteRecent.label(recent[1], now: now, savedName: "Bees").hasPrefix("Bees (b.db) · 2.0 KB"),
+              SqliteRecent.dropped(["/nowhere/missing.db", directory.path, file.path]) == file.path,
+              SqliteRecent.dropped(["/nowhere/missing.db"]) == nil else {
+            throw Failure("SQLite recent files were kept wrongly: \(recent.map { SqliteRecent.label($0, now: now) }.joined(separator: " / "))")
+        }
+    }
+
     func checkIntegrity() throws -> QueryResult {
         let result = try openConnection().read("PRAGMA main.integrity_check(21)", limit: 20)
         guard !result.rows.isEmpty else { throw Failure("SQLite returned no integrity result.") }
@@ -570,6 +1012,16 @@ struct SqliteWorkspace: Sendable {
             throw Failure("SQLite capabilities were read wrongly.")
         }
         try checkSearch(in: directory)
+        try checkExtras(in: directory)
+        // A file without ANALYZE says so; the fixture's view and its traits are read without changing the file.
+        let unanalysed = try session.traits()
+        guard !unanalysed.analyzed, unanalysed.indexes.isEmpty, !unanalysed.unanalyzed.isEmpty,
+              SqliteTraits.report(unanalysed).facts.contains(where: { $0.value == "ANALYZE hasn't run on this file" }),
+              unanalysed.tables.first(where: { $0.name == "shipping lanes" })?.withoutRowid == true,
+              unanalysed.tables.first(where: { $0.name == "ship\"ments" })?.storedColumns == ["copy"],
+              try session.triggersAndViews().views.map(\.name) == ["outbound"] else {
+            throw Failure("A file without ANALYZE didn't say so, or its traits were read wrongly.")
+        }
         let healthy = try session.checkIntegrity()
         guard !healthy.truncated, healthy.rows == [["ok"]] else { throw Failure("SQLite did not report a healthy file.") }
         if let path = ProcessInfo.processInfo.environment["DBCOWBOY_TEST_SQLITE_FAULTY_FILE"] {

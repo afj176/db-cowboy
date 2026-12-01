@@ -115,6 +115,23 @@
         }), this);
         gtk_window_set_title(GTK_WINDOW(window), "DB Cowboy");
         restoreWindowPlacement();
+        // A file dropped on the window opens in the SQLite page, read-only (README, SQLite recent files).
+        auto fileDrop = gtk_drop_target_new(GDK_TYPE_FILE_LIST, GDK_ACTION_COPY);
+        g_signal_connect(fileDrop, "drop", G_CALLBACK(+[](GtkDropTarget*, const GValue* value, double, double, gpointer data) -> gboolean {
+            auto self = static_cast<Workspace*>(data);
+            if (!G_VALUE_HOLDS(value, GDK_TYPE_FILE_LIST)) return false;
+            std::vector<std::string> paths;
+            auto files = gdk_file_list_get_files(static_cast<GdkFileList*>(g_value_get_boxed(value)));
+            for (auto item = files; item; item = item->next) {
+                if (auto path = g_file_get_path(G_FILE(item->data))) { paths.emplace_back(path); g_free(path); }
+            }
+            g_slist_free(files);
+            const auto file = SqliteRecent::dropped(paths);
+            if (file.empty() || !self->openSqliteWorkspace() || !self->sqliteView) return false;
+            self->sqliteView->connectAddress(file);
+            return true;
+        }), this);
+        gtk_widget_add_controller(window, GTK_EVENT_CONTROLLER(fileDrop));
 
         // Rail on the left for the full height; the header bar (app name, window controls) over the rest.
         auto shell = hbox(0, "shell");

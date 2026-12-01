@@ -5,6 +5,13 @@
 #include "redis_memory.hpp"
 #include "redis_modules.hpp"
 #include "redis_search.hpp"
+#include "redis_cluster.hpp"
+#include "redis_console.hpp"
+#include "redis_latency.hpp"
+#include "redis_live.hpp"
+#include "redis_pubsub.hpp"
+#include "redis_streams.hpp"
+#include "redis_types.hpp"
 
 #include <gio/gio.h>
 #include <hiredis/hiredis.h>
@@ -14,7 +21,10 @@
 #include <charconv>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -122,8 +132,10 @@ private:
                         auto end = fields.find('\n');
                         auto line = fields.substr(0, end);
                         if (line.ends_with('\r')) line.remove_suffix(1);
-                        if (line == "redis_mode:cluster" || line == "redis_mode:sentinel")
-                            throw std::invalid_argument("Choose a standalone Redis endpoint for key browsing.");
+                        if (line == "redis_mode:sentinel")
+                            throw std::invalid_argument("Choose a standalone Redis endpoint or a Redis Cluster node for key browsing.");
+                        if (line == "redis_mode:cluster" && settings.database != "0")
+                            throw std::invalid_argument("A Redis Cluster has only database 0. Connect without a database number, or with /0.");
                         if (end == std::string_view::npos) break;
                         fields.remove_prefix(end + 1);
                     }
@@ -165,6 +177,25 @@ private:
                     throw std::runtime_error("The Redis response exceeded the preview limit.");
             }
             return replies;
+        }
+
+        // Reads the next reply without sending anything: what a subscribed connection receives. Blocks until one
+        // arrives or the read is cancelled.
+        Reply next() {
+            auto input = g_io_stream_get_input_stream(G_IO_STREAM(stream.get()));
+            std::array<char, 8192> buffer;
+            size_t received = 0;
+            while (true) {
+                void* result = nullptr;
+                if (redisReaderGetReply(reader.get(), &result) != REDIS_OK)
+                    throw std::runtime_error("Redis returned an invalid or oversized response.");
+                if (result) return Reply(static_cast<redisReply*>(result), freeReplyObject);
+                const auto size = g_input_stream_read(input, buffer.data(), buffer.size(), cancel, nullptr);
+                if (size <= 0) throw std::runtime_error("Redis stopped responding.");
+                received += static_cast<size_t>(size);
+                if (received > readLimit || redisReaderFeed(reader.get(), buffer.data(), size) != REDIS_OK)
+                    throw std::runtime_error("The Redis response exceeded the preview limit.");
+            }
         }
 
         Reply call(std::initializer_list<std::string_view> arguments, bool allowUnavailable = false) {
@@ -400,9 +431,6 @@ public:
         Connection connection(*this, cancellation);
         const auto info = ServerFacts::parseInfo(std::string(bytes(*connection.call({"INFO"}))));
         const auto get = [&](const char* key) { const auto found = info.find(key); return found == info.end() ? std::string{} : found->second; };
-        std::string product = get("redis_version").empty() ? "" : "Redis";
-        if (const auto name = get("server_name"); !name.empty()) product = std::string(1, g_ascii_toupper(name[0])) + name.substr(1);
-        const auto version = get("valkey_version").empty() ? get("redis_version") : get("valkey_version");
         std::string lastSave;
         if (const auto seconds = ServerFacts::number(get("rdb_last_save_time")); seconds && *seconds > 0) {
             std::unique_ptr<GDateTime, decltype(&g_date_time_unref)> time(g_date_time_new_from_unix_local(static_cast<gint64>(*seconds)), g_date_time_unref);
@@ -416,13 +444,14 @@ public:
         }
         ServerOverview overview;
         overview.facts = ServerFacts::kept({
-            {"Version", product.empty() ? version : product + " " + version}, {"Mode", get("redis_mode")}, {"Role", get("role")},
+            {"Version", RedisLive::product(info)},
+            {"Mode", get("redis_mode") + (get("redis_mode") == "cluster" ? " · key browsing lists this node's keys" : "")}, {"Role", get("role")},
             {"Up for", ServerFacts::uptime(ServerFacts::number(get("uptime_in_seconds")))},
-            {"Clients", get("connected_clients")}, {"Memory in use", memory}, {"Eviction policy", get("maxmemory_policy")},
+            {"Clients", get("connected_clients")}, {"Memory in use", memory}, {"Fragmentation ratio", get("mem_fragmentation_ratio")}, {"Eviction policy", get("maxmemory_policy")},
             {"Operations per second", get("instantaneous_ops_per_sec")},
             {"Cache hit rate", ServerFacts::hitRate(ServerFacts::number(get("keyspace_hits")), ServerFacts::number(get("keyspace_misses")))},
             {"Last snapshot", lastSave},
-            {"Append-only file", get("aof_enabled") == "1" ? "On" : get("aof_enabled") == "0" ? "Off" : ""}});
+            {"Persistence", RedisLive::persistence({RedisText::now(), info})}});
         if (const auto clients = connection.call({"CLIENT", "LIST"}, true)) {
             overview.activity = ServerFacts::parseClients(std::string(bytes(*clients)));
             overview.note = "Connected clients. The connection DB Cowboy is using is included.";
@@ -492,7 +521,7 @@ public:
         Connection connection(*this, cancellation);
         RedisModules::Reading reading;
         const auto info = ServerFacts::parseInfo(std::string(bytes(*connection.call({"INFO", "server"}))));
-        if (info.contains("redis_version")) reading.server = "Redis " + info.at("redis_version");
+        reading.server = RedisLive::product(info);
         reading.modules = RedisModules::parseModules(std::string(bytes(*connection.call({"INFO", "modules"}))));
         if (std::ranges::any_of(reading.modules, [](const auto& m) { return m.name == "search"; })) {
             if (const auto list = connection.call({"FT._LIST"}, true)) {
@@ -576,7 +605,7 @@ public:
         Connection connection(*this, cancellation);
         RedisSearch::Reading reading;
         const auto info = ServerFacts::parseInfo(std::string(bytes(*connection.call({"INFO", "server"}))));
-        if (info.contains("redis_version")) reading.server = "Redis " + info.at("redis_version");
+        reading.server = RedisLive::product(info);
         const auto modules = RedisModules::parseModules(std::string(bytes(*connection.call({"INFO", "modules"}))));
         if (std::ranges::any_of(modules, [](const auto& m) { return m.name == "search"; })) {
             const auto list = std::move(connection.pipeline({{"FT._LIST"}})[0]);
@@ -736,6 +765,391 @@ public:
         return search;
     }
 
+    // A reply as plain data: bulk strings as UTF-8 text (invalid bytes replaced), numbers as text, arrays as items.
+    static RedisNode toNode(const redisReply* reply) {
+        if (!reply) return {};
+        switch (reply->type) {
+            case REDIS_REPLY_STRING: case REDIS_REPLY_STATUS: case REDIS_REPLY_VERB: case REDIS_REPLY_BIGNUM: {
+                std::unique_ptr<char, decltype(&g_free)> valid(g_utf8_make_valid(reply->str ? reply->str : "", static_cast<gssize>(reply->len)), g_free);
+                return RedisNode::of(std::string(valid.get()));
+            }
+            case REDIS_REPLY_INTEGER: return RedisNode::of(static_cast<long long>(reply->integer));
+            case REDIS_REPLY_DOUBLE: return RedisNode::of(reply->str ? std::string(reply->str, reply->len) : "");
+            case REDIS_REPLY_ERROR: return RedisNode::failure(reply->str ? std::string(reply->str, reply->len) : "");
+            case REDIS_REPLY_ARRAY: case REDIS_REPLY_SET: case REDIS_REPLY_MAP: case REDIS_REPLY_PUSH: {
+                std::vector<RedisNode> items;
+                for (size_t i = 0; i < reply->elements; ++i) items.push_back(toNode(reply->element[i]));
+                return RedisNode::list(std::move(items));
+            }
+            default: return {};
+        }
+    }
+
+private:
+    // Runs a read and returns an error reply as a failed node rather than throwing.
+    static RedisNode attempt(Connection& connection, std::vector<std::string> command) {
+        return toNode(connection.pipeline({std::move(command)})[0].get());
+    }
+
+    static std::map<std::string, std::string> infoOf(Connection& connection, const char* section = nullptr) {
+        const auto reply = section ? connection.call({"INFO", section}) : connection.call({"INFO"});
+        return ServerFacts::parseInfo(std::string(bytes(*reply)));
+    }
+
+    // Up to RedisMemory::sampleSize keys from SCAN with their types.
+    static std::vector<std::pair<std::string, std::string>> sampleTypes(Connection& connection) {
+        std::set<std::string> seen;
+        std::vector<std::string> keys;
+        std::string cursor = "0";
+        int rounds = 0;
+        do {
+            const auto reply = connection.call({"SCAN", cursor, "COUNT", "1000"});
+            const auto& page = scanResponse(*reply, cursor);
+            for (size_t i = 0; i < page.elements; ++i) {
+                const std::string key(bytes(*page.element[i]));
+                if (keys.size() < RedisMemory::sampleSize && seen.insert(key).second) keys.push_back(key);
+            }
+        } while (cursor != "0" && keys.size() < RedisMemory::sampleSize && ++rounds < 200);
+        std::vector<std::vector<std::string>> commands;
+        for (const auto& key : keys) commands.push_back({"TYPE", key});
+        const auto types = keys.empty() ? std::vector<Reply>{} : connection.pipeline(commands);
+        std::vector<std::pair<std::string, std::string>> result;
+        for (size_t i = 0; i < keys.size(); ++i) result.emplace_back(keys[i], raw(types[i].get()));
+        return result;
+    }
+
+    struct CommandCache {
+        std::mutex lock;
+        std::optional<std::set<std::string>> names;
+        std::map<std::string, std::string> help;
+    };
+    std::shared_ptr<CommandCache> commands = std::make_shared<CommandCache>();
+
+public:
+    // SLOWLOG GET 128, LATENCY LATEST and each event's LATENCY HISTORY (README, Redis slow log and latency).
+    RedisLatency::Reading latency(GCancellable* cancellation) const {
+        Connection connection(*this, cancellation);
+        RedisLatency::Reading reading;
+        reading.server = RedisLive::product(infoOf(connection, "server"));
+        const auto slow = attempt(connection, {"SLOWLOG", "GET", std::to_string(RedisLatency::slowLogCount)});
+        if (slow.error()) reading.slowNote = slow.denied() ? RedisLatency::slowLogDenied : "Redis couldn't read the slow log: " + slow.text;
+        else {
+            for (const auto& entry : slow.all()) if (auto parsed = RedisLatency::parseSlow(entry)) reading.slow.push_back(std::move(*parsed));
+            if (const auto length = attempt(connection, {"SLOWLOG", "LEN"}); !length.error()) reading.slowLength = length.number();
+        }
+        // The settings need CONFIG GET, which a read-only account usually lacks; LATENCY DOCTOR says when monitoring is off.
+        if (const auto slower = attempt(connection, {"CONFIG", "GET", "slowlog-log-slower-than"}); !slower.error())
+            reading.slowerThan = slower.get("slowlog-log-slower-than").value();
+        if (const auto threshold = attempt(connection, {"CONFIG", "GET", "latency-monitor-threshold"}); !threshold.error())
+            reading.threshold = threshold.get("latency-monitor-threshold").value();
+        const auto latest = attempt(connection, {"LATENCY", "LATEST"});
+        if (latest.error()) reading.latencyNote = latest.denied() ? RedisLatency::latencyDenied : "Redis couldn't read latency events: " + latest.text;
+        else {
+            for (const auto& row : latest.all()) if (auto parsed = RedisLatency::parseEvent(row)) reading.events.push_back(std::move(*parsed));
+            std::ranges::sort(reading.events, {}, &RedisLatency::Event::name);
+            for (size_t i = 0; i < reading.events.size() && i < 12; ++i) {
+                const auto history = attempt(connection, {"LATENCY", "HISTORY", reading.events[i].name});
+                if (history.error()) continue;
+                auto& points = reading.history[reading.events[i].name];
+                for (const auto& p : history.all()) if (p.all().size() >= 2) points.emplace_back(p.all()[0].number(), p.all()[1].number());
+            }
+            if (reading.threshold.empty())
+                if (const auto doctor = attempt(connection, {"LATENCY", "DOCTOR"}); !doctor.error()) reading.threshold = RedisLatency::thresholdFromDoctor(doctor.value());
+        }
+        return reading;
+    }
+
+    // The streams in a sample of keys and, for the chosen one (or the first), XINFO STREAM, its groups, their
+    // consumers, the XPENDING summary and XINFO STREAM FULL's pending entries (README, Redis streams).
+    RedisStreams::Reading streams(const std::string& chosen, GCancellable* cancellation) const {
+        Connection connection(*this, cancellation);
+        RedisStreams::Reading reading;
+        const auto info = infoOf(connection, "server");
+        reading.server = RedisLive::product(info);
+        if (const auto version = info.find("redis_version"); version != info.end()) reading.major = std::atoi(version->second.c_str());
+        const auto sample = sampleTypes(connection);
+        reading.sampled = sample.size();
+        std::vector<std::string> raws;
+        for (const auto& [key, type] : sample) if (type == "stream" && raws.size() < RedisStreams::streamLimit) raws.push_back(key);
+        std::vector<std::vector<std::string>> lengths;
+        for (const auto& key : raws) lengths.push_back({"XLEN", key});
+        const auto counted = raws.empty() ? std::vector<Reply>{} : connection.pipeline(lengths);
+        struct Named { std::string raw, key; long long length; };
+        std::vector<Named> named;
+        for (size_t i = 0; i < raws.size(); ++i)
+            named.push_back({raws[i], display(raws[i]), counted[i] && counted[i]->type == REDIS_REPLY_INTEGER ? static_cast<long long>(counted[i]->integer) : 0});
+        std::ranges::sort(named, {}, &Named::key);
+        for (const auto& n : named) reading.streams.emplace_back(n.key, n.length);
+        auto pick = std::ranges::find(named, chosen, &Named::key);
+        if (pick == named.end()) pick = named.begin();
+        if (pick == named.end()) return reading;
+        reading.key = pick->key;
+        const auto& key = pick->raw;
+        const auto stream = attempt(connection, {"XINFO", "STREAM", key});
+        if (stream.error()) {
+            reading.note = stream.denied() ? "Reading streams needs the XINFO permission for this account." : "Redis couldn't describe " + reading.key + ": " + stream.text;
+            return reading;
+        }
+        RedisStreams::readInfo(reading, stream);
+        const auto groups = attempt(connection, {"XINFO", "GROUPS", key});
+        for (const auto& node : groups.all()) {
+            const auto group = RedisStreams::parseGroup(node);
+            reading.groups.push_back(group);
+            const auto consumers = attempt(connection, {"XINFO", "CONSUMERS", key, group.name});
+            for (const auto& consumer : consumers.all())
+                reading.consumers.push_back(RedisStreams::parseConsumer(group.name, consumer));
+            if (const auto summary = attempt(connection, {"XPENDING", key, group.name}); !summary.error())
+                reading.summaries.push_back(RedisStreams::parseSummary(group.name, summary));
+        }
+        const auto full = attempt(connection, {"XINFO", "STREAM", key, "FULL", "COUNT", "10"});
+        if (full.error()) reading.fullNote = "XINFO STREAM FULL isn't available here (" + full.text + "); the pending entries aren't listed.";
+        else RedisStreams::readFull(reading, full);
+        return reading;
+    }
+
+    // PUBSUB CHANNELS with NUMSUB, NUMPAT and SHARDCHANNELS (README, Redis Pub/Sub).
+    RedisPubSub::Overview pubSub(GCancellable* cancellation) const {
+        Connection connection(*this, cancellation);
+        RedisPubSub::Overview overview;
+        overview.server = RedisLive::product(infoOf(connection, "server"));
+        const auto channels = attempt(connection, {"PUBSUB", "CHANNELS"});
+        if (channels.error()) {
+            overview.note = channels.denied() ? RedisPubSub::listDenied : "Redis couldn't list channels: " + channels.text;
+            return overview;
+        }
+        std::vector<std::string> names;
+        for (const auto& c : channels.all()) names.push_back(c.value());
+        std::ranges::sort(names);
+        if (names.size() > RedisPubSub::channelLimit) names.resize(RedisPubSub::channelLimit);
+        for (size_t start = 0; start < names.size(); start += 100) {
+            std::vector<std::string> command{"PUBSUB", "NUMSUB"};
+            command.insert(command.end(), names.begin() + start, names.begin() + std::min(names.size(), start + 100));
+            const auto counts = attempt(connection, command);
+            for (size_t i = 0; i + 1 < counts.all().size(); i += 2) overview.channels.emplace_back(counts.all()[i].value(), counts.all()[i + 1].number());
+        }
+        if (const auto patterns = attempt(connection, {"PUBSUB", "NUMPAT"}); !patterns.error()) overview.patterns = patterns.number();
+        if (const auto shards = attempt(connection, {"PUBSUB", "SHARDCHANNELS"}); !shards.error()) {
+            for (const auto& c : shards.all()) overview.shardChannels.push_back(c.value());
+            std::ranges::sort(overview.shardChannels);
+            if (overview.shardChannels.size() > RedisPubSub::channelLimit) overview.shardChannels.resize(RedisPubSub::channelLimit);
+        }
+        return overview;
+    }
+
+    // Subscribes to channels (SUBSCRIBE) and patterns (PSUBSCRIBE) on a connection of its own and adds what arrives to
+    // the feed until the read is cancelled. Throws when the subscription is refused.
+    void listen(const RedisPubSub::Targets& targets, RedisPubSub::Feed& feed, GCancellable* cancellation) const {
+        Connection connection(*this, cancellation);
+        std::vector<std::vector<std::string>> subscriptions;
+        for (const auto& channel : targets.channels) subscriptions.push_back({"SUBSCRIBE", channel});
+        for (const auto& pattern : targets.patterns) subscriptions.push_back({"PSUBSCRIBE", pattern});
+        for (const auto& reply : connection.pipeline(subscriptions)) {
+            if (const auto node = toNode(reply.get()); node.error())
+                throw std::invalid_argument(node.denied() ? RedisPubSub::listenDenied : "Redis couldn't subscribe: " + node.text);
+        }
+        while (!g_cancellable_is_cancelled(cancellation)) {
+            Reply reply(nullptr, freeReplyObject);
+            try { reply = connection.next(); }
+            catch (const std::exception&) {
+                if (g_cancellable_is_cancelled(cancellation)) break;
+                throw;
+            }
+            if (!reply || (reply->type != REDIS_REPLY_ARRAY && reply->type != REDIS_REPLY_PUSH) || reply->elements < 3) continue;
+            const auto kind = raw(reply->element[0]);
+            if (kind == "message")
+                feed.add({RedisText::now(), raw(reply->element[1]), "", display(std::string_view(reply->element[2]->str ? reply->element[2]->str : "", reply->element[2]->len))});
+            else if (kind == "pmessage" && reply->elements >= 4)
+                feed.add({RedisText::now(), raw(reply->element[2]), raw(reply->element[1]),
+                    display(std::string_view(reply->element[3]->str ? reply->element[3]->str : "", reply->element[3]->len))});
+        }
+    }
+
+    // A key's shape (README, Redis key shape): a sorted set's scores (a geo set's positions), a HyperLogLog's
+    // estimate, or a bitmap's set bits.
+    RedisTypes::Shape shape(const std::string& key, GCancellable* cancellation) const {
+        Connection connection(*this, cancellation);
+        RedisTypes::Shape shape;
+        shape.key = display(key);
+        shape.type = std::string(bytes(*connection.call({"TYPE", key})));
+        if (shape.type == "zset") {
+            shape.kind = "zset";
+            shape.count = integer(*connection.call({"ZCARD", key}));
+            shape.sampled = shape.count > RedisTypes::scoreSample;
+            const auto reply = shape.sampled ? connection.call({"ZRANDMEMBER", key, std::to_string(RedisTypes::scoreSample), "WITHSCORES"})
+                : connection.call({"ZRANGE", key, "0", "-1", "WITHSCORES"});
+            std::vector<std::string> members;
+            std::vector<double> scores;
+            for (size_t i = 0; i + 1 < reply->elements; i += 2) {
+                members.emplace_back(bytes(*reply->element[i]));
+                const auto score = g_ascii_strtod(text(reply->element[i + 1]).c_str(), nullptr);
+                shape.scores.emplace_back(display(members.back()), score);
+                scores.push_back(score);
+            }
+            if (RedisTypes::looksGeo(scores)) {
+                shape.kind = "geo";
+                if (members.size() > RedisTypes::geoLimit) members.resize(RedisTypes::geoLimit);
+                std::vector<std::string> command{"GEOPOS", key};
+                command.insert(command.end(), members.begin(), members.end());
+                const auto positions = connection.pipeline({command});
+                const auto* list = positions[0].get();
+                for (size_t i = 0; list && list->type == REDIS_REPLY_ARRAY && i < list->elements && i < members.size(); ++i) {
+                    const auto* p = list->element[i];
+                    if (p && p->type == REDIS_REPLY_ARRAY && p->elements == 2)
+                        shape.places.push_back({display(members[i]), g_ascii_strtod(text(p->element[0]).c_str(), nullptr), g_ascii_strtod(text(p->element[1]).c_str(), nullptr)});
+                }
+            }
+        } else if (shape.type == "string") {
+            shape.bytes = integer(*connection.call({"STRLEN", key}));
+            const auto head = connection.call({"GETRANGE", key, "0", "4"});
+            const auto hll = RedisTypes::hyperloglog(bytes(*head));
+            if (hll.hll) {
+                shape.kind = "hyperloglog";
+                shape.encoding = hll.encoding;
+                shape.count = integer(*connection.call({"PFCOUNT", key}));
+            } else {
+                shape.kind = "bitmap";
+                shape.count = integer(*connection.call({"BITCOUNT", key}));
+                shape.firstSet = integer(*connection.call({"BITPOS", key, "1"}));
+                shape.firstClear = integer(*connection.call({"BITPOS", key, "0"}));
+                const auto data = connection.call({"GETRANGE", key, "0", std::to_string(RedisTypes::bitmapBytes - 1)});
+                const auto read = bytes(*data);
+                shape.bitsRead = static_cast<long long>(read.size()) * 8;
+                shape.setBits = RedisTypes::positions(read);
+            }
+        } else if (shape.type == "none") {
+            shape.kind = "other";
+            shape.note = "The key has expired or been removed.";
+        } else shape.kind = "other";
+        return shape;
+    }
+
+    // COMMAND LIST's names in lower case, for completion; empty when the server or account can't list them.
+    std::set<std::string> commandNames(GCancellable* cancellation) const {
+        {
+            std::lock_guard guard(commands->lock);
+            if (commands->names) return *commands->names;
+        }
+        Connection connection(*this, cancellation);
+        return commandNames(connection);
+    }
+
+    // Syntax help for the command a line starts with, from COMMAND DOCS (cached per command).
+    std::string commandHelp(const std::string& line, GCancellable* cancellation) const {
+        Connection connection(*this, cancellation);
+        return commandHelp(connection, line);
+    }
+
+    // Runs a console line (README, Redis console) when COMMAND INFO says the command only reads; refuses it
+    // otherwise. Search commands run on database 0.
+    RedisConsole::Run runCommand(const std::string& line, GCancellable* cancellation) const {
+        const auto words = RedisConsole::tokenize(line);
+        if (words.empty()) throw std::invalid_argument("Enter a command, such as GET shipment:summary.");
+        Connection connection(*this, cancellation);
+        const auto names = commandNames(connection);
+        const auto lookup = RedisConsole::lookupName(words, names);
+        const auto described = attempt(connection, {"COMMAND", "INFO", lookup});
+        RedisConsole::Run run;
+        run.line = line;
+        run.arguments = words;
+        if (!described.error() && !described.all().empty()) run.command = RedisConsole::parseInfo(described.all()[0]);
+        run.refused = RedisConsole::refusal(lookup, run.command);
+        run.help = commandHelp(connection, line);
+        if (!run.refused.empty()) return run;
+        const bool search = RedisConsole::searchCommand(words[0]);
+        run.database = search ? 0 : std::atoi(database.c_str());
+        const auto started = g_get_monotonic_time();
+        if (search && database != "0") {
+            // Search indexes cover database 0, and FT.SEARCH from another database damages the index.
+            auto indexed = *this;
+            indexed.database = "0";
+            Connection zero(indexed, cancellation);
+            run.reply = attempt(zero, words);
+        } else run.reply = attempt(connection, words);
+        run.milliseconds = (g_get_monotonic_time() - started) / 1000.0;
+        return run;
+    }
+
+    // CLUSTER INFO, the shards (CLUSTER SHARDS, or CLUSTER NODES before Redis 7) and a key's slot and owner
+    // (README, Redis cluster). A standalone server says it isn't in cluster mode.
+    RedisCluster::Reading clusterState(const std::string& input, GCancellable* cancellation) const {
+        Connection connection(*this, cancellation);
+        RedisCluster::Reading reading;
+        reading.server = RedisLive::product(infoOf(connection, "server"));
+        const auto first = input.find_first_not_of(" \t\r\n"), last = input.find_last_not_of(" \t\r\n");
+        reading.lookupKey = first == std::string::npos ? "" : input.substr(first, last - first + 1);
+        const auto cluster = infoOf(connection, "cluster");
+        reading.enabled = cluster.contains("cluster_enabled") && cluster.at("cluster_enabled") == "1";
+        if (!reading.lookupKey.empty()) reading.slot = RedisCluster::keySlot(reading.lookupKey);
+        if (!reading.enabled) return reading;
+        const auto state = attempt(connection, {"CLUSTER", "INFO"});
+        if (state.error()) {
+            reading.note = state.denied() ? RedisCluster::denied : "Redis couldn't describe the cluster: " + state.text;
+            return reading;
+        }
+        reading.info = ServerFacts::parseInfo(state.value());
+        const auto shards = attempt(connection, {"CLUSTER", "SHARDS"});
+        if (const auto myself = attempt(connection, {"CLUSTER", "MYID"}); !myself.error()) reading.myself = myself.value();
+        if (!shards.error()) {
+            reading.source = "CLUSTER SHARDS";
+            reading.shards = RedisCluster::parseShards(shards);
+        } else {
+            const auto nodes = attempt(connection, {"CLUSTER", "NODES"});
+            if (nodes.error()) reading.note = nodes.denied() ? RedisCluster::denied : "Redis couldn't list the cluster's nodes: " + nodes.text;
+            else {
+                reading.source = "CLUSTER NODES";
+                auto [parsed, me] = RedisCluster::parseNodes(nodes.value());
+                reading.shards = std::move(parsed);
+                if (reading.myself.empty()) reading.myself = me;
+            }
+        }
+        if (!reading.lookupKey.empty()) {
+            if (const auto slot = attempt(connection, {"CLUSTER", "KEYSLOT", reading.lookupKey}); !slot.error()) reading.slot = static_cast<int>(slot.number());
+            const auto count = attempt(connection, {"CLUSTER", "COUNTKEYSINSLOT", std::to_string(reading.slot)});
+            const auto* own = RedisCluster::owner(reading.shards, reading.slot);
+            if (!count.error() && own && std::ranges::any_of(own->nodes, [&](const auto& n) { return n.id == reading.myself; })) reading.keysInSlot = count.number();
+        }
+        return reading;
+    }
+
+    // One sample for the live server card: INFO's default sections, timed.
+    RedisLive::Sample liveSample(GCancellable* cancellation) const {
+        Connection connection(*this, cancellation);
+        return {RedisText::now(), infoOf(connection)};
+    }
+
+private:
+    std::set<std::string> commandNames(Connection& connection) const {
+        {
+            std::lock_guard guard(commands->lock);
+            if (commands->names) return *commands->names;
+        }
+        const auto list = attempt(connection, {"COMMAND", "LIST"});
+        std::set<std::string> names;
+        if (list.error()) return names;
+        for (const auto& n : list.all()) names.insert(RedisText::lower(n.value()));
+        std::lock_guard guard(commands->lock);
+        commands->names = names;
+        return names;
+    }
+
+    std::string commandHelp(Connection& connection, const std::string& line) const {
+        std::vector<std::string> words;
+        try { words = RedisConsole::tokenize(line); }
+        catch (const std::invalid_argument&) { return ""; }
+        if (words.empty()) return "";
+        const auto name = RedisConsole::lookupName(words, commandNames(connection));
+        {
+            std::lock_guard guard(commands->lock);
+            if (const auto found = commands->help.find(name); found != commands->help.end()) return found->second;
+        }
+        const auto docs = attempt(connection, {"COMMAND", "DOCS", name});
+        const auto help = docs.error() ? "" : RedisConsole::syntax(docs);
+        std::lock_guard guard(commands->lock);
+        commands->help[name] = help;
+        return help;
+    }
+
+public:
     KeyPage scan(std::string_view pattern, std::string_view cursor, GCancellable* cancellation, bool verifyStandalone = false) const {
         if (!validCursor(cursor)) throw std::invalid_argument("The Redis scan cursor is invalid.");
         Connection connection(*this, cancellation, verifyStandalone);

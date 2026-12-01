@@ -1,0 +1,187 @@
+# Disposable servers for the database checks (dev/checks/run.sh). Same images and settings as the checks used in CI.
+# Every port is published on 127.0.0.1 only, in the 46000 range. Data lives in tmpfs or anonymous volumes, and
+# run.sh recreates the containers for each run so the (partly non-idempotent) fixtures always meet a fresh server.
+name: dbcowboy-checks
+
+x-fixtures: &fixtures
+  type: bind
+  source: ../../.github/fixtures
+  target: /fixtures
+  read_only: true
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_PASSWORD: cowboy-fixture
+    # CI enables pg_stat_statements with ALTER SYSTEM and a restart; preloading it from the start is the same server.
+    command: ["postgres", "-c", "shared_preload_libraries=pg_stat_statements"]
+    ports: ["127.0.0.1:46432:5432"]
+    tmpfs: [/var/lib/postgresql/data]
+    volumes: [*fixtures]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  mongo:
+    image: mongo:8.0
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: cowboy_root
+      MONGO_INITDB_ROOT_PASSWORD: cowboy-root-fixture
+    ports: ["127.0.0.1:46017:27017"]
+    volumes: [*fixtures]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand({ping:1}).ok"]
+      interval: 3s
+      timeout: 4s
+      retries: 60
+
+  # mongod with mongot, for Atlas Search, vector search and change streams.
+  atlas:
+    image: mongodb/mongodb-atlas-local:8.2
+    ports: ["127.0.0.1:46018:27017"]
+    volumes: [*fixtures]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand({ping:1}).ok"]
+      interval: 3s
+      timeout: 4s
+      retries: 100
+
+  # run.sh sets the password (CONFIG SET requirepass) before seeding, as CI does.
+  redis:
+    image: redis:8.0
+    ports: ["127.0.0.1:46379:6379"]
+    volumes: [*fixtures]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -Eq 'PONG|NOAUTH'"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # A one-node Redis Cluster. The node announces 127.0.0.1:46701, so it listens on the port it is published on.
+  redis-cluster:
+    image: redis:8.0
+    command: ["redis-server", "--port", "46701", "--cluster-enabled", "yes", "--cluster-config-file", "nodes-46701.conf",
+              "--cluster-announce-ip", "127.0.0.1", "--requirepass", "cowboy-redis-fixture-root", "--save", "", "--appendonly", "no"]
+    ports: ["127.0.0.1:46701:46701"]
+    volumes: [*fixtures]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -p 46701 -a cowboy-redis-fixture-root --no-auth-warning ping | grep -q PONG"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # InnoDB's native AIO competes with ScyllaDB for the host's fs.aio-max-nr; with it on, MySQL can fail its first-run
+  # setup ("io_setup() failed with EAGAIN") when ScyllaDB starts alongside. Synchronous I/O is fine for fixtures.
+  mysql:
+    image: mysql:8.4
+    command: ["--innodb-use-native-aio=0"]
+    environment:
+      MYSQL_ROOT_PASSWORD: cowboy-root-fixture
+    ports: ["127.0.0.1:46306:3306"]
+    tmpfs: [/var/lib/mysql]
+    volumes: [*fixtures]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]
+      interval: 3s
+      timeout: 5s
+      retries: 60
+
+  # MariaDB 11.8 has vectors; CI's Windows and Linux checks use it.
+  mariadb:
+    image: mariadb:11.8
+    command: ["--innodb-use-native-aio=0"]
+    environment:
+      MARIADB_ROOT_PASSWORD: cowboy-root-fixture
+    ports: ["127.0.0.1:46307:3306"]
+    tmpfs: [/var/lib/mysql]
+    volumes: [*fixtures]
+    healthcheck:
+      test: ["CMD", "mariadb-admin", "ping", "-h", "127.0.0.1"]
+      interval: 3s
+      timeout: 5s
+      retries: 60
+
+  # MariaDB 11.4 is what the Mac CI job used (Homebrew): no vectors, so the checks take their "needs 11.7" path.
+  mariadb114:
+    image: mariadb:11.4
+    command: ["--innodb-use-native-aio=0"]
+    environment:
+      MARIADB_ROOT_PASSWORD: cowboy-root-fixture
+    ports: ["127.0.0.1:46308:3306"]
+    tmpfs: [/var/lib/mysql]
+    volumes: [*fixtures]
+    healthcheck:
+      test: ["CMD", "mariadb-admin", "ping", "-h", "127.0.0.1"]
+      interval: 3s
+      timeout: 5s
+      retries: 60
+
+  arango:
+    image: arangodb:3.12
+    environment:
+      ARANGO_ROOT_PASSWORD: cowboy-root-fixture
+    ports: ["127.0.0.1:46529:8529"]
+    volumes: [*fixtures]
+    healthcheck: &arango-health
+      test: ["CMD-SHELL", "arangosh --server.endpoint tcp://127.0.0.1:8529 --server.username root --server.password cowboy-root-fixture --quiet --javascript.execute-string 'print(db._version())'"]
+      interval: 3s
+      timeout: 6s
+      retries: 60
+
+  # Vector indexes need ArangoDB started with --vector-index.
+  arango-vector:
+    image: arangodb:3.12
+    command: ["--vector-index"]
+    environment:
+      ARANGO_ROOT_PASSWORD: cowboy-root-fixture
+    ports: ["127.0.0.1:46530:8529"]
+    volumes: [*fixtures]
+    healthcheck: *arango-health
+
+  # The cassandra.yaml changes .github/fixtures/check-cql.sh makes: password authentication, roles, materialized
+  # views and user-defined functions.
+  cassandra:
+    image: cassandra:5.0
+    environment:
+      MAX_HEAP_SIZE: 512M
+      HEAP_NEWSIZE: 128M
+    entrypoint:
+      - /bin/bash
+      - -ec
+      - |
+        sed -i -e s/AllowAllAuthenticator/PasswordAuthenticator/ \
+            -e s/AllowAllAuthorizer/CassandraAuthorizer/ \
+            -e "s/^materialized_views_enabled: false/materialized_views_enabled: true/" \
+            -e "s/^user_defined_functions_enabled: false/user_defined_functions_enabled: true/" \
+            "$$CASSANDRA_CONF/cassandra.yaml"
+        grep -q "^materialized_views_enabled: true" "$$CASSANDRA_CONF/cassandra.yaml"
+        grep -q "^user_defined_functions_enabled: true" "$$CASSANDRA_CONF/cassandra.yaml"
+        exec /usr/local/bin/docker-entrypoint.sh cassandra -f
+    ports: ["127.0.0.1:46042:9042"]
+    tmpfs: [/var/lib/cassandra]
+    volumes: [*fixtures]
+    healthcheck:
+      test: ["CMD-SHELL", "cqlsh 127.0.0.1 -u cassandra -p cassandra --connect-timeout=3 -e 'SELECT release_version FROM system.local'"]
+      interval: 3s
+      timeout: 10s
+      retries: 100
+
+  # check-cql.sh's flags, including the lowered warning threshold that puts the fixture partition in large_partitions.
+  # ScyllaDB needs fs.aio-max-nr headroom: run one or two ScyllaDB containers at a time on a desktop host.
+  scylla:
+    image: scylladb/scylla:6.2
+    command: ["--smp=1", "--memory=800M", "--overprovisioned=1", "--developer-mode=1",
+              "--rpc-address=0.0.0.0", "--broadcast-rpc-address=127.0.0.1",
+              "--authenticator=PasswordAuthenticator", "--authorizer=CassandraAuthorizer",
+              "--compaction-rows-count-warning-threshold=50"]
+    ports: ["127.0.0.1:46043:9042"]
+    tmpfs: [/var/lib/scylla]
+    volumes: [*fixtures]
+    healthcheck:
+      test: ["CMD-SHELL", "cqlsh 127.0.0.1 -u cassandra -p cassandra --connect-timeout=3 -e 'SELECT release_version FROM system.local'"]
+      interval: 3s
+      timeout: 10s
+      retries: 100

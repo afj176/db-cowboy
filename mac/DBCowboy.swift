@@ -449,6 +449,13 @@ private struct Workspace: View {
     var body: some View {
         attachDialogs(layout)
             .modifier(TrailWorkspaceStyle())
+            // A file dropped anywhere on the window opens in the SQLite workspace, read-only (README, SQLite recent files).
+            .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+                SqliteDrop.accept(providers) { path in
+                    EngineConnectionLibrary.shared.droppedSqliteFile = path
+                    openEngine(.sqlite)
+                }
+            }
             .onChange(of: showingHome) { home in
                 if !home { activeEngine = nil }
             }

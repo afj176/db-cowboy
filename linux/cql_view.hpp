@@ -22,7 +22,9 @@ class CqlView : public EnginePage {
     GtkWindow* window;
     GApplication* app;
     GtkWidget *address, *status, *title, *connectButton, *disconnect, *picker, *refresh, *read, *structure;
-    GtkWidget *indexes;
+    GtkWidget *indexes, *consistencyPicker{};
+    // The read consistency for rows, queries, traces and write times (README, Cassandra consistency).
+    std::string readLevel = "LOCAL_ONE";
     GtkWidget *run, *previous, *next, *cancel, *copy, *exportCsv, *exportJson, *editor, *grid, *resultTitle, *chart{};
     std::unique_ptr<EngineQueryLibrary> queries;
     GCancellable* operation = nullptr;
@@ -69,6 +71,7 @@ class CqlView : public EnginePage {
         for (auto widget : {disconnect, picker, refresh, editor}) gtk_widget_set_sensitive(widget, idle && live);
         if (queries) queries->setSensitive(idle && live);
         for (auto widget : {read, structure, indexes}) gtk_widget_set_sensitive(widget, idle && live && !table().empty());
+        if (consistencyPicker) gtk_widget_set_sensitive(consistencyPicker, idle);
         const auto text = idle && live ? query() : std::string{};
         gtk_widget_set_sensitive(run, idle && live && !SQLLanguage::trim(text).empty());
         const bool canPage = idle && live && activeSource == (activeMode == Mode::query ? text : table());
@@ -107,6 +110,50 @@ class CqlView : public EnginePage {
             g_task_return_boolean(task, true);
         });
         g_object_unref(task);
+    }
+    // The result row ticked in the grid, as an index into results, or nullopt when none is.
+    std::optional<size_t> selectedRow() const {
+        std::function<GtkWidget*(GtkWidget*)> find = [&](GtkWidget* widget) -> GtkWidget* {
+            if (GTK_IS_COLUMN_VIEW(widget)) return widget;
+            for (auto child = gtk_widget_get_first_child(widget); child; child = gtk_widget_get_next_sibling(child))
+                if (auto found = find(child)) return found;
+            return nullptr;
+        };
+        auto view = find(grid);
+        if (!view) return std::nullopt;
+        auto model = gtk_column_view_get_model(GTK_COLUMN_VIEW(view));
+        std::unique_ptr<GtkBitset, decltype(&gtk_bitset_unref)> picked(gtk_selection_model_get_selection(model), gtk_bitset_unref);
+        if (gtk_bitset_is_empty(picked.get())) return std::nullopt;
+        std::unique_ptr<GObject, decltype(&g_object_unref)> item(G_OBJECT(g_list_model_get_item(G_LIST_MODEL(model), gtk_bitset_get_minimum(picked.get()))), g_object_unref);
+        if (!item || !GTK_IS_STRING_OBJECT(item.get())) return std::nullopt;
+        const auto index = g_ascii_strtoull(gtk_string_object_get_string(GTK_STRING_OBJECT(item.get())), nullptr, 10);
+        return index < results.rows.rows.size() ? std::optional<size_t>(index) : std::nullopt;
+    }
+    // The table the current rows came from: the browsed table, or the one a SELECT on this keyspace reads.
+    std::string resultTable() const {
+        if (activeSource.empty()) return "";
+        if (activeMode == Mode::rows) return activeSource;
+        if (activeMode != Mode::query || !session) return "";
+        const auto [space, name] = CqlModel::target(activeSource);
+        return space.empty() || space == session->keyspaceName() ? name : "";
+    }
+    // Write time and TTL (README, Cassandra cells): the ticked row read again by its primary key.
+    void showCellTimes() {
+        if (!session) return;
+        const auto row = selectedRow();
+        const auto table = resultTable();
+        if (!row) { message("Tick a row in the results to read its write times and TTLs."); return; }
+        if (table.empty()) { message("Write times need rows read from one table of this keyspace: browse a table, or run a SELECT on one."); return; }
+        auto values = std::make_shared<std::map<std::string, std::string>>();
+        for (size_t c = 0; c < results.rows.columns.size(); ++c)
+            (*values)[results.rows.columns[c]] = results.rows.isNull(*row, c) ? "NULL" : results.rows.rows[*row][c];
+        InsightWindow::open(GTK_WINDOW(window), "Cassandra write time and TTL", table + " · when each cell was written and when it expires",
+            [current = session, table, values, level = readLevel](GCancellable* cancel) {
+                const auto read = current->cellTimes(table, [values](const std::string& column) {
+                    return values->contains(column) ? std::optional(values->at(column)) : std::nullopt;
+                }, level, cancel);
+                return CqlCells::report(table, read.key, read.cells, CqlCells::now());
+            });
     }
     void display(CqlWorkspace::Page value) {
         if (auto previous = gtk_widget_get_first_child(grid)) gtk_box_remove(GTK_BOX(grid), previous);
@@ -191,7 +238,7 @@ class CqlView : public EnginePage {
         const auto started = g_get_monotonic_time();
         std::vector<std::string> known;
         for (const auto& row : catalogue.rows) known.push_back(row[0]);
-        work("Reading CQL…", [pending, current = session, source, mode, token, move, known](GCancellable* cancel) {
+        work("Reading CQL…", [pending, current = session, source, mode, token, move, known, level = readLevel](GCancellable* cancel) {
             if (mode == Mode::query && move == PageMove::first) {
                 // Check the WHERE clause against the table's keys first, and explain what the server would refuse.
                 const auto [space, name] = CqlModel::target(source);
@@ -201,10 +248,10 @@ class CqlView : public EnginePage {
                 }
             }
             switch (mode) {
-                case Mode::rows: *pending = current->browse(source, token, cancel); break;
+                case Mode::rows: *pending = current->browse(source, token, cancel, level); break;
                 case Mode::columns: *pending = current->columns(source, token, cancel); break;
                 case Mode::indexes: *pending = current->indexes(source, token, cancel); break;
-                case Mode::query: *pending = current->query(source, token, cancel); break;
+                case Mode::query: *pending = current->query(source, token, cancel, level); break;
             }
         }, [this, pending, source, mode, move, token, started] {
             if (mode == Mode::query && move == PageMove::first && queries)
@@ -439,7 +486,7 @@ public:
             const auto source = view->query();
             if (!view->session || source.empty()) return;
             InsightWindow::open(GTK_WINDOW(view->window), "Cassandra trace", "How the query travelled",
-                [current = view->session, source](GCancellable* cancel) { return CqlTrace::report(current->trace(source, cancel)); });
+                [current = view->session, source, level = view->readLevel](GCancellable* cancel) { return CqlTrace::report(current->trace(source, cancel, level)); });
         }), this);
         // Search: SAI indexes and vector columns, nearest rows with ANN OF (README, Cassandra search).
         auto searchButton = gtk_button_new_with_label("Search");
@@ -463,6 +510,46 @@ public:
                     return CqlSearch::report(reading, nullptr, "");
                 });
         }), this);
+        // The cluster card, hot spots and node health (README, Cassandra cluster), a table's options and the keyspace's
+        // types, views and functions (README, Cassandra schema), and the ticked row's write times (README, Cassandra cells).
+        const auto flat = [&](const char* label, const char* tip, GCallback action) {
+            auto widget = gtk_button_new_with_label(label);
+            gtk_widget_add_css_class(widget, "flat");
+            gtk_widget_set_tooltip_text(widget, tip);
+            gtk_box_append(GTK_BOX(tables), widget);
+            g_signal_connect_swapped(widget, "clicked", action, this);
+        };
+        flat("Cluster", "Each node's data center, rack, release, tokens and schema version, and on ScyllaDB 6 each table's tablets by node",
+            G_CALLBACK(+[](CqlView* view) {
+                if (!view->session) return;
+                InsightWindow::open(GTK_WINDOW(view->window), "Cassandra cluster", "Every node, whether they agree on the schema, and where tablets live",
+                    [current = view->session](GCancellable* cancel) { return CqlCluster::report(current->topology(cancel)); });
+            }));
+        flat("Hot spots", "ScyllaDB's system.large_partitions, large_rows and large_cells for this keyspace", G_CALLBACK(+[](CqlView* view) {
+            if (!view->session) return;
+            InsightWindow::open(GTK_WINDOW(view->window), "Cassandra hot spots", view->session->keyspaceName() + " · large partitions, rows and cells",
+                [current = view->session](GCancellable* cancel) { return CqlCluster::hotSpots(current->hotSpots(cancel)); });
+        }));
+        flat("Node health", "Pending and blocked work, cache hit rates, running compactions and connected clients from the node's virtual tables",
+            G_CALLBACK(+[](CqlView* view) {
+                if (!view->session) return;
+                InsightWindow::open(GTK_WINDOW(view->window), "Cassandra node health", "Thread pools, caches, compactions and clients on this node",
+                    [current = view->session](GCancellable* cancel) { return CqlCluster::nodeHealth(current->health(cancel)); });
+            }));
+        flat("Table options", "Every option the server stores for the table, each with what it does", G_CALLBACK(+[](CqlView* view) {
+            const auto table = view->table();
+            if (!view->session || table.empty()) return;
+            InsightWindow::open(GTK_WINDOW(view->window), "Cassandra table options", table + " · compaction, compression, caching and more",
+                [current = view->session, table](GCancellable* cancel) { return CqlSchema::optionsReport(current->options(table, cancel)); });
+        }));
+        flat("Types and views", "User-defined types, materialized views with their base tables, functions and aggregates, and the server's DESCRIBE KEYSPACE",
+            G_CALLBACK(+[](CqlView* view) {
+                if (!view->session) return;
+                InsightWindow::open(GTK_WINDOW(view->window), "Cassandra types and views", view->session->keyspaceName() + " · types, views, functions and DESCRIBE",
+                    [current = view->session](GCancellable* cancel) { return CqlSchema::objectsReport(current->objects(cancel)); });
+            }));
+        flat("Write time and TTL", "Reads the ticked row again by its primary key with WRITETIME() and TTL() for each cell",
+            G_CALLBACK(+[](CqlView* view) { view->showCellTimes(); }));
         sidebarRoot = tables;
 
         // Content: Rows / Columns and keys / Indexes, the CQL editor, then results.
@@ -491,6 +578,23 @@ public:
         gtk_box_append(GTK_BOX(panel), tools);
         run = button(tools, "Run SELECT", G_CALLBACK(+[](CqlView* self) { self->fetch(Mode::query); }), this);
         gtk_widget_add_css_class(run, "suggested-action");
+        {
+            std::vector<const char*> names;
+            for (const auto& level : CqlCells::levels()) names.push_back(level.name.c_str());
+            names.push_back(nullptr);
+            consistencyPicker = gtk_drop_down_new_from_strings(names.data());
+        }
+        gtk_accessible_update_property(GTK_ACCESSIBLE(consistencyPicker), GTK_ACCESSIBLE_PROPERTY_LABEL, "Read consistency", -1);
+        gtk_widget_set_tooltip_text(consistencyPicker, ("Read consistency: " + CqlCells::levels()[0].explanation + " " + CqlCells::vectorNote).c_str());
+        gtk_box_append(GTK_BOX(tools), consistencyPicker);
+        g_signal_connect_swapped(consistencyPicker, "notify::selected", G_CALLBACK(+[](CqlView* self) {
+            const auto index = gtk_drop_down_get_selected(GTK_DROP_DOWN(self->consistencyPicker));
+            if (index >= CqlCells::levels().size()) return;
+            const auto& level = CqlCells::levels()[index];
+            self->readLevel = level.name;
+            gtk_widget_set_tooltip_text(self->consistencyPicker, ("Read consistency: " + level.explanation + " " + CqlCells::vectorNote).c_str());
+            self->message("Reads at " + level.name + ". " + level.explanation + (level.name == "LOCAL_ONE" ? "" : " Vector searches stay at LOCAL_ONE."));
+        }), this);
         resultTitle = caption("Results");
         gtk_widget_add_css_class(resultTitle, "fact-caption");
         gtk_widget_set_hexpand(resultTitle, true);

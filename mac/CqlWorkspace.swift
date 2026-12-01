@@ -34,6 +34,8 @@ struct CqlWorkspace: Sendable {
     private let password: String
     private let tls: Bool
     let engine: String
+    /// The consistency level for reads of table data (rows, queries, traces, write times); see CqlCells.levels.
+    var readConsistency = "LOCAL_ONE"
 
     var identity: String { "\(host.contains(":") ? "[\(host)]" : host):\(port)/\(keyspace)" }
 
@@ -71,12 +73,13 @@ struct CqlWorkspace: Sendable {
         while cass_future_wait_timed(pending, 50_000) == cass_false { try Task.checkCancellation() }
         try Task.checkCancellation()
         let code = cass_future_error_code(pending)
-        if statement, code == CASS_ERROR_SERVER_INVALID_QUERY || code == CASS_ERROR_SERVER_SYNTAX_ERROR {
+        if statement, code == CASS_ERROR_SERVER_INVALID_QUERY || code == CASS_ERROR_SERVER_SYNTAX_ERROR || code == CASS_ERROR_SERVER_UNAVAILABLE {
             var message: UnsafePointer<CChar>?
             var length = 0
             cass_future_error_message(pending, &message, &length)
             let detail = string(message, length)
-            if !detail.isEmpty { throw Failure(detail) }
+            let advice = code == CASS_ERROR_SERVER_UNAVAILABLE ? ": not enough replicas are up. Choose a lower read consistency." : ""
+            if !detail.isEmpty { throw Failure(detail + advice) }
         }
         try require(code)
     }
@@ -200,13 +203,15 @@ struct CqlWorkspace: Sendable {
         return "CQL type \(type.rawValue)"
     }
 
-    private static func execute(_ session: OpaquePointer, _ source: String, bindings: [String] = [], token: Data? = nil) throws -> Page {
+    private static func execute(_ session: OpaquePointer, _ source: String, bindings: [String] = [], token: Data? = nil,
+                                consistency: CassConsistency = CASS_CONSISTENCY_LOCAL_ONE) throws -> Page {
         guard let statement = cass_statement_new_n(source, source.utf8.count, bindings.count) else {
             throw Failure("Unable to initialize the CQL statement.")
         }
         defer { cass_statement_free(statement) }
         try require(cass_statement_set_paging_size(statement, 100))
-        try require(cass_statement_set_consistency(statement, CASS_CONSISTENCY_LOCAL_ONE))
+        try require(cass_statement_set_consistency(statement, consistency))
+        try fallThrough(statement, consistency)
         for (index, value) in bindings.enumerated() {
             try require(cass_statement_bind_string_n(statement, index, value, value.utf8.count))
         }
@@ -248,6 +253,14 @@ struct CqlWorkspace: Sendable {
             if let bytes { page.next = Data(bytes: bytes, count: size) }
         }
         return page
+    }
+
+    /// At a level other than LOCAL_ONE, report the server's own "cannot achieve consistency" rather than retrying on
+    /// another host and ending with "no hosts available".
+    private static func fallThrough(_ statement: OpaquePointer, _ consistency: CassConsistency) throws {
+        guard consistency != CASS_CONSISTENCY_LOCAL_ONE, let policy = cass_retry_policy_fallthrough_new() else { return }
+        defer { cass_retry_policy_free(policy) }
+        try require(cass_statement_set_retry_policy(statement, policy))
     }
 
     func discover() throws -> Catalogue {
@@ -300,12 +313,15 @@ struct CqlWorkspace: Sendable {
             ])
             var activity = QueryResult(columns: ["Address", "User", "Driver", "Requests", "Stage", "Keyspace"])
             var note = "This server has no clients table to read (it needs Cassandra 4.0 or later, or ScyllaDB)."
-            for table in ["system_views.clients", "system.clients"] {
+            // ScyllaDB's system.clients has no request_count or keyspace_name.
+            for (table, full) in [("system_views.clients", true), ("system.clients", false)] {
                 do {
-                    let page = try Self.execute(session, "SELECT address, port, username, driver_name, driver_version, request_count, connection_stage, keyspace_name FROM \(table)")
+                    let columns = full ? "request_count, connection_stage, keyspace_name" : "connection_stage"
+                    let page = try Self.execute(session, "SELECT address, port, username, driver_name, driver_version, \(columns) FROM \(table)")
                     activity.rows = page.rows.rows.prefix(200).map { client in
-                        ["\(client[0]):\(client[1])", client[2], [client[3], client[4]].filter { !$0.isEmpty }.joined(separator: " "),
-                         client[5], client[6], client[7]]
+                        let driver = [client[3], client[4]].filter { !$0.isEmpty }.joined(separator: " ")
+                        return full ? ["\(client[0]):\(client[1])", client[2], driver, client[5], client[6], client[7]]
+                            : ["\(client[0]):\(client[1])", client[2], driver, "", client[5], ""]
                     }
                     note = "Clients connected to this node."
                     break
@@ -472,6 +488,429 @@ struct CqlWorkspace: Sendable {
 
     private static func sai(_ className: String) -> Bool { CqlSearch.sai(className) }
 
+    // MARK: Cluster, hot spots, node health, options, schema objects and write times
+
+    static func consistency(_ level: String) -> CassConsistency {
+        switch level {
+        case "ONE": CASS_CONSISTENCY_ONE
+        case "TWO": CASS_CONSISTENCY_TWO
+        case "THREE": CASS_CONSISTENCY_THREE
+        case "QUORUM": CASS_CONSISTENCY_QUORUM
+        case "LOCAL_QUORUM": CASS_CONSISTENCY_LOCAL_QUORUM
+        case "ALL": CASS_CONSISTENCY_ALL
+        default: CASS_CONSISTENCY_LOCAL_ONE
+        }
+    }
+
+    /// A value as the workspace shows it, or empty when the column is missing or null.
+    private static func cell(_ row: OpaquePointer?, _ column: String) -> String {
+        guard let value = cass_row_get_column_by_name(row, column), cass_value_is_null(value) == cass_false else { return "" }
+        return display(value)
+    }
+
+    /// Every row of a statement, page by page, handed to read with the raw driver row (for counts and tuples).
+    private static func eachRow(_ session: OpaquePointer, _ source: String, bindings: [String] = [], limit: Int = 100_000,
+                                _ read: (OpaquePointer?) throws -> Void) throws {
+        var token: Data?
+        var seen = 0
+        repeat {
+            guard let statement = cass_statement_new_n(source, source.utf8.count, bindings.count) else { throw Failure("Unable to initialize the CQL statement.") }
+            defer { cass_statement_free(statement) }
+            try require(cass_statement_set_paging_size(statement, 1000))
+            try require(cass_statement_set_consistency(statement, CASS_CONSISTENCY_LOCAL_ONE))
+            for (index, value) in bindings.enumerated() { try require(cass_statement_bind_string_n(statement, index, value, value.utf8.count)) }
+            if let token {
+                try token.withUnsafeBytes { bytes in
+                    try require(cass_statement_set_paging_state_token(statement, bytes.bindMemory(to: CChar.self).baseAddress, bytes.count))
+                }
+            }
+            guard let pending = cass_session_execute(session, statement) else { throw Failure("Unable to execute CQL.") }
+            defer { cass_future_free(pending) }
+            try wait(pending, statement: true)
+            guard let result = cass_future_get_result(pending) else { throw Failure("CQL returned no result.") }
+            defer { cass_result_free(result) }
+            if let iterator = cass_iterator_from_result(result) {
+                defer { cass_iterator_free(iterator) }
+                while seen < limit, cass_iterator_next(iterator) == cass_true {
+                    try Task.checkCancellation()
+                    seen += 1
+                    try read(cass_iterator_get_row(iterator))
+                }
+            }
+            token = nil
+            if seen < limit, cass_result_has_more_pages(result) == cass_true {
+                var bytes: UnsafePointer<CChar>?
+                var size = 0
+                try require(cass_result_paging_state_token(result, &bytes, &size))
+                if let bytes { token = Data(bytes: bytes, count: size) }
+            }
+        } while token != nil
+    }
+
+    private static func denied(_ error: Error) -> Bool { (error as? DriverFailure)?.code == CASS_ERROR_SERVER_UNAUTHORIZED }
+
+    /// Every node with its data center, rack, release, tokens, host ID and schema version, and on ScyllaDB the tablets of
+    /// each table from system.tablets (README, Cassandra cluster).
+    func topology() throws -> CqlCluster.Reading {
+        try connect { session in
+            var reading = CqlCluster.Reading(engine: engine, keyspace: keyspace)
+            func node(_ row: OpaquePointer?, _ address: String, local: Bool) -> CqlCluster.Node {
+                var tokens = 0
+                if let value = cass_row_get_column_by_name(row, "tokens"), cass_value_is_null(value) == cass_false { tokens = Int(cass_value_item_count(value)) }
+                return CqlCluster.Node(address: address, dataCenter: Self.cell(row, "data_center"), rack: Self.cell(row, "rack"), version: Self.cell(row, "release_version"),
+                                       tokens: tokens, hostId: Self.cell(row, "host_id"), schemaVersion: Self.cell(row, "schema_version"), local: local)
+            }
+            try Self.eachRow(session, "SELECT broadcast_address, listen_address, data_center, rack, release_version, tokens, host_id, schema_version FROM system.local WHERE key = 'local'") { row in
+                var address = Self.cell(row, "broadcast_address")
+                if address.isEmpty { address = Self.cell(row, "listen_address") }
+                reading.nodes.append(node(row, address.isEmpty ? host : address, local: true))
+            }
+            for table in ["system.peers_v2", "system.peers"] {
+                do {
+                    var peers: [CqlCluster.Node] = []
+                    try Self.eachRow(session, "SELECT peer, data_center, rack, release_version, tokens, host_id, schema_version FROM \(table)", limit: 1000) { row in
+                        peers.append(node(row, Self.cell(row, "peer"), local: false))
+                    }
+                    reading.nodes += peers
+                    break
+                } catch is Failure { continue }
+            }
+            guard engine == "ScyllaDB" else { reading.tabletNote = CqlCluster.cassandraTablets; return reading }
+            do {
+                var tablets: [String: CqlCluster.TabletTable] = [:]
+                try Self.eachRow(session, "SELECT keyspace_name, table_name, replicas FROM system.tablets", limit: 200_000) { row in
+                    let space = Self.cell(row, "keyspace_name"), name = Self.cell(row, "table_name")
+                    let key = space + "\u{1}" + name
+                    var entry = tablets[key] ?? CqlCluster.TabletTable(keyspace: space, table: name, tablets: 0, replicas: [:])
+                    entry.tablets += 1
+                    if let replicas = cass_row_get_column_by_name(row, "replicas"), cass_value_is_null(replicas) == cass_false,
+                       let items = cass_iterator_from_collection(replicas) {
+                        defer { cass_iterator_free(items) }
+                        while cass_iterator_next(items) == cass_true {
+                            guard let pair = cass_iterator_from_tuple(cass_iterator_get_value(items)) else { continue }
+                            defer { cass_iterator_free(pair) }
+                            if cass_iterator_next(pair) == cass_true { entry.replicas[Self.display(cass_iterator_get_value(pair)), default: 0] += 1 }
+                        }
+                    }
+                    tablets[key] = entry
+                }
+                reading.tablets = tablets.keys.sorted().compactMap { tablets[$0] }
+                if reading.tablets.isEmpty { reading.tabletNote = CqlCluster.noTablets }
+            } catch let error where Self.denied(error) {
+                reading.tabletNote = CqlCluster.denied("system.tablets")
+            } catch is Failure {
+                reading.tabletNote = "This ScyllaDB has no system.tablets; tablets need ScyllaDB 6.0 or later."
+            }
+            return reading
+        }
+    }
+
+    /// ScyllaDB's records of large partitions, rows and cells in this keyspace (README, Cassandra hot spots).
+    func hotSpots() throws -> CqlCluster.Spots {
+        var spots = CqlCluster.Spots(engine: engine, keyspace: keyspace)
+        guard engine == "ScyllaDB" else { return spots }
+        return try connect { session in
+            var refused: [String] = []
+            for (table, kind, size) in [("large_partitions", "partition", "partition_size"), ("large_rows", "row", "row_size"), ("large_cells", "cell", "cell_size")] {
+                do {
+                    try Self.eachRow(session, "SELECT * FROM system.\(table)", limit: 5000) { row in
+                        guard Self.cell(row, "keyspace_name") == keyspace else { spots.elsewhere += 1; return }
+                        spots.items.append(CqlCluster.Spot(kind: kind, table: Self.cell(row, "table_name"), size: Int64(Self.cell(row, size)) ?? 0,
+                                                           partition: Self.cell(row, "partition_key"), clustering: Self.cell(row, "clustering_key"),
+                                                           column: Self.cell(row, "column_name"), rows: Int64(Self.cell(row, "rows")) ?? 0,
+                                                           written: Self.cell(row, "compaction_time")))
+                    }
+                } catch let error where Self.denied(error) {
+                    refused.append("system.\(table)")
+                } catch is Failure {
+                    spots.note = "This ScyllaDB has no system.\(table)."
+                }
+            }
+            if !refused.isEmpty { spots.note = CqlCluster.denied(refused.joined(separator: ", ")) }
+            return spots
+        }
+    }
+
+    /// Thread pools, caches, running compactions and clients from Cassandra 4.0+ virtual tables, or ScyllaDB's
+    /// system.clients and system.runtime_info (README, Cassandra node health).
+    func health() throws -> CqlCluster.Health {
+        try connect { session in
+            var health = CqlCluster.Health(engine: engine)
+            func read(_ key: String, _ source: String, _ columns: String) throws -> QueryResult? {
+                do {
+                    var rows = QueryResult()
+                    var token: Data?
+                    repeat {
+                        let page = try Self.execute(session, "SELECT \(columns) FROM \(source)", token: token)
+                        rows.columns = page.rows.columns
+                        rows.rows += page.rows.rows
+                        rows.nullColumns += page.rows.nullColumns
+                        token = page.next
+                    } while token != nil && rows.rows.count < 100_000
+                    return rows
+                } catch let error where Self.denied(error) {
+                    health.notes[key] = CqlCluster.denied(source)
+                } catch is Failure {
+                    health.notes[key] = CqlCluster.missing(source, engine: engine)
+                }
+                return nil
+            }
+            if engine == "ScyllaDB" {
+                health.notes["pools"] = "ScyllaDB has no thread pool table: it runs one thread per core and schedules work itself."
+                health.notes["caches"] = "ScyllaDB has no caches table; its row cache counters are under Runtime."
+                health.notes["tasks"] = "ScyllaDB has no virtual table of running compactions; nodetool compactionstats lists them."
+                // ScyllaDB's system.clients has no request counts.
+                health.clients = try read("clients", "system.clients", "username, driver_name, driver_version, shard_id")
+                health.runtime = try read("runtime", "system.runtime_info", "group, item, value")
+            } else {
+                health.pools = try read("pools", "system_views.thread_pools", "name, active_tasks, active_tasks_limit, blocked_tasks, blocked_tasks_all_time, completed_tasks, pending_tasks")
+                health.caches = try read("caches", "system_views.caches", "name, capacity_bytes, entry_count, hit_ratio, request_count, size_bytes")
+                health.tasks = try read("tasks", "system_views.sstable_tasks", "keyspace_name, table_name, kind, progress, total, unit")
+                health.clients = try read("clients", "system_views.clients", "username, driver_name, driver_version, request_count")
+            }
+            return health
+        }
+    }
+
+    /// A table's options from system_schema.tables (and scylla_tables), with its keyspace's replication (README,
+    /// Cassandra schema).
+    func options(_ table: String) throws -> CqlSchema.Options {
+        try connect { session in
+            var options = CqlSchema.Options(engine: engine, keyspace: keyspace, table: table)
+            func add(_ source: String, _ label: String) throws {
+                let page = try Self.execute(session, "SELECT * FROM \(source) WHERE keyspace_name = ? AND table_name = ?", bindings: [keyspace, table])
+                guard let row = page.rows.rows.first else { return }
+                for (index, name) in page.rows.columns.enumerated() where name != "keyspace_name" && name != "table_name" {
+                    let value = page.rows.isNull(row: 0, column: index) ? "" : row[index]
+                    options.values.append(CqlSchema.Option(name: name, value: value, source: label))
+                }
+            }
+            try add("system_schema.tables", "")
+            guard !options.values.isEmpty else { throw Failure("\(table) is no longer in system_schema.tables.") }
+            let space = try Self.execute(session, "SELECT replication, durable_writes FROM system_schema.keyspaces WHERE keyspace_name = ?", bindings: [keyspace])
+            if let row = space.rows.rows.first {
+                options.replication = row[0]
+                options.durableWrites = row[1] == "true" ? "Yes" : "No"
+            }
+            if engine == "ScyllaDB" {
+                do {
+                    try add("system_schema.scylla_tables", "ScyllaDB")
+                    let tablets = try Self.execute(session, "SELECT initial_tablets FROM system_schema.scylla_keyspaces WHERE keyspace_name = ?", bindings: [keyspace])
+                    if let row = tablets.rows.rows.first, !tablets.rows.isNull(row: 0, column: 0) {
+                        options.tablets = row[0] == "0" ? "On" : "On, starting with \(row[0])"
+                    } else {
+                        options.tablets = "Off: this keyspace uses vnodes"
+                    }
+                } catch is Failure {}
+            }
+            return options
+        }
+    }
+
+    /// The keyspace's types, materialized views, functions and aggregates, and its DESCRIBE output (README, Cassandra schema).
+    func objects() throws -> CqlSchema.Objects {
+        try connect { session in
+            var objects = CqlSchema.Objects(engine: engine, keyspace: keyspace)
+            func rows(_ source: String) throws -> [[String]] { try Self.all(session, source, bindings: [keyspace]) }
+            for row in try rows("SELECT type_name, field_names, field_types FROM system_schema.types WHERE keyspace_name = ?") {
+                objects.types.append(CqlSchema.UserType(name: row[0], fields: CqlSchema.pairs(CqlSchema.items(row[1]), CqlSchema.items(row[2]))))
+            }
+            for row in try rows("SELECT view_name, base_table_name, where_clause, include_all_columns FROM system_schema.views WHERE keyspace_name = ?") {
+                objects.views.append(CqlSchema.View(name: row[0], base: row[1], whereClause: row[2], allColumns: row[3] == "true"))
+            }
+            let functionQuery = "SELECT function_name, argument_names, argument_types, return_type, language, called_on_null_input, body FROM system_schema.functions WHERE keyspace_name = ?"
+            for row in try rows(functionQuery) {
+                objects.functions.append(CqlSchema.Function(name: row[0], arguments: CqlSchema.pairs(CqlSchema.items(row[1]), CqlSchema.items(row[2])),
+                                                            returns: row[3], language: row[4], calledOnNull: row[5] == "true", body: row[6]))
+            }
+            let aggregateQuery = "SELECT aggregate_name, argument_types, state_func, state_type, final_func, initcond, return_type FROM system_schema.aggregates WHERE keyspace_name = ?"
+            for row in try rows(aggregateQuery) {
+                let shown = row.map { $0 == "NULL" ? "" : $0 }
+                objects.aggregates.append(CqlSchema.Aggregate(name: shown[0], arguments: CqlSchema.items(shown[1]).joined(separator: ", "), stateFunction: shown[2],
+                                                              stateType: shown[3], finalFunction: shown[4], initialState: shown[5], returns: shown[6]))
+            }
+            do {
+                try Self.eachRow(session, "DESCRIBE KEYSPACE \(identifier(keyspace))", limit: 2000) { row in
+                    objects.describe.append(CqlSchema.Statement(kind: Self.cell(row, "type"), name: Self.cell(row, "name"), text: Self.cell(row, "create_statement")))
+                }
+            } catch let error where Self.denied(error) {
+                objects.describeNote = "This account may not run DESCRIBE on this keyspace."
+            } catch is Failure {
+                objects.describeNote = CqlSchema.noDescribe
+            }
+            return objects
+        }
+    }
+
+    /// Each cell's write time and remaining TTL for one row of a result, found again by its primary key (README,
+    /// Cassandra cells). value gives a column's shown text, or nil when the result lacks it.
+    func cellTimes(_ table: String, value: (String) -> String?) throws -> (key: String, cells: [CqlCells.Cell]) {
+        let shape = try model(table)
+        guard !shape.columns.isEmpty else { throw Failure("\(table) is not a table in \(keyspace).") }
+        let plan = CqlCells.lookup(keyspace: keyspace, model: shape, value: value)
+        guard plan.problem.isEmpty else { throw Failure(plan.problem) }
+        let page = try connect { session in try Self.execute(session, plan.statement, consistency: Self.consistency(readConsistency)) }
+        guard let row = page.rows.rows.first else { throw Failure("No row has this key any more; it may have been deleted or expired since it was read.") }
+        var cells = plan.others.filter { $0.kind == "Partition key" || $0.kind == "Clustering" }
+        for (i, c) in plan.read.enumerated() {
+            var found = CqlCells.Cell(column: c.name, kind: c.kind == "static" ? "Static" : "Regular", type: c.type, value: row[i * 3 + 2], writeTime: nil, ttl: nil, note: "")
+            if !page.rows.isNull(row: 0, column: i * 3) { found.writeTime = Int64(row[i * 3]) }
+            if !page.rows.isNull(row: 0, column: i * 3 + 1) { found.ttl = Int(row[i * 3 + 1]) }
+            cells.append(found)
+        }
+        cells += plan.others.filter { $0.kind != "Partition key" && $0.kind != "Clustering" }
+        return (plan.key, cells)
+    }
+
+    /// The cluster, schema and cell views against the cowboy_extras keyspace (cql-extras.cql); ScyllaDB has tablets in
+    /// cowboy_tablets and large partition records after a flush.
+    private static func checkExtras(_ session: CqlWorkspace, _ address: String) throws {
+        let scylla = session.engine == "ScyllaDB"
+        let topology = try session.topology()
+        let card = CqlCluster.report(topology)
+        guard topology.nodes.count == 1, let local = topology.nodes.first, local.local, local.tokens > 0, local.hostId.count == 36,
+              local.schemaVersion.count == 36, local.dataCenter == "datacenter1", card.caption.contains("report the same schema version"), card.figure != nil else {
+            throw Failure("The CQL cluster card was wrong: \(topology.nodes)")
+        }
+        let tabletsRead = topology.tablets.contains { $0.keyspace == "cowboy_tablets" && $0.table == "parcels" && $0.tablets > 0 && $0.replicas[local.hostId] != nil }
+        guard scylla ? tabletsRead && card.sections[1].table.rows.count == topology.tablets.count
+                     : topology.tablets.isEmpty && topology.tabletNote == CqlCluster.cassandraTablets else {
+            throw Failure("The CQL cluster's tablets were wrong: \(topology.tabletNote)")
+        }
+        var extras = try CqlWorkspace(address.replacingOccurrences(of: "/cowboy_cql_fixture", with: "/cowboy_extras"))
+        guard try extras.discover().tables.map(\.name) == ["depot_visits", "depots", "events", "readings"] else { throw Failure("cowboy_extras tables were wrong.") }
+        let spots = try extras.hotSpots()
+        let spotReport = CqlCluster.hotSpots(spots)
+        let recorded = spots.items.contains { $0.kind == "partition" && $0.table == "readings" && $0.partition == "probe-1" && $0.rows == 60 && $0.size > 0 }
+        guard scylla ? spots.note.isEmpty && recorded && !spotReport.sections[0].table.rows.isEmpty && spotReport.figure != nil
+                     : spotReport.caption == CqlCluster.scyllaOnly && spots.items.isEmpty else {
+            throw Failure("CQL hot spots were wrong: \(spots.note)")
+        }
+        let health = try extras.health()
+        let healthReport = CqlCluster.nodeHealth(health)
+        let facts = Set(healthReport.facts.map(\.name))
+        if scylla {
+            guard let runtime = health.runtime, !runtime.rows.isEmpty, let clients = health.clients, !clients.rows.isEmpty, facts.contains("Memory used"),
+                  healthReport.sections.contains(where: { $0.title == "Runtime" && !$0.table.rows.isEmpty }),
+                  health.notes["pools"]?.contains("one thread per core") == true else { throw Failure("ScyllaDB node health was wrong: \(health.notes)") }
+        } else {
+            guard let pools = health.pools, pools.rows.count > 5, let caches = health.caches, caches.rows.contains(where: { $0.first == "keys" }),
+                  health.tasks != nil, let clients = health.clients, !clients.rows.isEmpty, health.notes.isEmpty, healthReport.figure != nil,
+                  facts.contains("Pending tasks") else { throw Failure("Cassandra node health was wrong: \(health.notes)") }
+        }
+        let options = try extras.options("events")
+        let optionReport = CqlSchema.optionsReport(options)
+        func fact(_ report: InsightReport, _ name: String) -> String { report.facts.first { $0.name == name }?.value ?? "" }
+        func option(_ name: String) -> String { options.values.first { $0.name == name }?.value ?? "" }
+        let windowUnit = optionReport.sections[1].table.rows.contains { $0 == ["compaction.compaction_window_unit", "HOURS"] }
+        guard fact(optionReport, "Compaction") == "TimeWindowCompactionStrategy", fact(optionReport, "Default TTL") == "7 days 0 h",
+              fact(optionReport, "Tombstones kept for") == "1 h 0 min", fact(optionReport, "Caching") == "keys ALL, rows per partition 10",
+              fact(optionReport, "Speculative retry").hasPrefix("95"), option("bloom_filter_fp_chance") == "0.05", option("memtable_flush_period_in_ms") == "60000",
+              option("comment") == "Six-hour windows, kept a week", options.replication.contains("SimpleStrategy"), options.durableWrites == "Yes",
+              optionReport.sections[0].table.rows.first?.first == "compaction", windowUnit,
+              !scylla || (options.values.contains { $0.source == "ScyllaDB" } && fact(optionReport, "Tablets") == "Off: this keyspace uses vnodes") else {
+            throw Failure("CQL table options were wrong: \(optionReport.facts.map { "\($0.name)=\($0.value)" }) bloom \(option("bloom_filter_fp_chance"))")
+        }
+        let objects = try extras.objects()
+        let objectReport = CqlSchema.objectsReport(objects)
+        guard objects.types == [CqlSchema.UserType(name: "address", fields: "street text, city text, zip int")], objects.views.count == 1,
+              objects.views[0].name == "depots_by_manager", objects.views[0].base == "depots", !objects.views[0].allColumns,
+              objects.views[0].whereClause.lowercased().contains("manager is not") else { throw Failure("CQL types or views were wrong: \(objects.types) \(objects.views)") }
+        if scylla {
+            guard objects.functions.isEmpty, objects.aggregates.isEmpty, objectReport.sections[2].note.contains(CqlSchema.scyllaFunctions) else {
+                throw Failure("ScyllaDB functions were wrong.")
+            }
+        } else {
+            guard let function = objects.functions.first, objects.functions.count == 1, function.name == "capacity_add", function.arguments == "total int, value int",
+                  function.returns == "int", function.language == "java", function.calledOnNull, let aggregate = objects.aggregates.first, objects.aggregates.count == 1,
+                  aggregate.name == "total_capacity", aggregate.arguments == "int", aggregate.stateFunction == "capacity_add", aggregate.initialState == "0",
+                  !objects.describe.isEmpty else { throw Failure("Cassandra functions or DESCRIBE were wrong: \(objects.functions) \(objects.aggregates) \(objects.describeNote)") }
+        }
+        guard objects.describeNote.isEmpty, objects.describe.contains(where: { $0.text.contains("CREATE MATERIALIZED VIEW") }) else {
+            throw Failure("CQL DESCRIBE missed the materialized view.")
+        }
+        func shown(_ rows: QueryResult, _ r: Int) -> (String) -> String? {
+            { column in
+                guard let c = rows.columns.firstIndex(of: column) else { return nil }
+                return rows.isNull(row: r, column: c) ? "NULL" : rows.rows[r][c]
+            }
+        }
+        let depots = try extras.read(.rows, source: "depots").rows
+        guard let betaRow = depots.rows.firstIndex(where: { $0[1] == "beta" }) else { throw Failure("The beta depot is missing.") }
+        let beta = try extras.cellTimes("depots", value: shown(depots, betaRow))
+        func cellOf(_ cells: [CqlCells.Cell], _ name: String) -> CqlCells.Cell? { cells.first { $0.column == name } }
+        guard beta.key == "region = west, name = beta", cellOf(beta.cells, "region")?.kind == "Partition key",
+              let manager = cellOf(beta.cells, "manager"), manager.writeTime == 1_700_000_100_000_000, let managerTtl = manager.ttl, managerTtl > 0, managerTtl <= 86400,
+              manager.value == "Lee", let capacity = cellOf(beta.cells, "capacity"), capacity.writeTime == 1_700_000_000_000_000, capacity.ttl == nil,
+              let street = cellOf(beta.cells, "address"), street.writeTime == nil, street.value == "NULL",
+              cellOf(beta.cells, "tags")?.note.contains("collection") == true,
+              CqlCells.report(table: "depots", key: beta.key, cells: beta.cells, now: CqlCells.now()).sections[0].table.rows.count == 6 else {
+            throw Failure("CQL write times were wrong: \(beta.cells)")
+        }
+        let events = try extras.read(.rows, source: "events").rows
+        guard let kind = cellOf(try extras.cellTimes("events", value: shown(events, 0)).cells, "kind"), kind.writeTime == 1_709_274_600_000_000,
+              let kindTtl = kind.ttl, kindTtl > 0, kindTtl <= 604_800 else { throw Failure("CQL write times by date and timestamp keys were wrong.") }
+        do {
+            _ = try extras.cellTimes("depot_visits") { $0 == "name" ? "alpha" : $0 == "visits" ? "3" : nil }
+            throw Failure("A counter table offered write times.")
+        } catch let error as Failure where error.localizedDescription.contains("no columns with a write time") {}
+        // Read consistency: one node can answer QUORUM (a majority of one) but not TWO.
+        extras.readConsistency = "QUORUM"
+        guard try extras.read(.query, source: "SELECT name FROM depots WHERE region = 'west'").rows.rows.count == 2 else { throw Failure("A QUORUM read failed on one node.") }
+        extras.readConsistency = "TWO"
+        do {
+            _ = try extras.read(.query, source: "SELECT name FROM depots WHERE region = 'west'")
+            throw Failure("A read at TWO succeeded on one node.")
+        } catch let error as Failure where error.localizedDescription.lowercased().contains("consistency") {}
+    }
+
+    /// The parts of the cluster, schema and cell views that don't need a server.
+    private static func checkExtrasOffline(_ composite: CqlModel.Model) throws {
+        guard CqlCells.literal("timestamp", "2024-03-01T06:30:00.0000000+00:00") == "1709274600000", CqlCells.literal("timestamp", "1709274600000") == "1709274600000",
+              CqlCells.literal("date", "1709251200") == "'2024-03-01'", CqlCells.literal("date", "2024-03-01") == "'2024-03-01'",
+              CqlCells.literal("blob", "0xFF0009 · 3 bytes") == "0xFF0009", CqlCells.literal("blob", "0xFF00… · 40 bytes") == nil,
+              CqlCells.literal("text", "O'Hara") == "'O''Hara'", CqlCells.literal("int", "12; DROP") == nil, CqlCells.literal("boolean", "True") == "true",
+              CqlCells.literal("uuid", "a29acc73-5787-48ec-bfcb-c5a8acc2e4ac") == "a29acc73-5787-48ec-bfcb-c5a8acc2e4ac",
+              CqlCells.literal("frozen<list<int>>", "[1]") == nil else { throw Failure("CQL key literals were wrong.") }
+        guard CqlCells.unreadable("counter").contains("Counters"), CqlCells.unreadable("set<text>").contains("collection"),
+              CqlCells.unreadable("address").contains("user-defined"), CqlCells.unreadable("frozen<address>").isEmpty,
+              CqlCells.unreadable("vector<float, 3>").isEmpty, CqlCells.unreadable("text").isEmpty else { throw Failure("CQL write time eligibility was wrong.") }
+        let known = ["a": "1", "b": "2", "c1": "3", "c2": "4", "note": "x"]
+        let lookup = CqlCells.lookup(keyspace: "fleet", model: composite) { known[$0] }
+        let expected = #"SELECT WRITETIME("s"), TTL("s"), "s", WRITETIME("note"), TTL("note"), "note", WRITETIME("tagged"), TTL("tagged"), "tagged" FROM "fleet"."legs" WHERE "a" = 1 AND "b" = 2 AND "c1" = 3 AND "c2" = 4"#
+        guard lookup.problem.isEmpty, lookup.statement == expected, lookup.key == "a = 1, b = 2, c1 = 3, c2 = 4", lookup.others.count == 4,
+              CqlCells.lookup(keyspace: "fleet", model: composite, value: { $0 == "a" ? "1" : nil }).problem.contains("doesn't include b") else {
+            throw Failure("The CQL write time lookup was wrong: \(lookup.statement) \(lookup.problem)")
+        }
+        let cellReport = CqlCells.report(table: "legs", key: "a = 1", cells: [
+            CqlCells.Cell(column: "note", kind: "Regular", type: "text", value: "x", writeTime: 1_700_000_000_000_000, ttl: 60, note: ""),
+            CqlCells.Cell(column: "tagged", kind: "Regular", type: "int", value: "NULL", writeTime: nil, ttl: nil, note: "")], now: 1_700_000_060_000_000)
+        let untimed = CqlCells.Cell(column: "note", kind: "Regular", type: "text", value: "x", writeTime: 1_700_000_000_000_000, ttl: nil, note: "")
+        guard cellReport.facts.contains(where: { $0.name == "Newest write" && $0.value == "note: 2023-11-14 22:13:20 UTC" }),
+              cellReport.sections[0].table.rows[0][6] == "1 min 0 s left",
+              CqlCells.describe(untimed, now: 1_700_000_060_000_000) == "Written 2023-11-14 22:13:20 UTC (1 min 0 s ago) · No TTL",
+              CqlCells.levels[0].name == "LOCAL_ONE", CqlCells.explain("QUORUM").contains("majority") else {
+            throw Failure("The CQL cell report or consistency levels were wrong.")
+        }
+        let split = CqlCluster.Reading(engine: "Cassandra", keyspace: "fleet", nodes: [
+            CqlCluster.Node(address: "10.0.0.1", dataCenter: "dc1", rack: "r1", version: "5.0.2", tokens: 16, hostId: "h1", schemaVersion: "s1", local: true),
+            CqlCluster.Node(address: "10.0.0.2", dataCenter: "dc1", rack: "r2", version: "5.0.2", tokens: 16, hostId: "h2", schemaVersion: "s1", local: false),
+            CqlCluster.Node(address: "10.0.0.3", dataCenter: "dc2", rack: "r1", version: "5.0.2", tokens: 16, hostId: "h3", schemaVersion: "s2", local: false)])
+        let splitReport = CqlCluster.report(split)
+        guard splitReport.caption.hasPrefix("Warning: nodes disagree about the schema. 10.0.0.3 reports"),
+              splitReport.figure?.marks.filter({ $0.role == "accent" }).count == 1, splitReport.sections[0].table.rows.count == 3,
+              splitReport.facts.contains(where: { $0.name == "Data centers" && $0.value == "dc1 (2), dc2 (1)" }) else {
+            throw Failure("The CQL cluster card missed a schema disagreement.")
+        }
+        guard CqlCluster.hotSpots(CqlCluster.Spots(engine: "Cassandra", keyspace: "fleet")).caption == CqlCluster.scyllaOnly,
+              CqlCluster.hitRatio("0.877193") == "87.7%", CqlCluster.hitRatio("NaN").isEmpty,
+              CqlSchema.entry("{class: org.apache.cassandra.db.compaction.TimeWindowCompactionStrategy, compaction_window_size: 6}", "compaction_window_size") == "6",
+              CqlSchema.shortClass("org.apache.cassandra.io.compress.LZ4Compressor") == "LZ4Compressor",
+              CqlSchema.pairs(CqlSchema.items("[a, b]"), CqlSchema.items("[int, map<text, int>]")) == "a int, b map<text, int>" else {
+            throw Failure("CQL hot spot, cache or option helpers were wrong.")
+        }
+    }
+
     /// Runs one read-only query with tracing on and reads back what the server recorded in system_traces (README,
     /// Cassandra tracing), waiting briefly for the trace to be written.
     func trace(_ source: String) throws -> CqlTrace.Trace {
@@ -481,7 +920,8 @@ struct CqlWorkspace: Sendable {
             guard let statement = cass_statement_new_n(source, source.utf8.count, 0) else { throw Failure("Unable to initialize the CQL statement.") }
             defer { cass_statement_free(statement) }
             try Self.require(cass_statement_set_paging_size(statement, 100))
-            try Self.require(cass_statement_set_consistency(statement, CASS_CONSISTENCY_LOCAL_ONE))
+            try Self.require(cass_statement_set_consistency(statement, Self.consistency(readConsistency)))
+            try Self.fallThrough(statement, Self.consistency(readConsistency))
             try Self.require(cass_statement_set_tracing(statement, cass_true))
             guard let pending = cass_session_execute(session, statement) else { throw Failure("Unable to execute CQL.") }
             defer { cass_future_free(pending) }
@@ -520,7 +960,7 @@ struct CqlWorkspace: Sendable {
         return try connect { session in
             switch mode {
             case .rows:
-                return try Self.execute(session, "SELECT * FROM \(identifier(keyspace)).\(identifier(source))", token: token)
+                return try Self.execute(session, "SELECT * FROM \(identifier(keyspace)).\(identifier(source))", token: token, consistency: Self.consistency(readConsistency))
             case .columns:
                 return try Self.execute(session, "SELECT column_name, kind, position, type, clustering_order FROM system_schema.columns WHERE keyspace_name = ? AND table_name = ?",
                                         bindings: [keyspace, source], token: token)
@@ -529,7 +969,7 @@ struct CqlWorkspace: Sendable {
                                         bindings: [keyspace, source], token: token)
             case .query:
                 _ = try Self.execute(session, "USE \(identifier(keyspace))")
-                return try Self.execute(session, source, token: token)
+                return try Self.execute(session, source, token: token, consistency: Self.consistency(readConsistency))
             }
         }
     }
@@ -625,6 +1065,7 @@ struct CqlWorkspace: Sendable {
               traced.figure?.marks.contains(where: { $0.role == "accent" }) == true, traced.sections[0].table.rows.count == 4 else {
             throw Failure("The CQL trace report was wrong.")
         }
+        try checkExtrasOffline(composite)
         guard let address = ProcessInfo.processInfo.environment["DBCOWBOY_TEST_CQL_URI"] else {
             print("CQL read-only statement guard passed.")
             return
@@ -677,6 +1118,7 @@ struct CqlWorkspace: Sendable {
         let liveTrace = try session.trace("SELECT * FROM shipments WHERE depot = 'western' LIMIT 5")
         guard !liveTrace.events.isEmpty, liveTrace.durationMicros > 0, CqlTrace.report(liveTrace).figure != nil else { throw Failure("The CQL trace was empty.") }
         try checkSearch(session, address)
-        print("\(session.engine) table discovery, key metadata, paging, typed values, data model and tracing passed.")
+        try checkExtras(session, address)
+        print("\(session.engine) table discovery, key metadata, paging, typed values, data model, tracing, search, cluster, hot spots, node health, table options, schema objects, write times and read consistency passed.")
     }
 }

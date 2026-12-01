@@ -61,7 +61,11 @@ struct SqliteView: View {
                             Text("Open a SQLite file").font(.trail(17, .bold))
                             Text("DB Cowboy opens the file read-only and checks it before showing tables.")
                                 .font(.trail(13)).foregroundStyle(.secondary)
-                            Button("Open SQLite file…", action: openFile).disabled(operation != nil)
+                            HStack(spacing: 8) {
+                                Button("Open SQLite file…", action: openFile).disabled(operation != nil)
+                                SqliteRecentMenu(busy: operation != nil, open: open)
+                            }
+                            Text("You can also drop a SQLite file on the window.").font(.trail(12)).foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -70,6 +74,12 @@ struct SqliteView: View {
         }
         .frame(minWidth: 840, minHeight: 600)
             .onDisappear { operation?.cancel() }
+            // A file dropped on the window waits here until no read is running, then opens.
+            .onReceive(EngineConnectionLibrary.shared.$droppedSqliteFile) { path in
+                guard let path, operation == nil else { return }
+                EngineConnectionLibrary.shared.droppedSqliteFile = nil
+                open(URL(fileURLWithPath: path))
+            }
             .task { @MainActor in
                 if let startup { await startup.run { try await verifyStartup(startup) } }
             }
@@ -201,8 +211,36 @@ struct SqliteView: View {
             .buttonStyle(.trail)
             .controlSize(.small)
             .padding(.horizontal, 10)
+            .padding(.bottom, 4)
+            HStack(spacing: 8) {
+                SqliteJsonButton(session: session, report: { status = $0 })
+                SqliteRtreeButton(session: session)
+                InsightButton(label: "Traits", systemImage: "tag",
+                              help: "STRICT, WITHOUT ROWID, AUTOINCREMENT and generated columns for each table, and each index's selectivity from sqlite_stat1",
+                              title: "Show each SQLite table's traits and how selective each index is",
+                              subtitle: "\(session.file.lastPathComponent) · table traits",
+                              load: { SqliteTraits.report(try await Task.detached { try session.traits() }.value) },
+                              picked: { table in openRelation(table, in: session) })
+                InsightButton(label: "Triggers and views", systemImage: "bolt",
+                              help: "Each trigger's timing, event and body, and each view's definition and the tables it reads",
+                              title: "Show this SQLite file's triggers and views",
+                              subtitle: "\(session.file.lastPathComponent) · triggers and views",
+                              load: { SqliteTriggers.report(try await Task.detached { try session.triggersAndViews() }.value) },
+                              picked: { name in openRelation(name, in: session) })
+                SqliteRecentMenu(busy: operation != nil, open: open)
+            }
+            .buttonStyle(.trail)
+            .controlSize(.small)
+            .padding(.horizontal, 10)
             .padding(.bottom, 8)
         }
+    }
+
+    /// A table or view clicked in a figure opens it; returning true closes the sheet.
+    private func openRelation(_ name: String, in session: SqliteWorkspace) -> Bool {
+        guard overview?.objects.contains(where: { $0.id == name }) == true else { return false }
+        select(name, in: session)
+        return true
     }
 
     private func select(_ id: String?, in session: SqliteWorkspace) {
@@ -293,6 +331,7 @@ struct SqliteView: View {
         }) {
             session = $0.0
             EngineConnectionLibrary.shared.recordConnected(.sqlite, address: file.path)
+            EngineConnectionLibrary.shared.rememberSqliteFile(file.path, bytes: Int64($0.1.bytes))
             selected = nil
             sql = ""
             showSchema($0.1)
@@ -428,6 +467,17 @@ struct SqliteView: View {
         guard let session, let objects = overview?.objects, objects.count == 4,
               let table = objects.first(where: { $0.name == "ship\"ments" }) else {
             throw EngineStartupProbe.Failure("The SQLite file did not open its fixture schema.")
+        }
+        guard let recent = EngineConnectionLibrary.shared.recentSqliteFiles.first, recent.path == probe.address, recent.bytes > 0 else {
+            throw EngineStartupProbe.Failure("The opened SQLite file was not remembered as recent.")
+        }
+        let traits: SqliteTraits.Reading = try await Task.detached { try session.traits() }.value
+        let logic: SqliteTriggers.Reading = try await Task.detached { try session.triggersAndViews() }.value
+        let json: SqliteJson.Reading = try await Task.detached { try session.json(table: nil, column: nil, position: 0) }.value
+        let rtree: SqliteRtree.Reading = try await Task.detached { try session.rtree(table: nil, x: 0, y: 1) }.value
+        guard !traits.analyzed, SqliteTraits.report(traits).figure != nil, logic.views.map(\.name) == ["outbound"],
+              !json.columns.contains(where: SqliteJson.isJson), rtree.tables.isEmpty else {
+            throw EngineStartupProbe.Failure("The SQLite JSON, R*Tree, traits or triggers and views reads were wrong for the fixture.")
         }
         select(table.id, in: session)
         await operation?.value

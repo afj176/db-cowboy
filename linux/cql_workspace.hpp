@@ -5,12 +5,16 @@
 #include "cql_model.hpp"
 #include "cql_trace.hpp"
 #include "cql_search.hpp"
+#include "cql_cluster.hpp"
+#include "cql_schema.hpp"
+#include "cql_cells.hpp"
 #include "system_ca.hpp"
 
 #include "database.hpp"
 
 #include <cassandra.h>
 #include <fstream>
+#include <functional>
 
 class CqlWorkspace {
     template<class T, void (*Release)(T*)>
@@ -48,11 +52,12 @@ class CqlWorkspace {
         } while (!cass_future_wait_timed(future, 50000));
         if (cancel && g_cancellable_is_cancelled(cancel)) throw std::runtime_error("CQL request cancelled.");
         const auto code = cass_future_error_code(future);
-        if (statement && (code == CASS_ERROR_SERVER_INVALID_QUERY || code == CASS_ERROR_SERVER_SYNTAX_ERROR)) {
+        if (statement && (code == CASS_ERROR_SERVER_INVALID_QUERY || code == CASS_ERROR_SERVER_SYNTAX_ERROR || code == CASS_ERROR_SERVER_UNAVAILABLE)) {
             const char* message{};
             size_t length{};
             cass_future_error_message(future, &message, &length);
-            throw DriverFailure(code, boundedText(message, length));
+            throw DriverFailure(code, boundedText(message, length) +
+                (code == CASS_ERROR_SERVER_UNAVAILABLE ? ": not enough replicas are up. Choose a lower read consistency." : ""));
         }
         verify(code);
     }
@@ -249,9 +254,15 @@ public:
 
 private:
     static Page execute(CassSession* session, const std::string& source, std::initializer_list<std::string_view> bindings,
-                        const std::string& token, GCancellable* cancel) {
+                        const std::string& token, GCancellable* cancel, CassConsistency level = CASS_CONSISTENCY_LOCAL_ONE) {
         Handle<CassStatement, cass_statement_free> statement(cass_statement_new_n(source.data(), source.size(), bindings.size()), cass_statement_free);
-        verify(cass_statement_set_consistency(statement.get(), CASS_CONSISTENCY_LOCAL_ONE));
+        verify(cass_statement_set_consistency(statement.get(), level));
+        if (level != CASS_CONSISTENCY_LOCAL_ONE) {
+            // Report the server's own "cannot achieve consistency" rather than retrying on another host and ending with
+            // "no hosts available".
+            Handle<CassRetryPolicy, cass_retry_policy_free> fallthrough(cass_retry_policy_fallthrough_new(), cass_retry_policy_free);
+            verify(cass_statement_set_retry_policy(statement.get(), fallthrough.get()));
+        }
         verify(cass_statement_set_paging_size(statement.get(), 100));
         if (!token.empty()) verify(cass_statement_set_paging_state_token(statement.get(), token.data(), token.size()));
         size_t index = 0;
@@ -286,7 +297,276 @@ private:
         return output;
     }
 
+    // ---- Cluster, hot spots, node health, options, schema objects and write times ----
+
+    // A value as the workspace shows it, or empty when the column is missing or null.
+    static std::string cell(const CassRow* row, const char* column) {
+        const auto value = cass_row_get_column_by_name(row, column);
+        return !value || cass_value_is_null(value) ? std::string() : display(value);
+    }
+
+    // Every row of a statement, page by page, handed to read with the raw driver row (for counts and tuples).
+    static void eachRow(CassSession* session, const std::string& source, std::initializer_list<std::string_view> bindings, GCancellable* cancel,
+                        const std::function<void(const CassRow*)>& read, size_t limit = 100000) {
+        std::string token;
+        size_t seen = 0;
+        do {
+            Handle<CassStatement, cass_statement_free> statement(cass_statement_new_n(source.data(), source.size(), bindings.size()), cass_statement_free);
+            verify(cass_statement_set_consistency(statement.get(), CASS_CONSISTENCY_LOCAL_ONE));
+            verify(cass_statement_set_paging_size(statement.get(), 1000));
+            if (!token.empty()) verify(cass_statement_set_paging_state_token(statement.get(), token.data(), token.size()));
+            size_t index = 0;
+            for (auto value : bindings) verify(cass_statement_bind_string_n(statement.get(), index++, value.data(), value.size()));
+            Handle<CassFuture, cass_future_free> future(cass_session_execute(session, statement.get()), cass_future_free);
+            wait(future.get(), cancel, true);
+            Handle<const CassResult, cass_result_free> result(cass_future_get_result(future.get()), cass_result_free);
+            if (!result) throw std::runtime_error("CQL returned no result.");
+            Handle<CassIterator, cass_iterator_free> rows(cass_iterator_from_result(result.get()), cass_iterator_free);
+            while (cass_iterator_next(rows.get()) && seen++ < limit) read(cass_iterator_get_row(rows.get()));
+            token.clear();
+            if (seen < limit && cass_result_has_more_pages(result.get())) {
+                const char* bytes{};
+                size_t length{};
+                verify(cass_result_paging_state_token(result.get(), &bytes, &length));
+                token.assign(bytes, length);
+            }
+        } while (!token.empty());
+    }
+
+    // All rows of a small system table, following the paging state.
+    static Result all(CassSession* session, const std::string& source, std::initializer_list<std::string_view> bindings, GCancellable* cancel) {
+        auto page = execute(session, source, bindings, {}, cancel);
+        auto rows = std::move(page.rows);
+        while (!page.next.empty() && rows.rows.size() < 100000) {
+            page = execute(session, source, bindings, page.next, cancel);
+            std::ranges::move(page.rows.rows, std::back_inserter(rows.rows));
+            std::ranges::move(page.rows.nullColumns, std::back_inserter(rows.nullColumns));
+        }
+        return rows;
+    }
+
 public:
+    static CassConsistency consistency(const std::string& level) {
+        if (level == "ONE") return CASS_CONSISTENCY_ONE;
+        if (level == "TWO") return CASS_CONSISTENCY_TWO;
+        if (level == "THREE") return CASS_CONSISTENCY_THREE;
+        if (level == "QUORUM") return CASS_CONSISTENCY_QUORUM;
+        if (level == "LOCAL_QUORUM") return CASS_CONSISTENCY_LOCAL_QUORUM;
+        if (level == "ALL") return CASS_CONSISTENCY_ALL;
+        return CASS_CONSISTENCY_LOCAL_ONE;
+    }
+
+    // Every node with its data center, rack, release, tokens, host ID and schema version, and on ScyllaDB the tablets of
+    // each table from system.tablets (README, Cassandra cluster).
+    CqlCluster::Reading topology(GCancellable* cancel) const {
+        const auto session = connect(cancel);
+        CqlCluster::Reading reading{engine, keyspace, {}, {}, {}};
+        const auto node = [](const CassRow* row, std::string address, bool local) {
+            const auto tokens = cass_row_get_column_by_name(row, "tokens");
+            return CqlCluster::Node{std::move(address), cell(row, "data_center"), cell(row, "rack"), cell(row, "release_version"),
+                tokens && !cass_value_is_null(tokens) ? static_cast<int>(cass_value_item_count(tokens)) : 0, cell(row, "host_id"), cell(row, "schema_version"), local};
+        };
+        eachRow(session.get(), "SELECT broadcast_address, listen_address, data_center, rack, release_version, tokens, host_id, schema_version FROM system.local WHERE key = 'local'",
+            {}, cancel, [&](const CassRow* row) {
+                auto address = cell(row, "broadcast_address");
+                if (address.empty()) address = cell(row, "listen_address");
+                reading.nodes.push_back(node(row, address.empty() ? host : address, true));
+            });
+        for (const auto* table : {"system.peers_v2", "system.peers"}) {
+            try {
+                std::vector<CqlCluster::Node> peers;
+                eachRow(session.get(), std::string("SELECT peer, data_center, rack, release_version, tokens, host_id, schema_version FROM ") + table, {}, cancel,
+                    [&](const CassRow* row) { peers.push_back(node(row, cell(row, "peer"), false)); }, 1000);
+                std::ranges::move(peers, std::back_inserter(reading.nodes));
+                break;
+            } catch (const DriverFailure& error) {
+                if (error.code != CASS_ERROR_SERVER_INVALID_QUERY) throw;
+            }
+        }
+        if (engine != "ScyllaDB") { reading.tabletNote = CqlCluster::cassandraTablets; return reading; }
+        try {
+            std::map<std::pair<std::string, std::string>, CqlCluster::TabletTable> tablets;
+            eachRow(session.get(), "SELECT keyspace_name, table_name, replicas FROM system.tablets", {}, cancel, [&](const CassRow* row) {
+                const std::pair key{cell(row, "keyspace_name"), cell(row, "table_name")};
+                auto& entry = tablets[key];
+                entry.keyspace = key.first;
+                entry.table = key.second;
+                ++entry.tablets;
+                const auto replicas = cass_row_get_column_by_name(row, "replicas");
+                if (!replicas || cass_value_is_null(replicas)) return;
+                Handle<CassIterator, cass_iterator_free> items(cass_iterator_from_collection(replicas), cass_iterator_free);
+                while (items && cass_iterator_next(items.get())) {
+                    Handle<CassIterator, cass_iterator_free> pair(cass_iterator_from_tuple(cass_iterator_get_value(items.get())), cass_iterator_free);
+                    if (pair && cass_iterator_next(pair.get())) ++entry.replicas[display(cass_iterator_get_value(pair.get()))];
+                }
+            }, 200000);
+            for (auto& [key, table] : tablets) reading.tablets.push_back(std::move(table));
+            if (reading.tablets.empty()) reading.tabletNote = CqlCluster::noTablets;
+        } catch (const DriverFailure& error) {
+            if (error.code == CASS_ERROR_SERVER_UNAUTHORIZED) reading.tabletNote = CqlCluster::denied("system.tablets");
+            else if (error.code == CASS_ERROR_SERVER_INVALID_QUERY) reading.tabletNote = "This ScyllaDB has no system.tablets; tablets need ScyllaDB 6.0 or later.";
+            else throw;
+        }
+        return reading;
+    }
+
+    // ScyllaDB's records of large partitions, rows and cells in this keyspace (README, Cassandra hot spots).
+    CqlCluster::Spots hotSpots(GCancellable* cancel) const {
+        CqlCluster::Spots spots{engine, keyspace, {}, 0, {}};
+        if (engine != "ScyllaDB") return spots;
+        const auto session = connect(cancel);
+        std::vector<std::string> denied;
+        static const std::array<std::tuple<const char*, const char*, const char*>, 3> sources{{
+            {"large_partitions", "partition", "partition_size"}, {"large_rows", "row", "row_size"}, {"large_cells", "cell", "cell_size"}}};
+        for (const auto& [table, kind, size] : sources) {
+            try {
+                eachRow(session.get(), std::string("SELECT * FROM system.") + table, {}, cancel, [&](const CassRow* row) {
+                    if (cell(row, "keyspace_name") != keyspace) { ++spots.elsewhere; return; }
+                    spots.items.push_back({kind, cell(row, "table_name"), static_cast<long long>(ServerFacts::number(cell(row, size)).value_or(0)),
+                        cell(row, "partition_key"), cell(row, "clustering_key"), cell(row, "column_name"),
+                        static_cast<long long>(ServerFacts::number(cell(row, "rows")).value_or(0)), cell(row, "compaction_time")});
+                }, 5000);
+            } catch (const DriverFailure& error) {
+                if (error.code == CASS_ERROR_SERVER_UNAUTHORIZED) denied.push_back(std::string("system.") + table);
+                else if (error.code == CASS_ERROR_SERVER_INVALID_QUERY) spots.note = std::string("This ScyllaDB has no system.") + table + ".";
+                else throw;
+            }
+        }
+        if (!denied.empty()) spots.note = CqlCluster::denied(CqlCluster::joined(denied));
+        return spots;
+    }
+
+    // Thread pools, caches, running compactions and clients from Cassandra 4.0+ virtual tables, or ScyllaDB's
+    // system.clients and system.runtime_info (README, Cassandra node health).
+    CqlCluster::Health health(GCancellable* cancel) const {
+        const auto session = connect(cancel);
+        CqlCluster::Health health;
+        health.engine = engine;
+        const auto read = [&](const std::string& key, const std::string& source, const std::string& columns) -> std::optional<Result> {
+            try { return all(session.get(), "SELECT " + columns + " FROM " + source, {}, cancel); }
+            catch (const DriverFailure& error) {
+                if (error.code == CASS_ERROR_SERVER_UNAUTHORIZED) health.notes[key] = CqlCluster::denied(source);
+                else if (error.code == CASS_ERROR_SERVER_INVALID_QUERY) health.notes[key] = CqlCluster::missing(source, engine);
+                else throw;
+            }
+            return std::nullopt;
+        };
+        if (engine == "ScyllaDB") {
+            health.notes["pools"] = "ScyllaDB has no thread pool table: it runs one thread per core and schedules work itself.";
+            health.notes["caches"] = "ScyllaDB has no caches table; its row cache counters are under Runtime.";
+            health.notes["tasks"] = "ScyllaDB has no virtual table of running compactions; nodetool compactionstats lists them.";
+            // ScyllaDB's system.clients has no request counts.
+            health.clients = read("clients", "system.clients", "username, driver_name, driver_version, shard_id");
+            health.runtime = read("runtime", "system.runtime_info", "group, item, value");
+        } else {
+            health.pools = read("pools", "system_views.thread_pools", "name, active_tasks, active_tasks_limit, blocked_tasks, blocked_tasks_all_time, completed_tasks, pending_tasks");
+            health.caches = read("caches", "system_views.caches", "name, capacity_bytes, entry_count, hit_ratio, request_count, size_bytes");
+            health.tasks = read("tasks", "system_views.sstable_tasks", "keyspace_name, table_name, kind, progress, total, unit");
+            health.clients = read("clients", "system_views.clients", "username, driver_name, driver_version, request_count");
+        }
+        return health;
+    }
+
+    // "0.05" rather than the driver's "0.050000".
+    static std::string trimmedNumber(std::string text) {
+        if (!g_regex_match_simple(R"(\A-?\d+\.\d+\z)", text.c_str(), G_REGEX_DEFAULT, G_REGEX_MATCH_DEFAULT)) return text;
+        while (text.ends_with("0")) text.pop_back();
+        if (text.ends_with(".")) text.pop_back();
+        return text;
+    }
+
+    // A table's options from system_schema.tables (and scylla_tables), with its keyspace's replication (README,
+    // Cassandra schema).
+    CqlSchema::Options options(const std::string& table, GCancellable* cancel) const {
+        const auto session = connect(cancel);
+        CqlSchema::Options options{engine, keyspace, table, {}, {}, {}, {}};
+        const auto add = [&](const std::string& source, const std::string& label) {
+            const auto page = execute(session.get(), "SELECT * FROM " + source + " WHERE keyspace_name = ? AND table_name = ?", {keyspace, table}, {}, cancel);
+            if (page.rows.rows.empty()) return;
+            for (size_t c = 0; c < page.rows.columns.size(); ++c) {
+                const auto& name = page.rows.columns[c];
+                if (name == "keyspace_name" || name == "table_name") continue;
+                options.values.push_back({name, page.rows.isNull(0, c) ? "" : trimmedNumber(page.rows.rows[0][c]), label});
+            }
+        };
+        add("system_schema.tables", "");
+        if (options.values.empty()) throw std::invalid_argument(table + " is no longer in system_schema.tables.");
+        const auto space = execute(session.get(), "SELECT replication, durable_writes FROM system_schema.keyspaces WHERE keyspace_name = ?", {keyspace}, {}, cancel);
+        if (!space.rows.rows.empty()) {
+            options.replication = space.rows.rows[0][0];
+            options.durableWrites = space.rows.rows[0][1] == "true" ? "Yes" : "No";
+        }
+        if (engine == "ScyllaDB") {
+            try {
+                add("system_schema.scylla_tables", "ScyllaDB");
+                const auto tablets = execute(session.get(), "SELECT initial_tablets FROM system_schema.scylla_keyspaces WHERE keyspace_name = ?", {keyspace}, {}, cancel);
+                options.tablets = tablets.rows.rows.empty() || tablets.rows.isNull(0, 0) ? "Off: this keyspace uses vnodes" :
+                    tablets.rows.rows[0][0] == "0" ? "On" : "On, starting with " + tablets.rows.rows[0][0];
+            } catch (const DriverFailure& error) {
+                if (error.code != CASS_ERROR_SERVER_INVALID_QUERY) throw;
+            }
+        }
+        return options;
+    }
+
+    // The keyspace's types, materialized views, functions and aggregates, and its DESCRIBE output (README, Cassandra schema).
+    CqlSchema::Objects objects(GCancellable* cancel) const {
+        const auto session = connect(cancel);
+        CqlSchema::Objects objects{engine, keyspace, {}, {}, {}, {}, {}, {}};
+        const auto schema = [&](const std::string& source) { return all(session.get(), source, {keyspace}, cancel); };
+        const auto text = [](const Result& rows, size_t r, size_t c) { return rows.isNull(r, c) ? std::string() : rows.rows[r][c]; };
+        auto rows = schema("SELECT type_name, field_names, field_types FROM system_schema.types WHERE keyspace_name = ?");
+        for (size_t r = 0; r < rows.rows.size(); ++r)
+            objects.types.push_back({text(rows, r, 0), CqlSchema::pairs(CqlSchema::items(text(rows, r, 1)), CqlSchema::items(text(rows, r, 2)))});
+        rows = schema("SELECT view_name, base_table_name, where_clause, include_all_columns FROM system_schema.views WHERE keyspace_name = ?");
+        for (size_t r = 0; r < rows.rows.size(); ++r) objects.views.push_back({text(rows, r, 0), text(rows, r, 1), text(rows, r, 2), text(rows, r, 3) == "true"});
+        rows = schema("SELECT function_name, argument_names, argument_types, return_type, language, called_on_null_input, body FROM system_schema.functions WHERE keyspace_name = ?");
+        for (size_t r = 0; r < rows.rows.size(); ++r)
+            objects.functions.push_back({text(rows, r, 0), CqlSchema::pairs(CqlSchema::items(text(rows, r, 1)), CqlSchema::items(text(rows, r, 2))),
+                text(rows, r, 3), text(rows, r, 4), text(rows, r, 5) == "true", text(rows, r, 6)});
+        rows = schema("SELECT aggregate_name, argument_types, state_func, state_type, final_func, initcond, return_type FROM system_schema.aggregates WHERE keyspace_name = ?");
+        for (size_t r = 0; r < rows.rows.size(); ++r)
+            objects.aggregates.push_back({text(rows, r, 0), CqlCluster::joined(CqlSchema::items(text(rows, r, 1))), text(rows, r, 2), text(rows, r, 3),
+                text(rows, r, 4), text(rows, r, 5), text(rows, r, 6)});
+        try {
+            eachRow(session.get(), "DESCRIBE KEYSPACE " + identifier(keyspace), {}, cancel, [&](const CassRow* row) {
+                objects.describe.push_back({cell(row, "type"), cell(row, "name"), cell(row, "create_statement")});
+            }, 2000);
+        } catch (const DriverFailure& error) {
+            if (error.code == CASS_ERROR_SERVER_SYNTAX_ERROR || error.code == CASS_ERROR_SERVER_INVALID_QUERY) objects.describeNote = CqlSchema::noDescribe;
+            else if (error.code == CASS_ERROR_SERVER_UNAUTHORIZED) objects.describeNote = "This account may not run DESCRIBE on this keyspace.";
+            else throw;
+        }
+        return objects;
+    }
+
+    struct CellTimes { std::string key; std::vector<CqlCells::Cell> cells; };
+
+    // Each cell's write time and remaining TTL for one row of a result, found again by its primary key (README,
+    // Cassandra cells). value gives a column's shown text, or nullopt when the result lacks it.
+    CellTimes cellTimes(const std::string& table, const std::function<std::optional<std::string>(const std::string&)>& value, const std::string& level,
+                        GCancellable* cancel) const {
+        const auto shape = model(table, cancel);
+        if (shape.columns.empty()) throw std::invalid_argument(table + " is not a table in " + keyspace + ".");
+        const auto plan = CqlCells::lookup(keyspace, shape, value);
+        if (!plan.problem.empty()) throw std::invalid_argument(plan.problem);
+        const auto session = connect(cancel);
+        const auto page = execute(session.get(), plan.statement, {}, {}, cancel, consistency(level));
+        if (page.rows.rows.empty()) throw std::runtime_error("No row has this key any more; it may have been deleted or expired since it was read.");
+        CellTimes result{plan.key, {}};
+        for (const auto& c : plan.others) if (c.kind == "Partition key" || c.kind == "Clustering") result.cells.push_back(c);
+        for (size_t i = 0; i < plan.read.size(); ++i) {
+            const auto& c = plan.read[i];
+            const auto& row = page.rows.rows[0];
+            CqlCells::Cell found{c.name, c.kind == "static" ? "Static" : "Regular", c.type, row[i * 3 + 2], std::nullopt, std::nullopt, ""};
+            if (!page.rows.isNull(0, i * 3)) found.writeTime = std::stoll(row[i * 3]);
+            if (!page.rows.isNull(0, i * 3 + 1)) found.ttl = std::stoi(row[i * 3 + 1]);
+            result.cells.push_back(std::move(found));
+        }
+        for (const auto& c : plan.others) if (c.kind != "Partition key" && c.kind != "Clustering") result.cells.push_back(c);
+        return result;
+    }
+
     struct Catalogue { std::string cluster, version; Result tables; };
 
     Catalogue discover(GCancellable* cancel) const {
@@ -339,14 +619,17 @@ public:
             {"Nodes", std::to_string(peers + 1)}, {"Partitioner", partitioner}, {"CQL", value(5)}});
         overview.activity.columns = {"Address", "User", "Driver", "Requests", "Stage", "Keyspace"};
         overview.note = "This server has no clients table to read (it needs Cassandra 4.0 or later, or ScyllaDB).";
-        for (const auto* table : {"system_views.clients", "system.clients"}) {
+        // ScyllaDB's system.clients has no request_count or keyspace_name.
+        for (const auto& [table, full] : {std::pair{"system_views.clients", true}, std::pair{"system.clients", false}}) {
             try {
-                const auto page = execute(session.get(), std::string("SELECT address, port, username, driver_name, driver_version, request_count, connection_stage, keyspace_name FROM ") + table, {}, {}, cancel);
+                const auto page = execute(session.get(), std::string("SELECT address, port, username, driver_name, driver_version, ") +
+                    (full ? "request_count, connection_stage, keyspace_name" : "connection_stage") + " FROM " + table, {}, {}, cancel);
                 for (const auto& client : page.rows.rows) {
-                    if (client.size() < 8 || overview.activity.rows.size() >= 200) break;
+                    if (client.size() < (full ? 8u : 6u) || overview.activity.rows.size() >= 200) break;
                     auto driver = client[3];
                     if (!client[4].empty()) driver += (driver.empty() ? "" : " ") + client[4];
-                    overview.activity.rows.push_back({client[0] + ":" + client[1], client[2], driver, client[5], client[6], client[7]});
+                    overview.activity.rows.push_back({client[0] + ":" + client[1], client[2], driver,
+                        full ? client[5] : "", full ? client[6] : client[5], full ? client[7] : ""});
                     overview.activity.nullColumns.push_back(std::vector<bool>(6, false));
                 }
                 overview.note = "Clients connected to this node.";
@@ -368,9 +651,9 @@ public:
         return execute(session.get(), R"cql(SELECT index_name AS "Index", kind AS "Kind", options AS "Target and options"
             FROM system_schema.indexes WHERE keyspace_name = ? AND table_name = ?)cql", {keyspace, table}, token, cancel);
     }
-    Page browse(const std::string& table, const std::string& token, GCancellable* cancel) const {
+    Page browse(const std::string& table, const std::string& token, GCancellable* cancel, const std::string& level = "LOCAL_ONE") const {
         const auto session = connect(cancel);
-        return execute(session.get(), "SELECT * FROM " + identifier(keyspace) + "." + identifier(table), {}, token, cancel);
+        return execute(session.get(), "SELECT * FROM " + identifier(keyspace) + "." + identifier(table), {}, token, cancel, consistency(level));
     }
     // The table's keys, columns and indexed columns from system_schema, for the data model card.
     // The keyspace's indexes and vector columns, with each table's key for labels (README, Cassandra search).
@@ -510,12 +793,16 @@ public:
 
     // Runs one read-only query with tracing on and reads back what the server recorded in system_traces (README,
     // Cassandra tracing), waiting briefly for the trace to be written.
-    CqlTrace::Trace trace(const std::string& source, GCancellable* cancel) const {
+    CqlTrace::Trace trace(const std::string& source, GCancellable* cancel, const std::string& level = "LOCAL_ONE") const {
         validate(source);
         const auto session = connect(cancel);
         execute(session.get(), "USE " + identifier(keyspace), {}, {}, cancel);
         Handle<CassStatement, cass_statement_free> statement(cass_statement_new_n(source.data(), source.size(), 0), cass_statement_free);
-        verify(cass_statement_set_consistency(statement.get(), CASS_CONSISTENCY_LOCAL_ONE));
+        verify(cass_statement_set_consistency(statement.get(), consistency(level)));
+        if (consistency(level) != CASS_CONSISTENCY_LOCAL_ONE) {
+            Handle<CassRetryPolicy, cass_retry_policy_free> fallthrough(cass_retry_policy_fallthrough_new(), cass_retry_policy_free);
+            verify(cass_statement_set_retry_policy(statement.get(), fallthrough.get()));
+        }
         verify(cass_statement_set_paging_size(statement.get(), 100));
         verify(cass_statement_set_tracing(statement.get(), cass_true));
         Handle<CassFuture, cass_future_free> future(cass_session_execute(session.get(), statement.get()), cass_future_free);
@@ -554,10 +841,10 @@ public:
         return result;
     }
 
-    Page query(const std::string& source, const std::string& token, GCancellable* cancel) const {
+    Page query(const std::string& source, const std::string& token, GCancellable* cancel, const std::string& level = "LOCAL_ONE") const {
         validate(source);
         const auto session = connect(cancel);
         execute(session.get(), "USE " + identifier(keyspace), {}, {}, cancel);
-        return execute(session.get(), source, {}, token, cancel);
+        return execute(session.get(), source, {}, token, cancel, consistency(level));
     }
 };

@@ -1,0 +1,6 @@
+module CWriter [system] {
+    header "writer.h"
+    link "mongoc-1.0"
+    link "bson-1.0"
+    export *
+}

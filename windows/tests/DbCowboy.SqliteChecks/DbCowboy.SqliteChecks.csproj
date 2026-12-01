@@ -14,6 +14,11 @@
     <Compile Include="../../src/DbCowboy/SqliteCapabilities.cs" Link="SqliteCapabilities.cs" />
     <Compile Include="../../src/DbCowboy/SqliteSearch.cs" Link="SqliteSearch.cs" />
     <Compile Include="../../src/DbCowboy/SearchHits.cs" Link="SearchHits.cs" />
+    <Compile Include="../../src/DbCowboy/SqliteJson.cs" Link="SqliteJson.cs" />
+    <Compile Include="../../src/DbCowboy/SqliteRtree.cs" Link="SqliteRtree.cs" />
+    <Compile Include="../../src/DbCowboy/SqliteTraits.cs" Link="SqliteTraits.cs" />
+    <Compile Include="../../src/DbCowboy/SqliteTriggers.cs" Link="SqliteTriggers.cs" />
+    <Compile Include="../../src/DbCowboy/SqliteRecent.cs" Link="SqliteRecent.cs" />
     <Compile Include="../../src/DbCowboy/Figures.cs" Link="Figures.cs" />
     <Compile Include="../../src/DbCowboy/ServerOverview.cs" Link="ServerOverview.cs" />
   </ItemGroup>

@@ -900,6 +900,26 @@ public sealed partial class MainWindow
         await AwaitStartupFixture(() => nextEntries.IsEnabled && !backEntries.IsEnabled && Equals(entries.Items.FirstOrDefault(), "1    cargo-1"),
             "Redis previous list page");
 
+        // The Redis views beyond keys open and read (README, Redis views): the selected list's shape, the live server,
+        // slow log, streams, Pub/Sub and cluster, and the console runs a read and refuses a write.
+        foreach (var (label, expected) in new[] { ("Key shape", "page:list · other"), ("Live", "Live server"), ("Slow log", "slow log entries"),
+            ("Streams", "consumer groups"), ("Pub/Sub", "active channels"), ("Cluster", "Not a cluster"), ("Console", "Console · read-only") })
+        {
+            InvokeStartupButton(RequireControl<Button>(RedisRoute, control => Equals(control.Content, label)), RedisRoute);
+            await Task.Delay(50);
+            await AwaitStartupFixture(() => redisOperation is null && notice.Text.Contains(expected, StringComparison.Ordinal), $"Redis {label} view");
+        }
+        var command = RequireControl<AutoSuggestBox>(RedisRoute, control => Equals(control.Header, "Command"));
+        var runCommand = RequireControl<Button>(RedisRoute, control => Equals(control.Content, "Run"));
+        command.Text = "SET shipment:summary changed";
+        InvokeStartupButton(runCommand, RedisRoute);
+        await Task.Delay(50);
+        await AwaitStartupFixture(() => redisOperation is null && notice.Text.StartsWith("Refused: SET writes data", StringComparison.Ordinal), "Redis console refusal");
+        command.Text = "GET shipment:summary";
+        InvokeStartupButton(runCommand, RedisRoute);
+        await Task.Delay(50);
+        await AwaitStartupFixture(() => redisOperation is null && notice.Text.StartsWith("GET took", StringComparison.Ordinal), "Redis console read");
+
         keyPattern.Text = "unrelated";
         endpoint.Password = new UriBuilder(address) { Path = "/0" }.Uri.AbsoluteUri;
         await AwaitStartupFixture(() => switchConnection.IsEnabled, "Redis database-zero switch controls");
@@ -930,6 +950,15 @@ public sealed partial class MainWindow
         var healthy = sqliteSession ?? throw new InvalidOperationException($"The SQLite fixture did not open. {notice.Text}");
         if (schema.Items.Count != 4 || !integrity.IsEnabled)
             throw new InvalidOperationException("The SQLite fixture schema or integrity control did not load.");
+        // The JSON, R*Tree, traits and triggers-and-views panes read the fixture; the file is remembered as recent.
+        foreach (var (label, expected) in new[] { ("JSON", "0 JSON columns"), ("R*Tree", "No R*Tree tables in this file."),
+            ("Traits", "ANALYZE hasn't run on this file"), ("Triggers and views", "0 triggers · 1 views") })
+        {
+            InvokeStartupButton(RequireControl<Button>(SqliteRoute, control => Equals(control.Content, label), label), SqliteRoute);
+            await AwaitStartupFixture(() => sqliteOperation is null && notice.Text.Contains(expected, StringComparison.Ordinal), $"SQLite {label} pane");
+        }
+        if (Store.Read<List<SqliteRecentFile>>(SqliteRecent.File) is not [{ } recentFile, ..] || recentFile.Path != Path.GetFullPath(fixture) || recentFile.Bytes <= 0)
+            throw new InvalidOperationException("The opened SQLite file was not remembered as recent.");
         schema.SelectedItem = schema.Items.OfType<SqliteWorkspace.Relation>().Single(relation => relation.Name == "ship\"ments");
         await AwaitStartupFixture(() => next.IsEnabled && !previous.IsEnabled &&
             output.Table is { Rows.Count: 100 } first && first.Rows[0].IsNull("note"), "SQLite first page");

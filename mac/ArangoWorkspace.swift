@@ -314,6 +314,8 @@ struct ArangoWorkspace: Sendable {
         let items: Double
         let cost: Double
         let fullScan: Bool
+        /// The plan node's id, which a profile's numbers are keyed by.
+        var node = 0
     }
 
     struct AqlPlan: Sendable {
@@ -477,11 +479,87 @@ struct ArangoWorkspace: Sendable {
             steps.append(AqlStep(id: steps.count, depth: depth, label: label, detail: detail,
                                  items: (node["estimatedNrItems"] as? NSNumber)?.doubleValue ?? 0,
                                  cost: (node["estimatedCost"] as? NSNumber)?.doubleValue ?? 0,
-                                 fullScan: type == "EnumerateCollectionNode"))
+                                 fullScan: type == "EnumerateCollectionNode", node: (node["id"] as? NSNumber)?.intValue ?? 0))
             if type == "SubqueryStartNode" { depth += 1 }
         }
         var seen = Set<String>()
         return (steps, indexes.filter { seen.insert($0).inserted })
+    }
+
+    /// Runs a read-only query with profiling (README, ArangoDB queries): the same server-side check as Run, then the
+    /// cursor with options.profile = 2, which returns the plan with each node's calls, rows and run time.
+    func profileAql(_ query: String, parameters: String) async throws -> ArangoQueries.Profile {
+        let values = try Self.bindParameters(parameters)
+        let check = try await checkAql(query)
+        let response = try await request("_api/cursor", method: "POST", json: [
+            "query": query, "bindVars": try Self.bind(check, values), "batchSize": Self.aqlRowLimit + 1, "ttl": 10,
+            "memoryLimit": 64 * 1024 * 1024, "options": ["maxRuntime": 12, "profile": 2]
+        ])
+        var more = response["hasMore"] as? Bool ?? false
+        if more, let cursor = response["id"] as? String, !cursor.isEmpty, cursor.utf8.allSatisfy({ (48...57).contains($0) }) {
+            _ = try? await request("_api/cursor/\(cursor)", method: "DELETE", allowEmpty: true)
+        }
+        let count = (response["result"] as? [Any])?.count ?? 0
+        more = more || count > Self.aqlRowLimit
+        let extra = response["extra"] as? [String: Any]
+        guard let plan = extra?["plan"] as? [String: Any], let nodes = plan["nodes"] as? [[String: Any]] else {
+            throw Failure("ArangoDB did not return a profiled plan.")
+        }
+        let stats = extra?["stats"] as? [String: Any]
+        func whole(_ name: String) -> Int { Int(ArangoCollections.number(stats?[name]) ?? 0) }
+        return ArangoQueries.Profile(steps: ArangoQueries.profiled(nodes, stats?["nodes"] as? [[String: Any]] ?? []),
+                                     phases: ArangoQueries.phases(extra?["profile"] as? [String: Any]),
+                                     seconds: ArangoCollections.number(stats?["executionTime"]) ?? 0, rows: min(count, Self.aqlRowLimit), more: more,
+                                     scannedFull: whole("scannedFull"), scannedIndex: whole("scannedIndex"), filtered: whole("filtered"),
+                                     peakMemory: whole("peakMemoryUsage"), rules: plan["rules"] as? [String] ?? [],
+                                     indexes: Self.planSteps(nodes).1, warnings: Self.warnings(extra))
+    }
+
+    /// A response that is a JSON list, such as the running and slow query lists.
+    private func requestList(_ path: String) async throws -> [[String: Any]] {
+        guard let address = URL(string: path, relativeTo: root)?.absoluteURL else { throw Failure("The ArangoDB request is invalid.") }
+        var request = URLRequest(url: address)
+        request.setValue(credentials, forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let (data, response) = try await Self.session.data(for: request)
+        try Self.verifySize(response)
+        guard data.count <= Self.responseLimit else { throw Failure("The ArangoDB response exceeded the preview limit.") }
+        try Self.verify(response, body: data)
+        guard let list = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { throw Failure("ArangoDB returned an unexpected list.") }
+        return list
+    }
+
+    /// Every collection's indexes (with their memory), figures, count and schema rule (README, ArangoDB collections):
+    /// two reads per collection, for at most 200 collections.
+    func collectionDetails() async throws -> ArangoCollections.Reading {
+        var reading = ArangoCollections.Reading()
+        let known = try await collections()
+        if known.count > 200 { reading.notes.append("Showing the first 200 of \(ArangoCollections.grouped(known.count)) collections.") }
+        for collection in known.prefix(200) {
+            let name = Self.escaped(collection.name)
+            let figures = try await request("_api/collection/\(name)/figures?details=true")
+            reading.collections.append(ArangoCollections.readDetail(collection.name, edge: collection.edge, figures))
+            let listed = try await request("_api/index?collection=\(name)&withStats=true")
+            reading.indexes += (listed["indexes"] as? [[String: Any]] ?? []).map { ArangoCollections.readIndex(collection.name, $0) }
+        }
+        return reading
+    }
+
+    /// The query tracking settings and the queries running now and recently slow (README, ArangoDB queries). A list the
+    /// account may not read is noted rather than failing the rest.
+    func queries() async throws -> ArangoQueries.Reading {
+        var reading = ArangoQueries.Reading()
+        do { reading.tracking = ArangoQueries.readTracking(try await request("_api/query/properties")) }
+        catch { reading.notes.append("The tracking settings are unavailable: \(error.localizedDescription)") }
+        for (path, slow) in [("_api/query/current", false), ("_api/query/slow", true)] {
+            do {
+                let listed = try await requestList(path).prefix(200).map { ArangoQueries.readQuery($0, slow: slow) }
+                if slow { reading.slow = listed } else { reading.running = listed }
+            } catch {
+                reading.notes.append("The \(slow ? "slow" : "running") query list is unavailable: \(error.localizedDescription)")
+            }
+        }
+        return reading
     }
 
     /// Checks of the AQL helpers that need no server.
@@ -623,7 +701,8 @@ struct ArangoWorkspace: Sendable {
 
     /// Search: the cowboy_search database (arango-search.js) with an ArangoSearch view on a custom analyzer, a
     /// search-alias view on an inverted index, and a cosine vector index when the server runs with --vector-index.
-    static func checkSearch(_ endpoint: String) async throws {
+    @discardableResult
+    static func checkSearch(_ endpoint: String) async throws -> Bool {
         let searching = try ArangoWorkspace(address: endpoint.replacingOccurrences(of: "/cowboy_arango_fixture", with: "/cowboy_search"))
         let targets = try await searching.searchTargets()
         guard targets.views.count == 2, targets.views[0].name == "notes_alias", targets.views[0].type == "search-alias",
@@ -664,6 +743,119 @@ struct ArangoWorkspace: Sendable {
         guard try ArangoSearch.access("d", "a.b") == "d.`a`.`b`", ArangoSearch.metric("l2") == ("APPROX_NEAR_L2", true, "L2 distance"),
               (try? ArangoSearch.access("d", "a`b")) == nil else {
             throw Failure("ArangoDB search helpers were wrong.")
+        }
+        return !targets.vectors.isEmpty
+    }
+
+    /// Indexes, figures and schema rules: the cowboy_extras database (arango-extras.js) with one index of each kind on
+    /// parcels (the vector index only with --vector-index) and a JSON Schema rule on manifests. Then running and slow
+    /// queries: a sleeping read on a second connection shows while it runs, then in the slow list (arango-extras.js
+    /// lowers the slow threshold to 1 second). The app only reads these lists.
+    static func checkExtras(_ endpoint: String, vectors: Bool) async throws {
+        let address = endpoint.replacingOccurrences(of: "/cowboy_arango_fixture", with: "/cowboy_extras")
+        let extras = try ArangoWorkspace(address: address)
+        let details = try await extras.collectionDetails()
+        guard details.collections.map(\.name) == ["manifests", "parcels"] else { throw Failure("The ArangoDB extras collections were not found.") }
+        let parcel = details.collections[1], manifest = details.collections[0]
+        let parcels = Dictionary(details.indexes.filter { $0.collection == "parcels" }.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
+        let kinds = Set(parcels.values.map(\.type))
+        var expected: Set<String> = ["fulltext", "geo", "inverted", "mdi", "mdi-prefixed", "persistent", "primary", "ttl"]
+        if vectors { expected.insert("vector") }
+        guard parcel.documents == 12, !parcel.edge, parcel.indexes == (vectors ? 10 : 9), parcel.indexMemory > 0, kinds == expected,
+              parcels["expiry"]?.options == "expires after 3600 s", parcels["by_code"]?.unique == true, parcels["by_code"]?.sparse == true,
+              parcels["by_code"]?.fields == ["code"], parcels["by_state_created"]?.options == "stores code",
+              parcels["by_state_created"]?.fields == ["state", "created"], (parcels["by_state_created"]?.selectivity ?? 0) > 0,
+              parcels["grid_by_state"]?.options == "double values, prefix fields state", parcels["grid"]?.options == "double values",
+              parcels["where"]?.options == "GeoJSON", parcels["note_words"]?.options == "min length 3",
+              parcels["note_search"]?.options == "analyzer text_en", (parcels["note_search"]?.memory ?? 0) > 0,
+              parcels["primary"]?.selectivity == 1, (parcels["primary"]?.memory ?? 0) > 0,
+              !vectors || parcels["parcel_embedding"]?.options == "metric l2, 3 dimensions, 2 lists, training ready",
+              parcel.figures.contains(where: { $0.figure == "Documents (storage engine)" && $0.value == "12" }), parcel.schema == nil else {
+            throw Failure("ArangoDB indexes were read wrongly: \(details.indexes.map { "\($0.name):\($0.type):\($0.options)" })")
+        }
+        let collectionsReport = ArangoCollections.report(details)
+        guard let schema = manifest.schema, schema.level == "moderate", schema.message == "A manifest needs a code like M1 and a weight of at least 0.",
+              schema.summary == ["code (required): string matching ^M[0-9]+$", "tags: array of string", "weight: number, at least 0", "No other attributes allowed"],
+              schema.rule.contains("\"pattern\""), collectionsReport.sections.map(\.title) == ["Indexes", "Collections", "Figures", "Schema rules"],
+              collectionsReport.sections[3].table.rows.count == 1, collectionsReport.figure != nil,
+              collectionsReport.facts.contains(where: { $0.name == "Schema rules" && $0.value == "1" }) else {
+            throw Failure("ArangoDB schema rules were read wrongly: \(manifest.schema?.summary ?? [])")
+        }
+        let sleepy = "FOR p IN parcels FILTER p.state == @state LIMIT 1 RETURN SLEEP(1.5)"
+        let sleeping = Task { try await ArangoWorkspace(address: address).runAql(sleepy, parameters: #"{"state":"held"}"#) }
+        var during = ArangoQueries.Reading()
+        for _ in 0..<12 where !during.running.contains(where: { $0.aql == sleepy }) {
+            try await Task.sleep(nanoseconds: 300_000_000)
+            during = try await extras.queries()
+        }
+        guard try await sleeping.value.rows.count == 1 else { throw Failure("The sleeping query didn't finish.") }
+        let after = try await extras.queries()
+        guard let tracking = during.tracking, tracking.enabled, tracking.slowThreshold == 1, tracking.trackBindVars, during.notes.isEmpty,
+              during.running.contains(where: { $0.aql == sleepy && $0.user == "cowboy_reader" && $0.state == "executing" && !$0.slow && $0.bindVars.contains("\"held\"") }),
+              after.slow.contains(where: { $0.aql == sleepy && $0.state == "finished" && $0.slow && $0.seconds >= 1.4 && $0.bindVars.contains("\"held\"") }),
+              !after.running.contains(where: { $0.aql == sleepy }), !ArangoQueries.report(after).sections[1].table.rows.isEmpty else {
+            throw Failure("ArangoDB running or slow queries were missed: \(during.running.count) running, \(after.slow.count) slow, \(during.notes)")
+        }
+    }
+
+    /// Profile: the same read-only check as Run, then each step's rows, calls and own time on the drawn plan.
+    func checkProfile() async throws {
+        let profile = try await profileAql("FOR s IN shipments FILTER s.state == @state RETURN s._key", parameters: #"{"state":"received"}"#)
+        let shares = profile.steps.reduce(0) { $0 + $1.share }
+        guard profile.rows == 1, !profile.more, profile.scannedFull == 53, profile.seconds > 0, profile.phases.contains(where: { $0.phase == "executing" }),
+              profile.steps.contains(where: { $0.step.fullScan && $0.step.detail == "shipments" && $0.items == 1 && $0.filtered == 52 && $0.calls >= 1 }),
+              profile.steps.last?.step.label == "Return", profile.steps.last?.items == 1,
+              profile.steps.allSatisfy({ $0.seconds >= 0 && (0...1).contains($0.share) }), shares >= 0.5, shares <= 1.0001,
+              ArangoQueries.summary(profile).first?.hasPrefix("Ran in ") == true else {
+            throw Failure("The ArangoDB profile was read wrongly: \(profile.steps.map(ArangoQueries.stepNote))")
+        }
+        do {
+            _ = try await profileAql("FOR s IN shipments REMOVE s IN shipments", parameters: "")
+            throw Failure("A writing AQL query was profiled.")
+        } catch let failure as Failure where failure.errorDescription?.hasPrefix("This query changes data.") == true {}
+    }
+
+    /// Indexes, schema rules, query lists and profiles read without a server (README, ArangoDB collections and queries).
+    static func checkExtraHelpers() throws {
+        func object(_ text: String) -> [String: Any] { (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] ?? [:] }
+        func list(_ text: String) -> [[String: Any]] { (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [[String: Any]] ?? [] }
+        guard ArangoCollections.options(object(#"{"type":"ttl","expireAfter":3600,"estimates":false}"#)) == "expires after 3600 s",
+              ArangoCollections.options(object(#"{"type":"mdi-prefixed","fieldValueTypes":"double","prefixFields":["state"]}"#)) == "double values, prefix fields state",
+              ArangoCollections.options(object(#"{"type":"vector","params":{"metric":"l2","dimension":3,"nLists":2,"defaultNProbe":1},"trainingState":"ready"}"#))
+                == "metric l2, 3 dimensions, 2 lists, training ready",
+              ArangoCollections.options(object(#"{"type":"persistent","estimates":false,"storedValues":["code"],"cacheEnabled":true,"deduplicate":true}"#))
+                == "stores code, cached, no estimates",
+              ArangoCollections.options(object(#"{"type":"inverted","analyzer":"text_en","storedValues":[],"primarySort":{"fields":[{"field":"created","direction":"asc"}]}}"#))
+                == "analyzer text_en, sorted by created",
+              ArangoCollections.options(object(#"{"type":"geo","geoJson":true,"legacyPolygons":false}"#)) == "GeoJSON",
+              ArangoCollections.options(object(#"{"type":"fulltext","minLength":3}"#)) == "min length 3",
+              ArangoCollections.readIndex("notes", object(#"{"name":"notes_inverted","type":"inverted","fields":[{"name":"title"},{"name":"body"}],"figures":{"indexSize":1171},"sparse":true}"#))
+                == ArangoCollections.Index(collection: "notes", name: "notes_inverted", type: "inverted", fields: ["title", "body"], unique: false, sparse: true,
+                                           selectivity: nil, memory: 1171, options: "")
+        else { throw Failure("ArangoDB index options were not written out.") }
+        let rule = object(#"{"type":"object","properties":{"weight":{"type":"number","minimum":0},"code":{"type":"string","pattern":"^M[0-9]+$"},"tags":{"type":"array","items":{"type":"string"}}},"required":["code","id"],"additionalProperties":false}"#)
+        let flat = ArangoCollections.flatten(object(#"{"indexes":{"count":1,"size":2048},"cacheInUse":false,"engine":{"documents":53,"indexes":[{"type":"primary","id":0,"count":53}]}}"#))
+        guard ArangoCollections.describe(rule) == ["code (required): string matching ^M[0-9]+$", "tags: array of string", "weight: number, at least 0",
+                                                   "id (required): any value", "No other attributes allowed"],
+              flat.map({ "\($0.figure)=\($0.value)" }) == ["Cache in use=No", "Documents (storage engine)=53", "Index entries · primary 0=53", "Indexes=1", "Index memory=2.0 KB"]
+        else { throw Failure("ArangoDB schema rules or collection figures were not read: \(flat.map { "\($0.figure)=\($0.value)" })") }
+        let steps = ArangoQueries.profiled(list(#"""
+            [{"type":"SingletonNode","id":1,"dependencies":[],"estimatedCost":1,"estimatedNrItems":1},
+             {"type":"EnumerateCollectionNode","id":2,"dependencies":[1],"collection":"shipments","estimatedCost":55,"estimatedNrItems":53},
+             {"type":"ReturnNode","id":3,"dependencies":[2],"estimatedCost":108,"estimatedNrItems":53}]
+            """#), list(#"[{"id":1,"calls":1,"items":1,"runtime":0.001},{"id":2,"calls":1,"items":1,"filtered":52,"runtime":0.004},{"id":3,"calls":1,"items":1,"runtime":0.005}]"#))
+        guard steps.count == 2, steps[0].step.fullScan, steps[0].items == 1, steps[0].filtered == 52, steps[1].step.label == "Return",
+              ArangoQueries.stepNote(steps[0]) == "3.00 ms here (60% of the run) · 1 out, estimated 53 · 1 call · 52 filtered",
+              ArangoQueries.stepNote(steps[1]) == "1.00 ms here (20% of the run) · 1 out, estimated 53 · 1 call"
+        else { throw Failure("A profiled AQL plan lost its own times or row counts: \(steps.map(ArangoQueries.stepNote))") }
+        var listed = ArangoQueries.Reading()
+        listed.tracking = ArangoQueries.readTracking(object(#"{"enabled":true,"trackSlowQueries":true,"trackBindVars":true,"slowQueryThreshold":1,"slowStreamingQueryThreshold":10,"maxSlowQueries":64,"maxQueryStringLength":4096}"#))
+        listed.running.append(ArangoQueries.readQuery(object(#"{"id":"9","query":"RETURN SLEEP(@n)","bindVars":{"n":2},"runTime":1.5,"state":"executing","user":"cowboy_reader","started":"2026-01-01T00:00:00Z","stream":false}"#), slow: false))
+        let report = ArangoQueries.report(listed)
+        guard report.sections[0].table.rows.first?[5] == #"{"n":2}"#, report.sections[0].table.rows.first?[3] == "1.5 s",
+              report.facts.contains(where: { $0.name == "Slow query threshold" && $0.value == "1 s" }), report.figure != nil,
+              report.sections[1].note.contains("superuser") else {
+            throw Failure("ArangoDB running and slow queries were not listed.")
         }
     }
 
@@ -744,6 +936,7 @@ struct ArangoWorkspace: Sendable {
 
     static func check() async throws {
         try checkAqlHelpers()
+        try checkExtraHelpers()
         let remote = try ArangoWorkspace(address: "https://cowboy:p%40ss@db.example.org:443/warehouse")
         guard remote.identity.hasSuffix("/warehouse"), !remote.identity.contains("p@ss") else {
             throw Failure("ArangoDB endpoint identity exposed credentials.")
@@ -826,6 +1019,8 @@ struct ArangoWorkspace: Sendable {
               placed.values.allSatisfy({ (0...1).contains($0.x) && (0...1).contains($0.y) }) else {
             throw Failure("The graph layout moved its centre or left its bounds.")
         }
-        try await checkSearch(endpoint)
+        let vectors = try await checkSearch(endpoint)
+        try await checkExtras(endpoint, vectors: vectors)
+        try await session.checkProfile()
     }
 }

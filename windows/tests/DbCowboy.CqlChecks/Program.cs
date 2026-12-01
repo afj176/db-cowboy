@@ -1,4 +1,5 @@
 using System.Data;
+using Cassandra;
 using DbCowboy;
 
 static void Require(bool condition, string detail)
@@ -67,6 +68,37 @@ var traced = CqlTrace.Report(new("10.0.0.1", 1200, "Execute CQL3 query", "now",
 Require(traced.Facts.Any(f => f is { Name: "Tombstones read", Value: "412" }) && traced.Facts.Any(f => f is { Name: "SSTables merged", Value: "2" }) &&
     traced.Figure!.Marks.Any(mark => mark.Role == "accent") && traced.Sections[0].Table.Rows.Count == 4, "The CQL trace report was wrong.");
 
+// Cells, cluster, hot spots, health, options and schema objects: the parts that don't need a server.
+Require(CqlCells.Literal("timestamp", "2024-03-01T06:30:00.0000000+00:00") == "1709274600000" && CqlCells.Literal("timestamp", "1709274600000") == "1709274600000" &&
+    CqlCells.Literal("date", "1709251200") == "'2024-03-01'" && CqlCells.Literal("date", "2024-03-01") == "'2024-03-01'" &&
+    CqlCells.Literal("blob", "0xFF0009 · 3 bytes") == "0xFF0009" && CqlCells.Literal("blob", "0xFF00… · 40 bytes") is null &&
+    CqlCells.Literal("text", "O'Hara") == "'O''Hara'" && CqlCells.Literal("int", "12; DROP") is null && CqlCells.Literal("boolean", "True") == "true" &&
+    CqlCells.Literal("uuid", "a29acc73-5787-48ec-bfcb-c5a8acc2e4ac") == "a29acc73-5787-48ec-bfcb-c5a8acc2e4ac" && CqlCells.Literal("frozen<list<int>>", "[1]") is null,
+    "CQL key literals were wrong.");
+Require(CqlCells.Unreadable("counter").Contains("Counters") && CqlCells.Unreadable("set<text>").Contains("collection") && CqlCells.Unreadable("address").Contains("user-defined") &&
+    CqlCells.Unreadable("frozen<address>").Length == 0 && CqlCells.Unreadable("vector<float, 3>").Length == 0 && CqlCells.Unreadable("text").Length == 0,
+    "CQL write time eligibility was wrong.");
+var lookup = CqlCells.Lookup("fleet", composite, name => name switch { "a" => "1", "b" => "2", "c1" => "3", "c2" => "4", "note" => "x", _ => null });
+Require(lookup.Problem.Length == 0 && lookup.Statement == "SELECT WRITETIME(\"s\"), TTL(\"s\"), \"s\", WRITETIME(\"note\"), TTL(\"note\"), \"note\", WRITETIME(\"tagged\"), TTL(\"tagged\"), \"tagged\" FROM \"fleet\".\"legs\" WHERE \"a\" = 1 AND \"b\" = 2 AND \"c1\" = 3 AND \"c2\" = 4" &&
+    lookup.Key == "a = 1, b = 2, c1 = 3, c2 = 4" && lookup.Others.Count == 4, $"The CQL write time lookup was wrong: {lookup.Statement} {lookup.Problem}");
+Require(CqlCells.Lookup("fleet", composite, name => name == "a" ? "1" : null).Problem.Contains("doesn't include b"), "A CQL write time lookup without the whole key was allowed.");
+var cellReport = CqlCells.Report("legs", "a = 1", [new("note", "Regular", "text", "x", 1700000000000000, 60, ""), new("tagged", "Regular", "int", "NULL", null, null, "")], 1700000060000000);
+Require(cellReport.Facts.Any(f => f is { Name: "Newest write", Value: "note: 2023-11-14 22:13:20 UTC" }) && cellReport.Sections[0].Table.Rows[0]["TTL"] as string == "1 min 0 s left" &&
+    CqlCells.Describe(new("note", "Regular", "text", "x", 1700000000000000, null, ""), 1700000060000000) == "Written 2023-11-14 22:13:20 UTC (1 min 0 s ago) · No TTL" &&
+    CqlCells.Levels[0].Name == "LOCAL_ONE" && CqlCells.Explain("QUORUM").Contains("majority"), "The CQL cell report or consistency levels were wrong.");
+var split = new CqlCluster.Reading { Engine = "Cassandra", Keyspace = "fleet" };
+split.Nodes.AddRange([new("10.0.0.1", "dc1", "r1", "5.0.2", 16, "h1", "s1", true), new("10.0.0.2", "dc1", "r2", "5.0.2", 16, "h2", "s1", false),
+    new("10.0.0.3", "dc2", "r1", "5.0.2", 16, "h3", "s2", false)]);
+var splitReport = CqlCluster.Report(split);
+Require(splitReport.FigureCaption.StartsWith("Warning: nodes disagree about the schema. 10.0.0.3 reports", StringComparison.Ordinal) &&
+    splitReport.Figure!.Marks.Count(m => m.Role == "accent") == 1 && splitReport.Sections[0].Table.Rows.Count == 3 &&
+    splitReport.Facts.Any(f => f is { Name: "Data centers", Value: "dc1 (2), dc2 (1)" }), "The CQL cluster card missed a schema disagreement.");
+Require(CqlCluster.HotSpots(new CqlCluster.Spots { Engine = "Cassandra", Keyspace = "fleet" }).FigureCaption == CqlCluster.ScyllaOnly &&
+    CqlCluster.HitRatio("0.877193") == "87.7%" && CqlCluster.HitRatio("NaN") == "" &&
+    CqlSchema.Entry("{class: org.apache.cassandra.db.compaction.TimeWindowCompactionStrategy, compaction_window_size: 6}", "compaction_window_size") == "6" &&
+    CqlSchema.ShortClass("org.apache.cassandra.io.compress.LZ4Compressor") == "LZ4Compressor" && CqlSchema.Pairs(["a", "b"], ["int", "map<text, int>"]) == "a int, b map<text, int>",
+    "CQL hot spot, cache or option helpers were wrong.");
+
 if (address is null)
 {
     Require(args.Contains("--parser-only"), "Set DBCOWBOY_TEST_CQL_URI or pass --parser-only.");
@@ -110,7 +142,7 @@ Require(query.Rows.Rows.Count == 1 && (string)query.Rows.Rows[0]["note"] == "Shi
 var serverStatus = await session.ServerStatus(deadline.Token);
 Require(serverStatus.Facts.Any(fact => fact.Name == "Engine" && fact.Value == session.Engine) &&
     serverStatus.Facts.Any(fact => fact.Name == "Nodes" && fact.Value == "1") && serverStatus.ActivityNote.Length > 0 &&
-    (session.Engine != "Cassandra" || serverStatus.Activity.Rows.Count >= 1),
+    serverStatus.Activity.Rows.Count >= 1,
     $"CQL server status failed: {serverStatus.ActivityNote}");
 // The data model of the fixture table, and a traced read of one partition.
 var shape = await session.Model(table, deadline.Token);
@@ -146,6 +178,75 @@ if (session.Engine == "Cassandra")
         catch (ArgumentException) { }
     }
 }
+// The cluster card, hot spots, node health, table options, schema objects and write times read the cowboy_extras
+// keyspace (cql-extras.cql); ScyllaDB has tablets in cowboy_tablets and large partition records after a flush.
+var scylla = session.Engine == "ScyllaDB";
+var topology = await session.Topology(deadline.Token);
+var local = topology.Nodes.Single();
+var clusterCard = CqlCluster.Report(topology);
+Require(local.Local && local.Tokens > 0 && local.HostId.Length == 36 && local.SchemaVersion.Length == 36 && local.DataCenter == "datacenter1" &&
+    clusterCard.FigureCaption.Contains("report the same schema version") && clusterCard.Figure is not null &&
+    (scylla ? topology.Tablets.Any(t => t is { Keyspace: "cowboy_tablets", Table: "parcels", Tablets: > 0 } && t.Replicas.ContainsKey(local.HostId)) &&
+        clusterCard.Sections[1].Table.Rows.Count == topology.Tablets.Count
+        : topology.Tablets.Count == 0 && topology.TabletNote == CqlCluster.CassandraTablets),
+    $"The CQL cluster card was wrong: {string.Join(" / ", topology.Nodes)} tablets {topology.Tablets.Count} {topology.TabletNote}");
+var extras = new CqlWorkspace(address.Replace("/cowboy_cql_fixture", "/cowboy_extras", StringComparison.Ordinal));
+var extraCatalog = await extras.Discover(deadline.Token);
+Require(extraCatalog.Tables.Select(t => t.Name).SequenceEqual(["depot_visits", "depots", "events", "readings"]), $"cowboy_extras tables: {string.Join(", ", extraCatalog.Tables)}");
+var spots = await extras.HotSpots(deadline.Token);
+var spotReport = CqlCluster.HotSpots(spots);
+Require(scylla ? spots.Note.Length == 0 && spots.Items.Any(s => s is { Kind: "partition", Table: "readings", Partition: "probe-1", Rows: 60 } && s.Size > 0) &&
+        spotReport.Sections[0].Table.Rows.Count >= 1 && spotReport.Figure is not null
+    : spotReport.FigureCaption == CqlCluster.ScyllaOnly && spots.Items.Count == 0,
+    $"CQL hot spots were wrong: {spots.Note} {string.Join(" / ", spots.Items)}");
+var health = await extras.Health(deadline.Token);
+var healthReport = CqlCluster.NodeHealth(health);
+Require(scylla ? health.Runtime is { Rows.Count: > 0 } && health.Clients is { Rows.Count: > 0 } && healthReport.Sections.Any(s => s.Title == "Runtime" && s.Table.Rows.Count > 0) &&
+        healthReport.Facts.Any(f => f.Name == "Memory used") && health.Notes["pools"].Contains("one thread per core")
+    : health.Pools is { Rows.Count: > 5 } && health.Caches is not null && health.Caches.Rows.Cast<DataRow>().Any(r => (string)r["name"] == "keys") && health.Tasks is not null &&
+        health.Clients is { Rows.Count: > 0 } && health.Notes.Count == 0 && healthReport.Figure is not null && healthReport.Facts.Any(f => f.Name == "Pending tasks"),
+    $"CQL node health was wrong: {string.Join(" / ", health.Notes.Select(n => n.Key + ": " + n.Value))}");
+var eventsTable = extraCatalog.Tables.Single(t => t.Name == "events");
+var options = await extras.Options(eventsTable, deadline.Token);
+var optionReport = CqlSchema.OptionsReport(options);
+string Fact(InsightReport report, string name) => report.Facts.FirstOrDefault(f => f.Name == name)?.Value ?? "";
+Require(Fact(optionReport, "Compaction") == "TimeWindowCompactionStrategy" && Fact(optionReport, "Default TTL") == "7 days 0 h" && Fact(optionReport, "Tombstones kept for") == "1 h 0 min" &&
+    Fact(optionReport, "Caching") == "keys ALL, rows per partition 10" && Fact(optionReport, "Speculative retry").StartsWith("95", StringComparison.Ordinal) &&
+    options.Values.Any(o => o is { Name: "bloom_filter_fp_chance", Value: "0.05" }) && options.Values.Any(o => o is { Name: "memtable_flush_period_in_ms", Value: "60000" }) &&
+    options.Values.Any(o => o.Name == "comment" && o.Value == "Six-hour windows, kept a week") && options.Replication.Contains("SimpleStrategy") && options.DurableWrites == "Yes" &&
+    optionReport.Sections[0].Table.Rows.Cast<DataRow>().First()["Option"] as string == "compaction" &&
+    optionReport.Sections[1].Table.Rows.Cast<DataRow>().Any(r => (string)r["Setting"] == "compaction.compaction_window_unit" && (string)r["Value"] == "HOURS") &&
+    (!scylla || options.Values.Any(o => o.Source == "ScyllaDB") && Fact(optionReport, "Tablets") == "Off: this keyspace uses vnodes"),
+    $"CQL table options were wrong: {string.Join(" / ", optionReport.Facts)} {string.Join(" / ", options.Values)}");
+var objects = await extras.Objects(deadline.Token);
+var objectReport = CqlSchema.ObjectsReport(objects);
+Require(objects.Types.SequenceEqual([new CqlSchema.UserType("address", "street text, city text, zip int")]) &&
+    objects.Views.Single() is { Name: "depots_by_manager", Base: "depots", AllColumns: false } view && view.Where.Contains("manager IS NOT", StringComparison.OrdinalIgnoreCase) &&
+    (scylla ? objects.Functions.Count == 0 && objects.Aggregates.Count == 0 && objectReport.Sections[2].Note.Contains(CqlSchema.ScyllaFunctions)
+        : objects.Functions.Single() is { Name: "capacity_add", Arguments: "total int, value int", Returns: "int", Language: "java", CalledOnNull: true } &&
+          objects.Aggregates.Single() is { Name: "total_capacity", Arguments: "int", StateFunction: "capacity_add", StateType: "int", InitialState: "0" }) &&
+    objects.DescribeNote.Length == 0 && objects.Describe.Any(d => d.Text.Contains("CREATE MATERIALIZED VIEW", StringComparison.Ordinal)),
+    $"CQL schema objects were wrong: {string.Join(" / ", objects.Types)} {string.Join(" / ", objects.Views)} {string.Join(" / ", objects.Functions)} {objects.DescribeNote} {objects.Describe.Count}");
+var depots = (await extras.Browse(extraCatalog.Tables.Single(t => t.Name == "depots"), null, deadline.Token)).Rows;
+string? Shown(DataRow row, string column) => row.Table.Columns.Contains(column) ? row[column] is string text ? text : "NULL" : null;
+var beta = depots.Rows.Cast<DataRow>().Single(r => (string)r["name"] == "beta");
+var (betaKey, betaCells) = await extras.CellTimes("depots", c => Shown(beta, c), deadline.Token);
+CqlCells.Cell Cell(IReadOnlyList<CqlCells.Cell> cells, string name) => cells.Single(c => c.Column == name);
+Require(betaKey == "region = west, name = beta" && Cell(betaCells, "region").Kind == "Partition key" && Cell(betaCells, "manager") is { WriteTime: 1700000100000000, Ttl: > 0 and <= 86400, Value: "Lee" } &&
+    Cell(betaCells, "capacity") is { WriteTime: 1700000000000000, Ttl: null } && Cell(betaCells, "address") is { WriteTime: null, Value: "NULL" } &&
+    Cell(betaCells, "tags").Note.Contains("collection") && CqlCells.Report("depots", betaKey, betaCells, CqlCells.Now()).Sections[0].Table.Rows.Count == 6,
+    $"CQL write times were wrong: {string.Join(" / ", betaCells)}");
+var arrival = (await extras.Browse(eventsTable, null, deadline.Token)).Rows.Rows[0];
+var (_, eventCells) = await extras.CellTimes("events", c => Shown(arrival, c), deadline.Token);
+Require(Cell(eventCells, "kind") is { WriteTime: 1709274600000000, Ttl: > 0 and <= 604800 }, $"CQL write times by date and timestamp keys were wrong: {string.Join(" / ", eventCells)}");
+try { await extras.CellTimes("depot_visits", c => c == "name" ? "alpha" : c == "visits" ? "3" : null, deadline.Token); throw new InvalidOperationException("A counter table offered write times."); }
+catch (ArgumentException error) when (error.Message.Contains("no columns with a write time", StringComparison.Ordinal)) { }
+// Read consistency: one node can answer QUORUM (a majority of one) but not TWO.
+extras.ReadConsistency = "QUORUM";
+Require((await extras.Query("SELECT name FROM depots WHERE region = 'west'", null, deadline.Token)).Rows.Rows.Count == 2, "A QUORUM read failed on one node.");
+extras.ReadConsistency = "TWO";
+try { await extras.Query("SELECT name FROM depots WHERE region = 'west'", null, deadline.Token); throw new InvalidOperationException("A read at TWO succeeded on one node."); }
+catch (UnavailableException) { }
 Require(CqlSearch.Dimensions("vector<float, 768>") == 768 && CqlSearch.Dimensions("list<float>") == 0 && CqlSearch.ScoreFunction("DOT_PRODUCT") == "similarity_dot_product" &&
     CqlSearch.Literal([1, -0.5]) == "[1, -0.5]", "CQL vector helpers were wrong.");
-Console.WriteLine($"{session.Engine} keyspace, partition metadata, native paging, TTL, typed values, server status, data model, tracing and search passed.");
+Console.WriteLine($"{session.Engine} keyspace, partition metadata, native paging, TTL, typed values, server status, data model, tracing, search, cluster, hot spots, node health, table options, schema objects, write times and read consistency passed.");

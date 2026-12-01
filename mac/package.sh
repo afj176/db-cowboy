@@ -27,19 +27,20 @@ swiftc -swift-version 5 -O -parse-as-library \
     -I "$root/mac/CMySql" -Xcc "-I$mysql/include/mysql" -L "$mysql/lib" \
     -I "$root/mac/CCql" -Xcc "-I$cql/include" -L "$cql/lib" \
     -framework Security -framework Network "$root/mac/Database.swift" "$root/mac/WorkspaceStore.swift" "$root/mac/ProfilePasswords.swift" "$root/mac/SshTunnel.swift" \
-    "$root/mac/SQLLanguage.swift" "$root/mac/AqlLanguage.swift" "$root/mac/SQLEditor.swift" "$root/mac/EngineQueryBox.swift" "$root/mac/PlanSteps.swift" "$root/mac/PlanStepsView.swift" "$root/mac/ServerOverview.swift" "$root/mac/EngineServerSheet.swift" "$root/mac/Figures.swift" "$root/mac/InsightSheet.swift" "$root/mac/SqliteSpace.swift" "$root/mac/SqliteCapabilities.swift" "$root/mac/MongoSchema.swift" "$root/mac/MySqlHealth.swift" "$root/mac/MySqlPlugins.swift" "$root/mac/RedisMemory.swift" "$root/mac/RedisModules.swift" "$root/mac/CqlModel.swift" "$root/mac/ArangoGraph.swift" "$root/mac/ArangoServices.swift" "$root/mac/ArangoGraphView.swift" "$root/mac/SearchHits.swift" "$root/mac/SearchSheet.swift" "$root/mac/SqliteSearch.swift" "$root/mac/RedisSearch.swift" "$root/mac/MongoSearch.swift" "$root/mac/MySqlSearch.swift" "$root/mac/ArangoSearch.swift" "$root/mac/CqlSearch.swift" "$root/mac/EngineCompletion.swift" "$root/mac/PostgresPlan.swift" "$root/mac/PostgresPlanView.swift" \
+    "$root/mac/SQLLanguage.swift" "$root/mac/AqlLanguage.swift" "$root/mac/SQLEditor.swift" "$root/mac/EngineQueryBox.swift" "$root/mac/PlanSteps.swift" "$root/mac/PlanStepsView.swift" "$root/mac/ServerOverview.swift" "$root/mac/EngineServerSheet.swift" "$root/mac/Figures.swift" "$root/mac/InsightSheet.swift" "$root/mac/SqliteSpace.swift" "$root/mac/SqliteCapabilities.swift" "$root/mac/MongoSchema.swift" "$root/mac/MySqlHealth.swift" "$root/mac/MySqlPlugins.swift" "$root/mac/RedisMemory.swift" "$root/mac/RedisModules.swift" "$root/mac/CqlModel.swift" "$root/mac/ArangoGraph.swift" "$root/mac/ArangoServices.swift" "$root/mac/ArangoCollections.swift" "$root/mac/ArangoQueries.swift" "$root/mac/ArangoGraphView.swift" "$root/mac/SearchHits.swift" "$root/mac/SearchSheet.swift" "$root/mac/SqliteSearch.swift" "$root/mac/SqliteJson.swift" "$root/mac/SqliteRtree.swift" "$root/mac/SqliteTraits.swift" "$root/mac/SqliteTriggers.swift" "$root/mac/SqliteRecent.swift" "$root/mac/SqliteExtrasView.swift" "$root/mac/RedisSearch.swift" "$root/mac/MongoSearch.swift" "$root/mac/MySqlSearch.swift" "$root/mac/ArangoSearch.swift" "$root/mac/CqlSearch.swift" "$root/mac/EngineCompletion.swift" "$root/mac/PostgresPlan.swift" "$root/mac/PostgresPlanView.swift" \
     "$root/mac/CommandSearch.swift" "$root/mac/CommandPalette.swift" \
     "$root/mac/ConnectionLibrary.swift" "$root/mac/ConnectionEditor.swift" "$root/mac/ActivityView.swift" \
     "$root/mac/RowEditor.swift" "$root/mac/Appearance.swift" \
     "$root/mac/ResultChartModel.swift" "$root/mac/ResultChart.swift" "$root/mac/ResultChartSVG.swift" "$root/mac/RelationshipDiagram.swift" \
     "$root/mac/CellJSONPreview.swift" \
     "$root/mac/VectorLens.swift" "$root/mac/VectorLab.swift" "$root/mac/ExtensionInsight.swift" "$root/mac/ExtensionGuide.swift" \
-    "$root/mac/MongoWorkspace.swift" "$root/mac/MongoView.swift" \
+    "$root/mac/MongoWorkspace.swift" "$root/mac/MongoView.swift" "$root/mac/MongoExtras.swift" "$root/mac/MongoExtrasChecks.swift" "$root/mac/MongoExtrasView.swift" \
     "$root/mac/RedisWorkspace.swift" "$root/mac/RedisNetwork.swift" "$root/mac/RedisView.swift" \
+    "$root/mac/RedisReply.swift" "$root/mac/RedisFigures.swift" "$root/mac/RedisLatency.swift" "$root/mac/RedisStreams.swift" "$root/mac/RedisPubSub.swift" "$root/mac/RedisTypes.swift" "$root/mac/RedisConsole.swift" "$root/mac/RedisCluster.swift" "$root/mac/RedisLive.swift" "$root/mac/RedisExtras.swift" "$root/mac/RedisExtrasChecks.swift" "$root/mac/RedisExtrasView.swift" \
     "$root/mac/SqlResultTable.swift" "$root/mac/SqliteWorkspace.swift" "$root/mac/SqliteView.swift" \
-    "$root/mac/MySqlWorkspace.swift" "$root/mac/MySqlView.swift" \
+    "$root/mac/MySqlWorkspace.swift" "$root/mac/MySqlExtras.swift" "$root/mac/MySqlExtrasView.swift" "$root/mac/MySqlView.swift" \
     "$root/mac/ArangoWorkspace.swift" "$root/mac/ArangoView.swift" \
-    "$root/mac/CqlWorkspace.swift" "$root/mac/CqlView.swift" \
+    "$root/mac/CqlWorkspace.swift" "$root/mac/CqlView.swift" "$root/mac/CqlCluster.swift" "$root/mac/CqlSchema.swift" "$root/mac/CqlCells.swift" \
     "$root/mac/ExtensionWorkbench.swift" "$root/mac/ExtensionDiagnosticsView.swift" "$root/mac/SshConfiguration.swift" "$root/mac/EngineConnectionModel.swift" "$root/mac/EngineConnections.swift" "$root/mac/EngineChrome.swift" "$root/mac/NewConnection.swift" "$root/mac/DBCowboy.swift" \
     -o "$contents/MacOS/DbCowboy"
 

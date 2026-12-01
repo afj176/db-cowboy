@@ -153,8 +153,8 @@ internal sealed class ArangoWorkspace
     internal sealed record AqlCheck(IReadOnlyList<string> Collections, IReadOnlyList<string> Parameters);
     internal sealed record AqlResult(IReadOnlyList<JsonElement> Rows, bool More, double Seconds, long ScannedFull,
         long ScannedIndex, long Filtered, IReadOnlyList<string> Warnings);
-    /// <summary>One step of an execution plan, in the order the server runs it. Cost is the running total.</summary>
-    internal sealed record AqlStep(int Depth, string Label, string Detail, double Items, double Cost, bool FullScan);
+    /// <summary>One step of an execution plan, in the order the server runs it. Cost is the running total; Node is the plan node's id.</summary>
+    internal sealed record AqlStep(int Depth, string Label, string Detail, double Items, double Cost, bool FullScan, int Node = 0);
     internal sealed record AqlPlan(IReadOnlyList<AqlStep> Steps, IReadOnlyList<string> Rules, double Cost,
         IReadOnlyList<string> Indexes, IReadOnlyList<string> Warnings);
 
@@ -266,6 +266,37 @@ internal sealed class ArangoWorkspace
         return new AqlPlan(steps, rules, cost, indexes, Warnings(response).ToArray());
     }
 
+    /// <summary>
+    /// Runs a read-only query with profiling (README, ArangoDB queries): the same server-side check as Run, then the
+    /// cursor with options.profile = 2, which returns the plan with each node's calls, rows and run time.
+    /// </summary>
+    public async Task<ArangoQueries.Profile> ProfileAql(string query, string parameters, CancellationToken token)
+    {
+        var values = ParseBindParameters(parameters);
+        var check = await CheckAql(query, token).ConfigureAwait(false);
+        var response = await Request(HttpMethod.Post, "_api/cursor", new
+        {
+            query, bindVars = Bind(check, values), batchSize = AqlRowLimit + 1, ttl = 10, memoryLimit = 64 * 1024 * 1024,
+            options = new { maxRuntime = 12, profile = 2 }
+        }, token).ConfigureAwait(false);
+        var more = await CloseCursor(response).ConfigureAwait(false);
+        var rows = response.TryGetProperty("result", out var result) && result.ValueKind == JsonValueKind.Array ? result.GetArrayLength() : 0;
+        if (!response.TryGetProperty("extra", out var extra) || !extra.TryGetProperty("plan", out var plan) ||
+            !plan.TryGetProperty("nodes", out var nodes) || nodes.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException("ArangoDB did not return a profiled plan.");
+        var stats = extra.TryGetProperty("stats", out var s) ? s : default;
+        static long Count(JsonElement holder, string name) =>
+            holder.ValueKind == JsonValueKind.Object && holder.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number ? (long)value.GetDouble() : 0;
+        var rules = plan.TryGetProperty("rules", out var applied) && applied.ValueKind == JsonValueKind.Array
+            ? applied.EnumerateArray().Select(rule => rule.GetString() ?? "").Where(rule => rule.Length > 0).ToArray() : [];
+        var (_, indexes) = PlanSteps(nodes);
+        return new(ArangoQueries.Profiled(nodes, stats.ValueKind == JsonValueKind.Object && stats.TryGetProperty("nodes", out var n) ? n : default),
+            ArangoQueries.Phases(extra.TryGetProperty("profile", out var phases) ? phases : default),
+            stats.ValueKind == JsonValueKind.Object && stats.TryGetProperty("executionTime", out var time) && time.ValueKind == JsonValueKind.Number ? time.GetDouble() : 0,
+            Math.Min(rows, AqlRowLimit), more || rows > AqlRowLimit, Count(stats, "scannedFull"), Count(stats, "scannedIndex"), Count(stats, "filtered"),
+            Count(stats, "peakMemoryUsage"), rules, indexes, Warnings(extra).ToArray());
+    }
+
     /// <summary>Turns ArangoDB's plan nodes into readable steps. Subqueries are indented between their start and end.</summary>
     internal static (IReadOnlyList<AqlStep> Steps, IReadOnlyList<string> Indexes) PlanSteps(JsonElement nodes)
     {
@@ -294,7 +325,7 @@ internal sealed class ArangoWorkspace
                     ? string.Join(", ", graph.EnumerateArray().Select(edge => edge.GetString())) : "";
             if (type == "LimitNode") detail = $"offset {Number(node, "offset"):N0}, limit {Number(node, "limit"):N0}";
             steps.Add(new AqlStep(depth, label, detail, Number(node, "estimatedNrItems"), Number(node, "estimatedCost"),
-                type == "EnumerateCollectionNode"));
+                type == "EnumerateCollectionNode", (int)Number(node, "id")));
             if (type == "SubqueryStartNode") depth++;
         }
         return (steps, indexes.Distinct().ToArray());
@@ -474,6 +505,49 @@ internal sealed class ArangoWorkspace
         }
         if (reading.Vectors.Count == 0) reading.VectorNote = ArangoSearch.VectorFlag;
         reading.Views.Sort((a, b) => string.CompareOrdinal(a.Name, b.Name));
+        return reading;
+    }
+
+    /// <summary>
+    /// Every collection's indexes (with their memory), figures, count and schema rule (README, ArangoDB collections):
+    /// two reads per collection, for at most 200 collections.
+    /// </summary>
+    public async Task<ArangoCollections.Reading> CollectionDetails(CancellationToken token)
+    {
+        var reading = new ArangoCollections.Reading();
+        var known = await Collections(token).ConfigureAwait(false);
+        if (known.Count > 200) reading.Notes.Add($"Showing the first 200 of {known.Count:N0} collections.");
+        foreach (var collection in known.Take(200))
+        {
+            var name = Uri.EscapeDataString(collection.Name);
+            var figures = await Request(HttpMethod.Get, $"_api/collection/{name}/figures?details=true", null, token).ConfigureAwait(false);
+            reading.Collections.Add(ArangoCollections.ReadDetail(collection.Name, collection.Edge, figures));
+            var listed = await Request(HttpMethod.Get, $"_api/index?collection={name}&withStats=true", null, token).ConfigureAwait(false);
+            foreach (var index in listed.GetProperty("indexes").EnumerateArray()) reading.Indexes.Add(ArangoCollections.ReadIndex(collection.Name, index));
+        }
+        return reading;
+    }
+
+    /// <summary>
+    /// The query tracking settings and the queries running now and recently slow (README, ArangoDB queries). A list
+    /// the account may not read is noted rather than failing the rest.
+    /// </summary>
+    public async Task<ArangoQueries.Reading> Queries(CancellationToken token)
+    {
+        var reading = new ArangoQueries.Reading();
+        try { reading.Tracking = ArangoQueries.ReadTracking(await Request(HttpMethod.Get, "_api/query/properties", null, token).ConfigureAwait(false)); }
+        catch (HttpRequestException error) { reading.Notes.Add($"The tracking settings are unavailable: {error.Message}"); }
+        foreach (var (path, slow) in new[] { ("_api/query/current", false), ("_api/query/slow", true) })
+        {
+            try
+            {
+                var list = await Request(HttpMethod.Get, path, null, token).ConfigureAwait(false);
+                if (list.ValueKind != JsonValueKind.Array) continue;
+                foreach (var item in list.EnumerateArray().Take(200).Where(item => item.ValueKind == JsonValueKind.Object))
+                    (slow ? reading.Slow : reading.Running).Add(ArangoQueries.ReadQuery(item, slow));
+            }
+            catch (HttpRequestException error) { reading.Notes.Add($"The {(slow ? "slow" : "running")} query list is unavailable: {error.Message}"); }
+        }
         return reading;
     }
 

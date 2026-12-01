@@ -69,7 +69,7 @@ struct CqlView: View {
                     EngineConnectPane(engine: .cql) { connectionForm(switching: false) }
                 }
             }
-            if session != nil, let table = selectedTable { inspector(table) }
+            if let session, let table = selectedTable { inspector(table, session: session) }
         }
         .frame(minWidth: 810, minHeight: 560)
             .onDisappear { operation?.cancel() }
@@ -155,12 +155,35 @@ struct CqlView: View {
         }
     }
 
-    private func inspector(_ table: CqlWorkspace.Table) -> some View {
+    private func inspector(_ table: CqlWorkspace.Table, session: CqlWorkspace) -> some View {
         EngineInspector(engine: .cql, "Table", title: table.name, facts: [
             EngineFact("Default TTL", table.ttl == "0" ? "None" : "\(table.ttl) s"),
             EngineFact("GC grace", "\(table.graceSeconds) s"),
             EngineFact("Rows in this read", result.rows.rows.count.formatted())
-        ])
+        ]) {
+            // Write time and TTL (README, Cassandra cells): a row of this page read again by its primary key.
+            if let source = resultTable, !result.rows.rows.isEmpty {
+                CqlCellTimesButton(session: session, table: source, rows: result.rows)
+            }
+        }
+    }
+
+    /// The table the current rows came from: the browsed table, or the one a SELECT on this keyspace reads.
+    private var resultTable: String? {
+        guard !activeSource.isEmpty, let session else { return nil }
+        if activeMode == .rows { return activeSource }
+        guard activeMode == .query else { return nil }
+        let target = CqlModel.target(activeSource)
+        guard !target.table.isEmpty, target.keyspace.isEmpty || target.keyspace == session.keyspaceName else { return nil }
+        return target.table
+    }
+
+    /// The read consistency for rows, queries, traces and write times (README, Cassandra consistency).
+    private var readConsistency: Binding<String> {
+        Binding(get: { session?.readConsistency ?? "LOCAL_ONE" }, set: { level in
+            session?.readConsistency = level
+            status = "Reads at \(level). \(CqlCells.explain(level))" + (level == "LOCAL_ONE" ? "" : " Vector searches stay at LOCAL_ONE.")
+        })
     }
 
     /// The table view of the current result; nil for a CQL query or before the first read.
@@ -178,7 +201,31 @@ struct CqlView: View {
                              help: "Secondary and storage-attached indexes, vector columns, and nearest neighbours with ANN OF on Cassandra 5",
                              pickerLabel: "Vector column", prompt: "[0.1, 0.2, 0.3]",
                              load: { [session] target, text in try await Task.detached { try session.search(target: target, text: text) }.value })
+                // The cluster card, hot spots and node health (README, Cassandra cluster), and the keyspace's types, views
+                // and functions (README, Cassandra schema).
+                InsightButton(label: "Cluster", systemImage: "circle.grid.3x3",
+                              help: "Each node's data center, rack, release, tokens and schema version, and on ScyllaDB 6 each table's tablets by node",
+                              title: "Show every node, whether they agree on the schema, and where tablets live", subtitle: "Nodes, schema agreement and tablets",
+                              load: { [session] in CqlCluster.report(try await Task.detached { try session.topology() }.value) })
+                InsightButton(label: "Hot spots", systemImage: "flame",
+                              help: "ScyllaDB's system.large_partitions, large_rows and large_cells for this keyspace",
+                              title: "Show the large partitions, rows and cells ScyllaDB has recorded", subtitle: "\(session.keyspaceName) · large partitions, rows and cells",
+                              load: { [session] in CqlCluster.hotSpots(try await Task.detached { try session.hotSpots() }.value) })
+                InsightButton(label: "Node health", systemImage: "heart.text.square",
+                              help: "Pending and blocked work, cache hit rates, running compactions and connected clients from the node's virtual tables",
+                              title: "Show this node's thread pools, caches, compactions and clients", subtitle: "Thread pools, caches, compactions and clients",
+                              load: { [session] in CqlCluster.nodeHealth(try await Task.detached { try session.health() }.value) })
+                InsightButton(label: "Types and views", systemImage: "square.stack",
+                              help: "User-defined types, materialized views with their base tables, functions and aggregates, and the server's DESCRIBE KEYSPACE",
+                              title: "Show this keyspace's types, materialized views, functions and DESCRIBE output",
+                              subtitle: "\(session.keyspaceName) · types, views, functions and DESCRIBE",
+                              load: { [session] in CqlSchema.objectsReport(try await Task.detached { try session.objects() }.value) })
                 if let table = tables.first(where: { $0.name == selection }) {
+                    InsightButton(label: "Table options", systemImage: "slider.horizontal.3",
+                                  help: "Every option the server stores for the table, each with what it does",
+                                  title: "Show this table's compaction, compression, caching and other options",
+                                  subtitle: "\(table.name) · compaction, compression, caching and more",
+                                  load: { [session] in CqlSchema.optionsReport(try await Task.detached { try session.options(table.name) }.value) })
                     InsightButton(label: "Data model", systemImage: "square.stack.3d.down.right",
                                   help: "The partition key, the clustering order, and the queries this table can answer",
                                   title: "Show how this table's rows are partitioned and sorted",
@@ -233,6 +280,13 @@ struct CqlView: View {
                     HStack {
                         TrailCaps("CQL query")
                         Spacer()
+                        Picker("Read consistency", selection: readConsistency) {
+                            ForEach(CqlCells.levels, id: \.name) { level in Text(level.name).tag(level.name) }
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                        .help("Read consistency: \(CqlCells.explain(session.readConsistency)) \(CqlCells.vectorNote)")
+                        .accessibilityLabel("Read consistency")
                         Button("Run SELECT") { fetch(session, .query) }.buttonStyle(.trailPrimary)
                             .keyboardShortcut(.return, modifiers: .command)
                             .disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -458,5 +512,67 @@ struct CqlView: View {
                 status = Task.isCancelled || error is CancellationError ? "CQL request cancelled." : error.localizedDescription
             }
         }
+    }
+}
+
+/// The row a Write time and TTL sheet reads, chosen from the current page.
+final class CqlRowChoice: ObservableObject {
+    @Published var row = 0
+}
+
+/// Write time and TTL (README, Cassandra cells): a row of the current page read again by its primary key with
+/// WRITETIME() and TTL() for each cell.
+struct CqlCellTimesButton: View {
+    let session: CqlWorkspace
+    let table: String
+    let rows: QueryResult
+    @StateObject private var choice = CqlRowChoice()
+    @State private var showing = false
+
+    var body: some View {
+        Button { showing = true } label: { Label("Write time and TTL", systemImage: "clock") }
+            .help("Reads a row again by its primary key with WRITETIME() and TTL() for each cell")
+            .accessibilityLabel("Read a row's write times and TTLs")
+            .sheet(isPresented: $showing) {
+                InsightSheet(title: "Write time and TTL", subtitle: "\(table) · when each cell was written and when it expires",
+                             load: { [session, table, rows, choice] in try await Self.read(session, table, rows, choice) },
+                             tools: { [rows, choice] reload in AnyView(CqlRowPicker(rows: rows, choice: choice, reload: reload)) })
+            }
+    }
+
+    @MainActor
+    private static func read(_ session: CqlWorkspace, _ table: String, _ rows: QueryResult, _ choice: CqlRowChoice) async throws -> InsightReport {
+        let index = min(max(choice.row, 0), rows.rows.count - 1)
+        guard index >= 0 else { throw CqlWorkspace.Failure("There are no rows on this page.") }
+        let columns = rows.columns
+        let values = rows.rows[index]
+        let nulls = index < rows.nullColumns.count ? rows.nullColumns[index] : []
+        let read = try await Task.detached {
+            try session.cellTimes(table) { column in
+                guard let c = columns.firstIndex(of: column) else { return nil }
+                return nulls.contains(c) ? "NULL" : values[c]
+            }
+        }.value
+        return CqlCells.report(table: table, key: read.key, cells: read.cells, now: CqlCells.now())
+    }
+}
+
+private struct CqlRowPicker: View {
+    let rows: QueryResult
+    @ObservedObject var choice: CqlRowChoice
+    let reload: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Picker("Row", selection: $choice.row) {
+                ForEach(Array(rows.rows.indices.prefix(100)), id: \.self) { index in Text(label(index)).tag(index) }
+            }
+            .frame(maxWidth: 460)
+            Button("Read") { reload() }
+        }
+    }
+
+    private func label(_ index: Int) -> String {
+        "Row \(index + 1): " + rows.rows[index].prefix(3).joined(separator: " · ")
     }
 }

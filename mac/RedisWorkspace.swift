@@ -42,7 +42,7 @@ private actor RedisInspectionFixture: RedisTransport {
     var finished: Bool { index == exchange.count }
 }
 
-private enum RedisReply {
+enum RedisReply {
     case data(Data), number(Int64), array([RedisReply]), failure(String), missing
 
     func bytes() throws -> Data {
@@ -61,7 +61,7 @@ private enum RedisReply {
     }
 }
 
-private final class RedisWire {
+final class RedisWire {
     private let transport: any RedisTransport
     private var buffer = Data()
     private var position = 0
@@ -118,6 +118,28 @@ private final class RedisWire {
         replies.reserveCapacity(commands.count)
         for _ in commands { replies.append(try await readFrame(depth: 0)) }
         return replies
+    }
+
+    /// Sends commands without reading their replies, for a subscription whose replies arrive as they come.
+    func write(_ commands: [[Data]]) async throws {
+        var encoded = Data()
+        for parts in commands {
+            encoded.append(contentsOf: "*\(parts.count)\r\n".utf8)
+            for part in parts {
+                encoded.append(contentsOf: "$\(part.count)\r\n".utf8)
+                encoded.append(part)
+                encoded.append(contentsOf: [13, 10])
+            }
+        }
+        try Task.checkCancellation()
+        try await transport.send(encoded)
+    }
+
+    /// Reads the next reply the server pushes (a subscription's confirmations and messages), each with a fresh budget.
+    func next() async throws -> RedisReply {
+        received = 0
+        frameBudget = 12_000
+        return try await readFrame(depth: 0)
     }
 
     private func readFrame(depth: Int) async throws -> RedisReply {
@@ -246,8 +268,10 @@ struct RedisWorkspace: Sendable {
     }
 
     typealias TransportFactory = @Sendable (Endpoint) throws -> any RedisTransport
-    private let settings: Endpoint
-    private let makeTransport: TransportFactory
+    let settings: Endpoint
+    let makeTransport: TransportFactory
+    /// COMMAND LIST names and COMMAND DOCS help, read once per connection for the console.
+    let commandCache = RedisCommandCache()
     private static let previewLimit = 2048
     private static let hashScan = "HSCAN"
     private static let scanCount = "100"
@@ -306,7 +330,7 @@ struct RedisWorkspace: Sendable {
     }
 
     /// Runs an action on a fresh connection to the workspace's database, or to `database` when one is given.
-    private func withConnection<T: Sendable>(verifyStandalone: Bool = false, database: Int? = nil,
+    func withConnection<T: Sendable>(verifyStandalone: Bool = false, database: Int? = nil,
         _ action: @escaping @Sendable (RedisWire) async throws -> T) async throws -> T {
         let transport = try makeTransport(settings)
         return try await withThrowingTaskGroup(of: T.self) { group in
@@ -320,16 +344,20 @@ struct RedisWorkspace: Sendable {
                         if let user = settings.user { _ = try await wire.command("AUTH", user, password) }
                         else { _ = try await wire.command("AUTH", password) }
                     }
+                    let selected = database ?? settings.database
                     if verifyStandalone {
                         let info = try await wire.command("INFO", allowUnavailable: true, "server")
                         if case .data(let text) = info {
                             let fields = String(decoding: text, as: UTF8.self).split(whereSeparator: \.isNewline)
-                            if fields.contains("redis_mode:cluster") || fields.contains("redis_mode:sentinel") {
-                                throw RedisFailure("Choose a standalone Redis endpoint for key browsing.")
+                            if fields.contains("redis_mode:sentinel") {
+                                throw RedisFailure("Choose a standalone Redis endpoint or a Redis Cluster node for key browsing.")
+                            }
+                            // A cluster node reads keys on its own slots (README, Redis cluster), and only database 0.
+                            if fields.contains("redis_mode:cluster") && selected != 0 {
+                                throw RedisFailure("A Redis Cluster has only database 0. Connect without a database number, or with /0.")
                             }
                         }
                     }
-                    let selected = database ?? settings.database
                     if selected != 0 { _ = try await wire.command("SELECT", String(selected)) }
                     return try await action(wire)
                 } onCancel: {
@@ -354,9 +382,6 @@ struct RedisWorkspace: Sendable {
             if case .data(let bytes) = try await wire.command("INFO") { text = String(decoding: bytes, as: UTF8.self) }
             let info = ServerFacts.parseInfo(text)
             func get(_ name: String) -> String { info[name] ?? "" }
-            var product = get("redis_version").isEmpty ? "" : "Redis"
-            if let name = info["server_name"], !name.isEmpty { product = name.prefix(1).uppercased() + name.dropFirst() }
-            let version = get("valkey_version").isEmpty ? get("redis_version") : get("valkey_version")
             var lastSave = ""
             if let seconds = Double(get("rdb_last_save_time")), seconds > 0 {
                 lastSave = DateFormatter.localizedString(from: Date(timeIntervalSince1970: seconds), dateStyle: .short, timeStyle: .short)
@@ -367,15 +392,16 @@ struct RedisWorkspace: Sendable {
                 if !get("maxmemory_human").isEmpty, get("maxmemory_human") != "0B" { memory += " · limit \(get("maxmemory_human"))" }
             }
             let facts = ServerFacts.kept([
-                ("Version", "\(product) \(version)".trimmingCharacters(in: .whitespaces)),
-                ("Mode", get("redis_mode")), ("Role", get("role")),
+                ("Version", RedisLive.product(info)),
+                ("Mode", get("redis_mode") + (get("redis_mode") == "cluster" ? " · key browsing lists this node's keys" : "")), ("Role", get("role")),
                 ("Up for", ServerFacts.uptime(Double(get("uptime_in_seconds")))),
                 ("Clients", get("connected_clients")), ("Memory in use", memory),
+                ("Fragmentation ratio", get("mem_fragmentation_ratio")),
                 ("Eviction policy", get("maxmemory_policy")),
                 ("Operations per second", get("instantaneous_ops_per_sec")),
                 ("Cache hit rate", ServerFacts.hitRate(Double(get("keyspace_hits")), Double(get("keyspace_misses")))),
                 ("Last snapshot", lastSave),
-                ("Append-only file", get("aof_enabled") == "1" ? "On" : get("aof_enabled") == "0" ? "Off" : "")
+                ("Persistence", RedisLive.persistence(RedisLive.Sample(at: Date(), info: info)))
             ])
             let clients = try await wire.command("CLIENT", allowUnavailable: true, "LIST")
             if case .data(let list) = clients {
@@ -560,7 +586,7 @@ struct RedisWorkspace: Sendable {
     }
 
     /// A reply as text: strings shown safely (or as they are, for JSON), numbers, and nested replies as their parts joined.
-    private static func text(_ reply: RedisReply, raw: Bool = false) -> String {
+    static func text(_ reply: RedisReply, raw: Bool = false) -> String {
         switch reply {
         case .data(let bytes): raw ? String(decoding: bytes, as: UTF8.self) : display(bytes)
         case .number(let value): String(value)
@@ -570,7 +596,7 @@ struct RedisWorkspace: Sendable {
     }
 
     /// The name and value pairs of a flat INFO-style reply (BF.INFO, TS.INFO, FT.INFO and the like).
-    private static func pairs(_ reply: RedisReply) -> [(String, String)] {
+    static func pairs(_ reply: RedisReply) -> [(String, String)] {
         guard case .array(let items) = reply else { return [] }
         return stride(from: 0, to: items.count - 1, by: 2).map { (text(items[$0], raw: true), text(items[$0 + 1], raw: true)) }
     }
@@ -581,7 +607,7 @@ struct RedisWorkspace: Sendable {
         try await withConnection { wire in
             var reading = RedisModules.Reading()
             let info = ServerFacts.parseInfo(Self.text(try await wire.command("INFO", "server"), raw: true))
-            if let version = info["redis_version"] { reading.server = "Redis \(version)" }
+            reading.server = RedisLive.product(info)
             reading.modules = RedisModules.parseModules(Self.text(try await wire.command("INFO", "modules"), raw: true))
             if reading.modules.contains(where: { $0.name == "search" }) {
                 if case .array(let list) = try await wire.command("FT._LIST", allowUnavailable: true) {
@@ -648,9 +674,9 @@ struct RedisWorkspace: Sendable {
         }
     }
 
-    private static func denied(_ detail: String) -> Bool { detail.hasPrefix("NOPERM") || detail.lowercased().contains("permission") }
+    static func denied(_ detail: String) -> Bool { detail.hasPrefix("NOPERM") || detail.lowercased().contains("permission") }
 
-    private static func milliseconds(since start: ContinuousClock.Instant) -> Double {
+    static func milliseconds(since start: ContinuousClock.Instant) -> Double {
         let elapsed = start.duration(to: .now)
         return Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15
     }
@@ -661,7 +687,7 @@ struct RedisWorkspace: Sendable {
         try await withConnection { wire in
             var reading = RedisSearch.Reading()
             let info = ServerFacts.parseInfo(Self.text(try await wire.command("INFO", "server"), raw: true))
-            if let version = info["redis_version"] { reading.server = "Redis \(version)" }
+            reading.server = RedisLive.product(info)
             let modules = RedisModules.parseModules(Self.text(try await wire.command("INFO", "modules"), raw: true))
             if modules.contains(where: { $0.name == "search" }) {
                 var listed = false
@@ -862,7 +888,7 @@ struct RedisWorkspace: Sendable {
         }
     }
 
-    private static func scanParts(_ response: RedisReply) throws -> (String, [RedisReply]) {
+    static func scanParts(_ response: RedisReply) throws -> (String, [RedisReply]) {
         let values = try response.members()
         guard values.count == 2 else { throw RedisFailure("Redis returned an incomplete scan response.") }
         let cursor = try String(decoding: values[0].bytes(), as: UTF8.self)
@@ -1014,7 +1040,7 @@ struct RedisWorkspace: Sendable {
               restarted.entries.map(\.value) == ["ready"] else { throw RedisFailure("A replacement key used the previous key’s cursor.") }
     }
 
-    private static func checkTopology() async throws {
+    static func checkTopology() async throws {
         let auth = (["AUTH", "reader", "fixture"], "+OK\r\n")
         func info(_ mode: String) -> String {
             let text = "# Server\r\nredis_mode:\(mode)\r\n"
@@ -1030,13 +1056,18 @@ struct RedisWorkspace: Sendable {
                 throw RedisFailure("A standalone Redis scan did not start after checking server mode.")
             }
         }
-        for mode in ["cluster", "sentinel"] {
+        let clusterFixture = RedisInspectionFixture([auth, (["INFO", "server"], info("cluster")), scan])
+        let clusterSession = try RedisWorkspace(address: "redis://reader:fixture@127.0.0.1", makeTransport: { _ in clusterFixture })
+        let clusterKeys = try await clusterSession.scan("*", cursor: "0", verifyStandalone: true)
+        guard await clusterFixture.finished, clusterKeys.cursor == "0" else { throw RedisFailure("A Redis Cluster node on database 0 was refused.") }
+        for (mode, message) in [("cluster", "A Redis Cluster has only database 0. Connect without a database number, or with /0."),
+                                ("sentinel", "Choose a standalone Redis endpoint or a Redis Cluster node for key browsing.")] {
             let fixture = RedisInspectionFixture([auth, (["INFO", "server"], info(mode))])
             let session = try RedisWorkspace(address: "redis://reader:fixture@127.0.0.1/3", makeTransport: { _ in fixture })
             do {
                 _ = try await session.scan("*", cursor: "0", verifyStandalone: true)
-                throw RedisFailure("A Redis \(mode) endpoint was accepted.")
-            } catch let error as RedisFailure where error.errorDescription == "Choose a standalone Redis endpoint for key browsing." {
+                throw RedisFailure("A Redis \(mode) endpoint was accepted on database 3.")
+            } catch let error as RedisFailure where error.errorDescription == message {
                 guard await fixture.finished else { throw RedisFailure("Redis topology validation stopped before reading server mode.") }
             }
         }
@@ -1082,6 +1113,10 @@ struct RedisWorkspace: Sendable {
         }
         try await checkInspectionChanges()
         try await checkTopology()
+        try checkExtrasOffline()
+        if let cluster = ProcessInfo.processInfo.environment["DBCOWBOY_TEST_REDIS_CLUSTER_URI"] {
+            try await checkCluster(RedisWorkspace(address: cluster, makeTransport: makeTransport), address: cluster, makeTransport: makeTransport)
+        }
         guard let uri = ProcessInfo.processInfo.environment["DBCOWBOY_TEST_REDIS_URI"] else { return }
         let session = try RedisWorkspace(address: uri, makeTransport: makeTransport)
         var cursor = "0"
@@ -1185,5 +1220,7 @@ struct RedisWorkspace: Sendable {
               memoryReport.sections.first?.table.rows.count == prefixes.count else {
             throw RedisFailure("The Redis memory sample was wrong.")
         }
+        let status = try await session.serverStatus()
+        try await checkExtras(session, hasSearch: modules.modules.contains(where: { $0.name == "search" }), status: status, makeTransport: makeTransport)
     }
 }

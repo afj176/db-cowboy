@@ -47,12 +47,31 @@ public sealed partial class MainWindow
         var search = new InsightPane(trace.Over(), "Search", "Show this keyspace's indexes and vector columns, and find the nearest rows",
             "Secondary and storage-attached indexes, vector columns, and nearest neighbours with ANN OF on Cassandra 5",
             Row(searchColumn, searchVector, runSearch));
+        // The cluster card, hot spots and node health (README, Cassandra cluster), and a table's options and the
+        // keyspace's types, views and functions (README, Cassandra schema).
+        var cluster = new InsightPane(search.Over(), "Cluster", "Show every node, whether they agree on the schema, and where tablets live",
+            "Each node's data center, rack, release, tokens and schema version, and on ScyllaDB 6 each table's tablets by node");
+        var hotSpots = new InsightPane(cluster.Over(), "Hot spots", "Show the large partitions, rows and cells ScyllaDB has recorded",
+            "ScyllaDB's system.large_partitions, large_rows and large_cells for this keyspace");
+        var health = new InsightPane(hotSpots.Over(), "Node health", "Show this node's thread pools, caches, compactions and clients",
+            "Pending and blocked work, cache hit rates, running compactions and connected clients from the node's virtual tables");
+        var options = new InsightPane(health.Over(), "Table options", "Show this table's compaction, compression, caching and other options",
+            "Every option the server stores for the table, each with what it does");
+        var objects = new InsightPane(options.Over(), "Types and views", "Show this keyspace's types, materialized views, functions and DESCRIBE output",
+            "User-defined types, materialized views with their base tables, functions and aggregates, and the server's DESCRIBE KEYSPACE");
+        var panes = new[] { model, trace, search, cluster, hotSpots, health, options, objects };
+        var consistency = new ComboBox { ItemsSource = CqlCells.Levels.Select(l => l.Name).ToList(), SelectedIndex = 0, MinWidth = 150, VerticalAlignment = VerticalAlignment.Center };
+        AutomationProperties.SetName(consistency, "Read consistency");
+        ToolTipService.SetToolTip(consistency, $"Read consistency: {CqlCells.Levels[0].Explanation} {CqlCells.VectorNote}");
+        var cellTimes = Button("Write time and TTL");
+        AutomationProperties.SetName(cellTimes, "Read the selected row's write times and TTLs");
+        ToolTipService.SetToolTip(cellTimes, "Reads the row again by its primary key with WRITETIME() and TTL() for each cell");
         var traceQuery = Button("Trace");
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(traceQuery, "Run the query with tracing");
         ToolTipService.SetToolTip(traceQuery, "Runs the query once with tracing on and draws every step the coordinator and replicas recorded");
         var models = new Dictionary<string, CqlModel.Model>(StringComparer.Ordinal);
         output.ViewChanged += () => { if (server.Showing && cqlOperation is not null) server.Hide(); };
-        output.ViewChanged += () => { if (cqlOperation is not null) { model.Hide(); trace.Hide(); search.Hide(); } };
+        output.ViewChanged += () => { if (cqlOperation is not null) foreach (var pane in panes) pane.Hide(); };
         var connect = Button("Connect", accent: true);
         var disconnect = Button("Disconnect");
         var refresh = Button("Refresh schema");
@@ -87,6 +106,10 @@ public sealed partial class MainWindow
             server.Open.IsEnabled = idle && connected;
             model.Open.IsEnabled = model.Refresh.IsEnabled = idle && connected && selected;
             search.Open.IsEnabled = search.Refresh.IsEnabled = runSearch.IsEnabled = idle && connected;
+            foreach (var pane in new[] { cluster, hotSpots, health, objects }) pane.Open.IsEnabled = pane.Refresh.IsEnabled = idle && connected;
+            options.Open.IsEnabled = options.Refresh.IsEnabled = idle && connected && selected;
+            consistency.IsEnabled = idle;
+            cellTimes.IsEnabled = idle && connected && output.Selected is not null;
             traceQuery.IsEnabled = trace.Refresh.IsEnabled = idle && connected && !string.IsNullOrWhiteSpace(editor.Text);
             editor.IsEnabled = idle && connected;
             rows.IsEnabled = columns.IsEnabled = indexes.IsEnabled = idle && connected && selected;
@@ -126,6 +149,7 @@ public sealed partial class MainWindow
             catch (OperationCanceledException) { notice.Text = "CQL operation stopped."; }
             catch (DriverException) when (token.IsCancellationRequested) { notice.Text = "CQL operation stopped."; }
             catch (NoHostAvailableException) { notice.Text = "Could not connect. Check the endpoint, credentials and TLS settings."; }
+            catch (UnavailableException ex) { notice.Text = $"Not enough replicas are up for {ex.Consistency}: {ex.RequiredReplicas:N0} needed, {ex.AliveReplicas:N0} up. Choose a lower read consistency."; }
             catch (UnauthorizedException) { notice.Text = "The CQL account cannot read the requested data."; }
             catch (QueryValidationException ex) { notice.Text = ex.Message; }
             catch (DriverException) { notice.Text = "The CQL server could not complete the read."; }
@@ -280,6 +304,67 @@ public sealed partial class MainWindow
             notice.Text = $"Traced: {read.Events.Count:N0} steps in {Figures.Micros(read.DurationMicros)}";
         });
         traceQuery.Click += async (_, _) => await ReadTrace();
+        Task ReadCluster() => Work("Reading the cluster's nodes…", async token =>
+        {
+            if (cqlSession is not { } current) return;
+            var reading = await current.Topology(token);
+            token.ThrowIfCancellationRequested();
+            cluster.Show(CqlCluster.Report(reading));
+            var disagreeing = CqlCluster.Schema(reading.Nodes).Disagreeing.Count;
+            notice.Text = $"{reading.Nodes.Count:N0} nodes · " + (disagreeing > 0 ? $"{disagreeing:N0} disagree about the schema" : "schema agreed") +
+                (reading.Tablets.Count > 0 ? $" · {reading.Tablets.Count:N0} tables with tablets" : "");
+        });
+        cluster.Open.Click += async (_, _) => await ReadCluster();
+        cluster.RefreshRequested += async () => await ReadCluster();
+        Task ReadHotSpots() => Work("Reading large partitions, rows and cells…", async token =>
+        {
+            if (cqlSession is not { } current) return;
+            var spots = await current.HotSpots(token);
+            token.ThrowIfCancellationRequested();
+            hotSpots.Show(CqlCluster.HotSpots(spots));
+            notice.Text = spots.Engine == "ScyllaDB" ? $"{spots.Items.Count:N0} large partitions, rows and cells recorded in {spots.Keyspace}" : "Hot spot tables are ScyllaDB's";
+        });
+        hotSpots.Open.Click += async (_, _) => await ReadHotSpots();
+        hotSpots.RefreshRequested += async () => await ReadHotSpots();
+        Task ReadHealth() => Work("Reading node health…", async token =>
+        {
+            if (cqlSession is not { } current) return;
+            var reading = await current.Health(token);
+            token.ThrowIfCancellationRequested();
+            health.Show(CqlCluster.NodeHealth(reading));
+            notice.Text = reading.Pools is { } pools
+                ? $"{pools.Rows.Count:N0} thread pools · {pools.Rows.Cast<DataRow>().Count(r => r["pending_tasks"] is string p && p != "0"):N0} with pending tasks"
+                : "Node health read";
+        });
+        health.Open.Click += async (_, _) => await ReadHealth();
+        health.RefreshRequested += async () => await ReadHealth();
+        Task ReadOptions() => Work("Reading table options…", async token =>
+        {
+            if (cqlSession is not { } current || tables.SelectedItem is not CqlWorkspace.Table table) return;
+            var reading = await current.Options(table, token);
+            token.ThrowIfCancellationRequested();
+            options.Show(CqlSchema.OptionsReport(reading));
+            notice.Text = $"{table.Name}: {reading.Values.Count:N0} options";
+        });
+        options.Open.Click += async (_, _) => await ReadOptions();
+        options.RefreshRequested += async () => await ReadOptions();
+        Task ReadObjects() => Work("Reading types, views and functions…", async token =>
+        {
+            if (cqlSession is not { } current) return;
+            var reading = await current.Objects(token);
+            token.ThrowIfCancellationRequested();
+            objects.Show(CqlSchema.ObjectsReport(reading));
+            notice.Text = $"{reading.Types.Count:N0} types · {reading.Views.Count:N0} materialized views · {reading.Functions.Count + reading.Aggregates.Count:N0} functions and aggregates";
+        });
+        objects.Open.Click += async (_, _) => await ReadObjects();
+        objects.RefreshRequested += async () => await ReadObjects();
+        consistency.SelectionChanged += (_, _) =>
+        {
+            var level = consistency.SelectedItem as string ?? "LOCAL_ONE";
+            if (cqlSession is { } current) current.ReadConsistency = level;
+            ToolTipService.SetToolTip(consistency, $"Read consistency: {CqlCells.Explain(level)} {CqlCells.VectorNote}");
+            notice.Text = $"Reads at {level}. {CqlCells.Explain(level)}" + (level == "LOCAL_ONE" ? "" : " Vector searches stay at LOCAL_ONE.");
+        };
         trace.RefreshRequested += async () => await ReadTrace();
         server.RefreshRequested += async () => await ReadServer();
         server.Activity.Inspect += InspectCell;
@@ -298,7 +383,7 @@ public sealed partial class MainWindow
         Task ConnectCql() => Work("Opening CQL connection…", async token =>
         {
             var full = endpoint.Password.Trim();
-            var nextSession = new CqlWorkspace(full);
+            var nextSession = new CqlWorkspace(full) { ReadConsistency = consistency.SelectedItem as string ?? "LOCAL_ONE" };
             var catalogue = await nextSession.Discover(token);
             token.ThrowIfCancellationRequested();
             cqlSession = nextSession;
@@ -312,6 +397,7 @@ public sealed partial class MainWindow
         {
             cqlSession = null;
             server.Hide();
+            foreach (var pane in panes) pane.Hide();
             endpoint.Password = "";
             tables.ItemsSource = null;
             editor.Text = "";
@@ -360,16 +446,48 @@ public sealed partial class MainWindow
             return Task.CompletedTask;
         });
         engineDisconnect[CqlRoute] = () => InvokeButton(disconnect);
-        inspectors[CqlRoute] = RowInspector(output, () => (tables.SelectedItem as CqlWorkspace.Table)?.Name ?? "Result", "Select a row to see each value here.");
+        // Write time and TTL (README, Cassandra cells): the selected row read again by its primary key.
+        var cellFacts = new StackPanel();
+        string? CellTable()
+        {
+            if (activeMode == CqlReadMode.Rows && tableAddress is { } shown) return shown.Name;
+            if (activeMode != CqlReadMode.Query || queryAddress is null || cqlSession is null) return null;
+            var (keyspace, name) = CqlModel.Target(queryAddress);
+            return name.Length > 0 && (keyspace.Length == 0 || keyspace == cqlSession.Keyspace) ? name : null;
+        }
+        void ClearCells() { cellFacts.Children.Clear(); UpdateControls(); }
+        output.SelectionChanged += ClearCells;
+        output.ViewChanged += ClearCells;
+        cellTimes.Click += async (_, _) => await Work("Reading write times and TTLs…", async token =>
+        {
+            if (cqlSession is not { } current || output.Selected is not { } row) return;
+            if (CellTable() is not { } table)
+            {
+                notice.Text = "Write times need rows read from one table of this keyspace: browse a table, or run a SELECT on one.";
+                return;
+            }
+            var (key, cells) = await current.CellTimes(table, c => row.Table.Columns.Contains(c) ? row[c] is string text ? text : "NULL" : null, token);
+            token.ThrowIfCancellationRequested();
+            var now = CqlCells.Now();
+            cellFacts.Children.Clear();
+            cellFacts.Children.Add(InspectorHeading("Write time and TTL", table, key));
+            for (int i = 0; i < cells.Count; i++) cellFacts.Children.Add(Fact(cells[i].Column, CqlCells.Describe(cells[i], now), last: i == cells.Count - 1));
+            notice.Text = $"{cells.Count(c => c.WriteTime is not null):N0} cells with a write time, {cells.Count(c => c.Ttl is not null):N0} with a TTL, read at {current.ReadConsistency}";
+        });
+        var rowInspector = new StackPanel { Spacing = 12 };
+        rowInspector.Children.Add(RowInspector(output, () => (tables.SelectedItem as CqlWorkspace.Table)?.Name ?? "Result", "Select a row to see each value here."));
+        rowInspector.Children.Add(cellTimes);
+        rowInspector.Children.Add(cellFacts);
+        inspectors[CqlRoute] = rowInspector;
 
         // ---- Page: connection strip, object header, view switch, query, result ----
         var strip = Surface(ScrollTools(Row(saved.Picker, endpoint, connect, disconnect, saved.Save, saved.Remove, saved.Badge)), 12);
         engineConnectionStrips[CqlRoute] = strip;
         var views = SegmentedButtons(0, rows, columns, indexes);
-        var modeRow = CommandRow([views], [model.Open, search.Open, chartToggle, previous, next, copyCsv, export]);
-        var queryCard = Surface(Stack(editor.Editor, CommandRow([run, traceQuery, server.Open, cancel], [editor.Library])), 14);
+        var modeRow = CommandRow([views], [model.Open, options.Open, objects.Open, search.Open, chartToggle, previous, next, copyCsv, export]);
+        var queryCard = Surface(Stack(editor.Editor, CommandRow([run, traceQuery, consistency, server.Open, cluster.Open, hotSpots.Open, health.Open, cancel], [editor.Library])), 14);
         heading.Visibility = details.Visibility = Visibility.Collapsed;
-        var layout = EnginePage(strip, header.Root, modeRow, queryCard, notice, search.Over());
+        var layout = EnginePage(strip, header.Root, modeRow, queryCard, notice, objects.Over());
         UpdateControls();
         return layout;
     }

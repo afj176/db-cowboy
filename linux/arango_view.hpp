@@ -35,7 +35,7 @@ class ArangoView : public EnginePage {
     bool changing = false;
     unsigned page = 0;
     // AQL view (README, ArangoDB): editor, bind parameters, and the last result or plan.
-    GtkWidget *views{}, *aqlPanel{}, *aqlEditor{}, *aqlParameters{}, *runAqlButton{}, *explainAqlButton{};
+    GtkWidget *views{}, *aqlPanel{}, *aqlEditor{}, *aqlParameters{}, *runAqlButton{}, *explainAqlButton{}, *profileAqlButton{};
     std::unique_ptr<EngineQueryLibrary> queries;
     GtkWidget *aqlSummary{}, *aqlRows{}, *aqlJson{}, *aqlCopy{}, *resultSplit{}, *planScroll{}, *planList{};
     bool aqlMode = false;
@@ -99,7 +99,7 @@ class ArangoView : public EnginePage {
         gtk_widget_set_visible(heading, !aqlMode);
         gtk_widget_set_visible(aqlPanel, aqlMode);
         const bool written = aqlText().find_first_not_of(" \t\r\n") != std::string::npos;
-        for (auto item : {runAqlButton, explainAqlButton}) gtk_widget_set_sensitive(item, idle && live && written);
+        for (auto item : {runAqlButton, explainAqlButton, profileAqlButton}) gtk_widget_set_sensitive(item, idle && live && written);
         for (auto item : {aqlEditor, aqlParameters}) gtk_widget_set_sensitive(item, idle && live);
         if (queries) queries->setSensitive(idle && live);
         gtk_widget_set_sensitive(aqlCopy, idle && selected(aqlRows) >= 0);
@@ -159,6 +159,34 @@ class ArangoView : public EnginePage {
         gtk_box_append(GTK_BOX(planList), PlanSteps::widget(steps, facts, "items"));
         gtk_widget_set_visible(resultSplit, false);
         gtk_widget_set_visible(planScroll, true);
+    }
+
+    // Profile (README, ArangoDB queries): the query runs read-only with profiling, and the plan shows each step's own
+    // time, rows out against the estimate, and calls.
+    void profileAql() {
+        if (!session) return;
+        const auto query = aqlText(), parameters = text(aqlParameters);
+        auto profile = std::make_shared<ArangoQueries::Profile>();
+        work("Profiling the AQL query…", [profile, current = session, query, parameters](GCancellable* cancel) {
+            *profile = current->profileAql(query, parameters, cancel);
+        }, [this, profile] {
+            while (auto child = gtk_widget_get_first_child(planList)) gtk_box_remove(GTK_BOX(planList), child);
+            std::vector<PlanStep> steps;
+            const ArangoQueries::ProfiledStep* slowest = nullptr;
+            for (const auto& step : profile->steps) {
+                steps.push_back({step.depth, step.label, step.detail, step.calls == 0 ? std::nullopt : std::optional<double>(static_cast<double>(step.items)),
+                    step.cost, step.fullScan, ArangoQueries::stepNote(step)});
+                if (!slowest || step.seconds > slowest->seconds) slowest = &step;
+            }
+            gtk_box_append(GTK_BOX(planList), PlanSteps::widget(steps, ArangoQueries::summary(*profile), "out"));
+            gtk_widget_set_visible(resultSplit, false);
+            gtk_widget_set_visible(planScroll, true);
+            std::string label = slowest ? slowest->label : "";
+            for (auto& ch : label) ch = static_cast<char>(g_ascii_tolower(ch));
+            set(aqlSummary, "Profiled in " + Figures::format("%.2f", profile->seconds * 1000) + " ms · " + std::to_string(profile->rows) + " rows" +
+                (profile->more ? " and more" : "") + (slowest && slowest->seconds > 0 ? " · most time in " + label + " (" + Figures::format("%.0f", slowest->share * 100) + "%)" : ""));
+            set(notice, "Profile ready.");
+        });
     }
 
     void runAql(bool explain) {
@@ -664,6 +692,8 @@ public:
         gtk_editable_set_text(GTK_EDITABLE(aqlParameters), "");
         if (!click(explainAqlButton) || !gtk_widget_get_visible(planScroll) ||
             !g_str_has_suffix(gtk_label_get_text(GTK_LABEL(aqlSummary)), "includes a full collection scan")) return false;
+        if (!click(profileAqlButton) || !gtk_widget_get_visible(planScroll) ||
+            !g_str_has_prefix(gtk_label_get_text(GTK_LABEL(aqlSummary)), "Profiled in ")) return false;
         g_signal_emit_by_name(gtk_widget_get_first_child(views), "clicked");
         if (aqlMode || !gtk_widget_get_visible(documentPanel)) return false;
         g_signal_emit_by_name(disconnect, "clicked");
@@ -796,6 +826,26 @@ public:
                     return ArangoSearch::report(reading, nullptr, "");
                 });
         }), this);
+        // Collections: every index, the collection figures and schema rules (README, ArangoDB collections).
+        auto collectionsButton = gtk_button_new_with_label("Collection details");
+        gtk_widget_add_css_class(collectionsButton, "flat");
+        gtk_widget_set_tooltip_text(collectionsButton, "Indexes of every type with their options and memory, document counts and sizes, and JSON Schema rules");
+        gtk_box_append(GTK_BOX(explorer), collectionsButton);
+        g_signal_connect_swapped(collectionsButton, "clicked", G_CALLBACK(+[](ArangoView* view) {
+            if (!view->session) return;
+            InsightWindow::open(GTK_WINDOW(view->window), "ArangoDB collections", "Indexes, figures and schema rules",
+                [current = view->session](GCancellable* cancel) { return ArangoCollections::report(current->collectionDetails(cancel)); });
+        }), this);
+        // Queries: running and slow AQL queries and the tracking settings (README, ArangoDB queries). Read only.
+        auto queriesButton = gtk_button_new_with_label("Queries");
+        gtk_widget_add_css_class(queriesButton, "flat");
+        gtk_widget_set_tooltip_text(queriesButton, "AQL queries running now and recent slow ones with their bind variables, and the query tracking settings");
+        gtk_box_append(GTK_BOX(explorer), queriesButton);
+        g_signal_connect_swapped(queriesButton, "clicked", G_CALLBACK(+[](ArangoView* view) {
+            if (!view->session) return;
+            InsightWindow::open(GTK_WINDOW(view->window), "ArangoDB queries", "Running and slow AQL queries",
+                [current = view->session](GCancellable* cancel) { return ArangoQueries::report(current->queries(cancel)); });
+        }), this);
         gtk_box_append(GTK_BOX(explorer), capsLabel("Graphs"));
         graphs = gtk_list_box_new();
         gtk_widget_add_css_class(graphs, "object-list");
@@ -925,6 +975,8 @@ public:
         runAqlButton = button(aqlTools, "Run", G_CALLBACK(+[](ArangoView* view) { view->runAql(false); }));
         gtk_widget_add_css_class(runAqlButton, "suggested-action");
         explainAqlButton = button(aqlTools, "Explain", G_CALLBACK(+[](ArangoView* view) { view->runAql(true); }));
+        profileAqlButton = button(aqlTools, "Profile", G_CALLBACK(+[](ArangoView* view) { view->profileAql(); }));
+        gtk_widget_set_tooltip_text(profileAqlButton, "Run the query with profiling and show each plan step's own time and row counts");
         queries = std::make_unique<EngineQueryLibrary>(connectionLibrary(), "arango", aqlEditor, QueryLanguage::aql,
             [this] { if (gtk_widget_is_sensitive(runAqlButton)) runAql(false); }, aqlParameters);
         queries->report = [this](const std::string& message) { set(notice, message); };

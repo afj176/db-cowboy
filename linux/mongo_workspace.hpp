@@ -205,6 +205,9 @@ public:
     }
 
     const std::string& name() const { return databaseName; }
+    // The driver handles, for the reads in mongo_extras.hpp (change streams, time series, GridFS, index health).
+    mongoc_client_t* clientHandle() const { return client.get(); }
+    mongoc_database_t* databaseHandle() const { return database.get(); }
 
     // Saved connections (README, Saved connections). mongodb+srv:// and multi-host seed lists are outside GUri's
     // grammar, so the user information is cut textually and checked against the MongoDB driver's own parser.

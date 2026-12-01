@@ -6,11 +6,16 @@
 #include "sqlite_space.hpp"
 #include "sqlite_capabilities.hpp"
 #include "sqlite_search.hpp"
+#include "sqlite_json.hpp"
+#include "sqlite_rtree.hpp"
+#include "sqlite_traits.hpp"
+#include "sqlite_triggers.hpp"
 
 #include <gio/gio.h>
 #include <sqlite3.h>
 
 #include <filesystem>
+#include <set>
 #include <sys/stat.h>
 
 class SqliteWorkspace {
@@ -329,6 +334,258 @@ public:
         }
         search.milliseconds = SearchHits::since(started);
         return search;
+    }
+
+private:
+    struct TableKind { std::string name, type; long long columns = -1; bool withoutRowid = false, strict = false; };
+
+    static std::map<std::string, std::string> tableSql(const Connection& connection) {
+        std::map<std::string, std::string> sql;
+        for (const auto& row : connection.rows(connection.prepare(
+                "SELECT name, coalesce(sql, '') FROM main.sqlite_schema WHERE type = 'table' AND substr(name, 1, 7) <> 'sqlite_'"),
+                100000, std::numeric_limits<int>::max()).rows) sql[row[0]] = row[1];
+        return sql;
+    }
+
+    // The file's tables as PRAGMA table_list names them (table, virtual or shadow), or from sqlite_schema before SQLite 3.37.
+    static std::pair<std::vector<TableKind>, bool> tableKinds(const Connection& connection, const std::map<std::string, std::string>& sqlOf) {
+        std::vector<TableKind> tables;
+        sqlite3_stmt* raw = nullptr;
+        if (sqlite3_prepare_v2(connection.db.get(), "PRAGMA main.table_list", -1, &raw, nullptr) == SQLITE_OK && raw) {
+            Statement statement(raw, sqlite3_finalize);
+            const auto list = connection.rows(statement, 100000, std::numeric_limits<int>::max());
+            for (const auto& row : list.rows) {
+                if (row[1].starts_with("sqlite_") || row[2] == "view") continue;
+                tables.push_back({row[1], row[2], std::atoll(row[3].c_str()), row[4] != "0", row[5] != "0"});
+            }
+            std::ranges::sort(tables, [](const auto& a, const auto& b) { return g_ascii_strcasecmp(a.name.c_str(), b.name.c_str()) < 0; });
+            return {tables, true};
+        }
+        sqlite3_finalize(raw);
+        for (const auto& [name, sql] : sqlOf) {
+            const auto [strict, withoutRowid] = SqliteTraits::options(sql);
+            tables.push_back({name, g_ascii_strncasecmp(sql.c_str(), "CREATE VIRTUAL", 14) == 0 ? "virtual" : "table", -1, withoutRowid, strict});
+        }
+        std::ranges::sort(tables, [](const auto& a, const auto& b) { return g_ascii_strcasecmp(a.name.c_str(), b.name.c_str()) < 0; });
+        return {tables, false};
+    }
+
+    static std::string columnText(sqlite3_stmt* statement, int column) {
+        const auto value = reinterpret_cast<const char*>(sqlite3_column_text(statement, column));
+        return value ? std::string(value, static_cast<size_t>(sqlite3_column_bytes(statement, column))) : std::string();
+    }
+
+public:
+    // The file's JSON columns, found with json_valid over a sample of each table, and when a column is given, the value
+    // at `position` among its JSON values as json_tree nodes (README, SQLite JSON).
+    SqliteJson::Reading json(const std::string& table, const std::string& column, long long position, GCancellable* cancel) const {
+        Connection connection(*this, cancel);
+        connection.deadline = g_get_monotonic_time() + 60 * G_TIME_SPAN_SECOND;
+        SqliteJson::Reading reading;
+        reading.version = sqlite3_libversion();
+        sqlite3_stmt* probe = nullptr;
+        const auto probed = sqlite3_prepare_v2(connection.db.get(), "SELECT json_valid('[]')", -1, &probe, nullptr);
+        sqlite3_finalize(probe);
+        if (probed != SQLITE_OK) {
+            if (std::string_view(sqlite3_errmsg(connection.db.get())).find("no such function") == std::string_view::npos) connection.check(probed);
+            reading.available = false;
+            return reading;
+        }
+        for (const auto& kind : tableKinds(connection, tableSql(connection)).first) {
+            if (kind.type != "table" || reading.columns.size() >= 400) continue;
+            const auto info = connection.rows(connection.prepare("PRAGMA main.table_xinfo(" + identifier(kind.name) + ")"), 2000, std::numeric_limits<int>::max());
+            for (const auto& row : info.rows) {
+                if (row[6] == "1") continue;
+                if (cancel && g_cancellable_is_cancelled(cancel)) throw std::runtime_error("SQLite read canceled.");
+                const auto counts = connection.rows(connection.prepare(SqliteJson::sampleQuery(identifier(kind.name), identifier(row[1]))), 1);
+                reading.columns.push_back({kind.name, row[1], row[2], std::atoll(counts.rows.at(0)[0].c_str()),
+                    std::atoll(counts.rows.at(0)[1].c_str()), std::atoll(counts.rows.at(0)[2].c_str())});
+            }
+        }
+        if (table.empty() || column.empty()) return reading;
+        const auto known = std::ranges::find_if(reading.columns, [&](const auto& c) { return c.table == table && c.name == column; });
+        reading.chosen = known != reading.columns.end() ? *known : SqliteJson::Column{table, column, "", 0, 0, 0};
+        reading.position = std::max(0LL, position);
+        auto values = connection.prepare("SELECT v FROM (SELECT " + identifier(column) + " AS v FROM main." + identifier(table) +
+            ") WHERE typeof(v) = 'text' AND json_valid(v) LIMIT 2 OFFSET ?1");
+        sqlite3_bind_int64(values.get(), 1, reading.position);
+        std::optional<std::string> value;
+        int status = sqlite3_step(values.get());
+        if (status == SQLITE_ROW) {
+            value = columnText(values.get(), 0);
+            status = sqlite3_step(values.get());
+            reading.moreValues = status == SQLITE_ROW;
+        }
+        if (status != SQLITE_ROW && status != SQLITE_DONE) connection.check(status);
+        if (!value) return reading;
+        reading.valueBytes = static_cast<long long>(value->size());
+        auto tree = connection.prepare("SELECT id, coalesce(parent, -1), coalesce(key, ''), type, coalesce(atom, ''), fullkey FROM json_tree(?1) ORDER BY id LIMIT " +
+            std::to_string(SqliteJson::nodeLimit + 1));
+        sqlite3_bind_text(tree.get(), 1, value->c_str(), static_cast<int>(value->size()), SQLITE_TRANSIENT);
+        while ((status = sqlite3_step(tree.get())) == SQLITE_ROW) {
+            if (reading.nodes.size() == SqliteJson::nodeLimit) { reading.truncated = true; break; }
+            reading.nodes.push_back({sqlite3_column_int64(tree.get(), 0), sqlite3_column_int64(tree.get(), 1), columnText(tree.get(), 2),
+                columnText(tree.get(), 3), columnText(tree.get(), 4), columnText(tree.get(), 5)});
+        }
+        if (status != SQLITE_ROW && status != SQLITE_DONE) connection.check(status);
+        return reading;
+    }
+
+    // The file's R*Tree tables from their definitions, and when this build has R*Tree, the entries of one table (README,
+    // SQLite R*Tree). x and y are the dimensions to draw.
+    SqliteRtree::Reading rtree(const std::string& table, int x, int y, GCancellable* cancel) const {
+        Connection connection(*this, cancel);
+        connection.deadline = g_get_monotonic_time() + 60 * G_TIME_SPAN_SECOND;
+        SqliteRtree::Reading reading;
+        for (const auto& row : connection.rows(connection.prepare("PRAGMA compile_options"), 1000).rows)
+            if (row[0] == "ENABLE_RTREE") reading.compiled = true;
+        for (const auto& row : connection.rows(connection.prepare(
+                "SELECT name, sql FROM main.sqlite_schema WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%' ORDER BY name"), 10000,
+                std::numeric_limits<int>::max()).rows) {
+            const auto module = SqliteCapabilities::moduleOf(row[1]);
+            if (module == "rtree" || module == "rtree_i32") reading.tables.push_back(SqliteRtree::parse(row[0], module, row[1]));
+        }
+        for (auto& t : reading.tables) {
+            if (!reading.compiled) break;
+            if (!t.problem.empty()) continue;
+            try {
+                t.rows = std::atoll(connection.rows(connection.prepare("SELECT count(*) FROM main." + identifier(t.name)), 1).rows.at(0).at(0).c_str());
+            } catch (const std::runtime_error& error) {
+                if (cancel && g_cancellable_is_cancelled(cancel)) throw;
+                if (std::string_view(error.what()).find("no such module") != std::string_view::npos) reading.compiled = false;
+                else t.problem = error.what();
+            }
+        }
+        const auto match = std::ranges::find(reading.tables, table, &SqliteRtree::Table::name);
+        if (match != reading.tables.end()) reading.chosen = *match;
+        else if (!reading.tables.empty()) reading.chosen = reading.tables.front();
+        if (!reading.chosen || !reading.chosen->problem.empty() || !reading.compiled) return reading;
+        const auto& chosen = *reading.chosen;
+        const int dimensions = static_cast<int>(chosen.dimensions.size());
+        reading.x = std::clamp(x, 0, dimensions - 1);
+        if (dimensions < 2) reading.y = 0;
+        else {
+            const int picked = std::clamp(y, 0, dimensions - 1);
+            reading.y = picked != reading.x ? picked : (reading.x + 1) % dimensions;
+        }
+        std::string columns = identifier(chosen.id);
+        for (const auto& [lo, hi] : chosen.dimensions) columns += ", " + identifier(lo) + ", " + identifier(hi);
+        auto statement = connection.prepare("SELECT " + columns + " FROM main." + identifier(chosen.name) + " ORDER BY 1 LIMIT " +
+            std::to_string(SqliteRtree::entryLimit + 1));
+        int status;
+        while ((status = sqlite3_step(statement.get())) == SQLITE_ROW) {
+            if (reading.entries.size() == SqliteRtree::entryLimit) { reading.truncated = true; break; }
+            SqliteRtree::Entry entry{sqlite3_column_int64(statement.get(), 0), {}, {}};
+            for (int d = 0; d < dimensions; ++d) {
+                entry.min.push_back(sqlite3_column_double(statement.get(), 1 + 2 * d));
+                entry.max.push_back(sqlite3_column_double(statement.get(), 2 + 2 * d));
+            }
+            reading.entries.push_back(std::move(entry));
+        }
+        if (status != SQLITE_ROW && status != SQLITE_DONE) connection.check(status);
+        return reading;
+    }
+
+    // Each table's traits (STRICT, WITHOUT ROWID, generated columns, AUTOINCREMENT) and each index's sqlite_stat1
+    // statistics when ANALYZE has run (README, SQLite table traits).
+    SqliteTraits::Reading traits(GCancellable* cancel) const {
+        Connection connection(*this, cancel);
+        connection.deadline = g_get_monotonic_time() + 60 * G_TIME_SPAN_SECOND;
+        SqliteTraits::Reading reading;
+        const auto sqlOf = tableSql(connection);
+        const auto [tables, tableList] = tableKinds(connection, sqlOf);
+        reading.tableList = tableList;
+        std::set<std::string> internals;
+        for (const auto& row : connection.rows(connection.prepare(
+                "SELECT name FROM main.sqlite_schema WHERE type = 'table' AND substr(name, 1, 7) = 'sqlite_'"), 1000).rows) internals.insert(row[0]);
+        std::map<std::string, long long> sequences;
+        if (internals.contains("sqlite_sequence")) {
+            const auto list = connection.rows(connection.prepare("SELECT name, seq FROM main.sqlite_sequence"), 100000, std::numeric_limits<int>::max());
+            for (size_t i = 0; i < list.rows.size(); ++i) if (!list.isNull(i, 0)) sequences[list.rows[i][0]] = std::atoll(list.rows[i][1].c_str());
+        }
+        for (const auto& kind : tables) {
+            if (cancel && g_cancellable_is_cancelled(cancel)) throw std::runtime_error("SQLite read canceled.");
+            SqliteTraits::TableTraits traits{kind.name, kind.type, kind.strict, kind.withoutRowid, {}, {}, false, std::nullopt, kind.columns};
+            if (kind.type != "virtual") {
+                traits.columns = 0;
+                for (const auto& row : connection.rows(connection.prepare("PRAGMA main.table_xinfo(" + identifier(kind.name) + ")"), 4000,
+                        std::numeric_limits<int>::max()).rows) {
+                    if (row[6] == "1") continue;
+                    ++traits.columns;
+                    if (row[6] == "2") traits.virtualColumns.push_back(row[1]);
+                    if (row[6] == "3") traits.storedColumns.push_back(row[1]);
+                }
+            }
+            const auto sql = sqlOf.contains(kind.name) ? sqlOf.at(kind.name) : std::string();
+            traits.autoincrement = kind.type == "table" && (SqliteTraits::declaresAutoincrement(sql) || sequences.contains(kind.name));
+            if (sequences.contains(kind.name)) traits.sequence = sequences.at(kind.name);
+            reading.tables.push_back(std::move(traits));
+        }
+        reading.analyzed = internals.contains("sqlite_stat1");
+        std::map<std::string, std::string> stats;
+        if (reading.analyzed)
+            for (const auto& row : connection.rows(connection.prepare("SELECT idx, stat FROM main.sqlite_stat1 WHERE idx IS NOT NULL AND stat IS NOT NULL"),
+                    100000, std::numeric_limits<int>::max()).rows) stats[row[0]] = row[1];
+        const auto indexes = connection.rows(connection.prepare("SELECT name, tbl_name FROM main.sqlite_schema WHERE type = 'index' ORDER BY tbl_name, name"),
+            100000, std::numeric_limits<int>::max());
+        for (const auto& index : indexes.rows) {
+            std::string columns;
+            const auto terms = connection.rows(connection.prepare("PRAGMA main.index_info(" + identifier(index[0]) + ")"), 2000, std::numeric_limits<int>::max());
+            for (size_t i = 0; i < terms.rows.size(); ++i) columns += (columns.empty() ? "" : ", ") + (terms.isNull(i, 2) ? std::string("(expression)") : terms.rows[i][2]);
+            if (const auto stat = stats.find(index[0]); stat != stats.end()) {
+                auto [count, perValue] = SqliteTraits::parseStat(stat->second);
+                reading.indexes.push_back({index[1], index[0], columns, count, std::move(perValue)});
+            } else reading.unanalyzed.push_back({index[1], index[0], columns});
+        }
+        return reading;
+    }
+
+    // Every trigger and view with its definition, and the tables each view reads: SQLite reports each table it would read
+    // to the authorizer while preparing SELECT * from the view, which is never run (README, SQLite triggers and views).
+    SqliteTriggers::Reading triggersAndViews(GCancellable* cancel) const {
+        Connection connection(*this, cancel);
+        SqliteTriggers::Reading reading;
+        const auto objects = connection.rows(connection.prepare(
+            "SELECT type, name, tbl_name, coalesce(sql, '') FROM main.sqlite_schema WHERE type IN ('trigger', 'view', 'table') ORDER BY name COLLATE NOCASE, name"),
+            100000, std::numeric_limits<int>::max());
+        std::set<std::string> viewNames;
+        for (const auto& row : objects.rows) {
+            if (row[0] == "table" && !row[1].starts_with("sqlite_")) reading.tables.push_back(row[1]);
+            if (row[0] == "view") { std::string lower = row[1]; for (auto& ch : lower) ch = static_cast<char>(g_ascii_tolower(ch)); viewNames.insert(lower); }
+            if (row[0] == "trigger") reading.triggers.push_back(SqliteTriggers::parseTrigger(row[1], row[2], row[3]));
+        }
+        auto isView = [&](std::string name) { for (auto& ch : name) ch = static_cast<char>(g_ascii_tolower(ch)); return viewNames.contains(name); };
+        std::vector<std::pair<std::string, std::string>> log;
+        connection.check(sqlite3_set_authorizer(connection.db.get(), +[](void* state, int action, const char* first, const char* function,
+                const char*, const char* origin) -> int {
+            if (action == SQLITE_READ)
+                static_cast<std::vector<std::pair<std::string, std::string>>*>(state)->emplace_back(first ? first : "", origin ? origin : "");
+            if (action == SQLITE_SELECT || action == SQLITE_READ || action == SQLITE_RECURSIVE ||
+                (action == SQLITE_FUNCTION && (!function || g_ascii_strcasecmp(function, "load_extension") != 0))) return SQLITE_OK;
+            return SQLITE_DENY;
+        }, &log));
+        for (const auto& row : objects.rows) {
+            if (row[0] != "view") continue;
+            if (cancel && g_cancellable_is_cancelled(cancel)) throw std::runtime_error("SQLite read canceled.");
+            log.clear();
+            SqliteTriggers::View view{row[1], row[3], SqliteTriggers::viewSelect(row[3]), {}, {}, ""};
+            sqlite3_stmt* raw = nullptr;
+            const auto sql = "SELECT * FROM main." + identifier(row[1]);
+            if (sqlite3_prepare_v2(connection.db.get(), sql.c_str(), -1, &raw, nullptr) != SQLITE_OK) view.problem = sqlite3_errmsg(connection.db.get());
+            sqlite3_finalize(raw);
+            std::set<std::string> seenReads, seenThrough;
+            auto lower = [](std::string text) { for (auto& ch : text) ch = static_cast<char>(g_ascii_tolower(ch)); return text; };
+            for (const auto& [read, origin] : log)
+                if (!read.empty() && !isView(read) && seenReads.insert(lower(read)).second) view.reads.push_back(read);
+            std::vector<std::string> candidates;
+            for (const auto& [read, origin] : log) candidates.push_back(origin);
+            for (const auto& [read, origin] : log) if (isView(read)) candidates.push_back(read);
+            for (const auto& name : candidates)
+                if (!name.empty() && lower(name) != lower(view.name) && seenThrough.insert(lower(name)).second) view.through.push_back(name);
+            reading.views.push_back(std::move(view));
+        }
+        sqlite3_set_authorizer(connection.db.get(), nullptr, nullptr);
+        return reading;
     }
 
     Overview discover(GCancellable* cancel) const {

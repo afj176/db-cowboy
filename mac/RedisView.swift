@@ -339,6 +339,8 @@ struct RedisView: View {
                                   scan(session, move: .first)
                                   return true
                               })
+                // Live server, slow log and latency, streams, Pub/Sub, console and cluster (README, Redis).
+                RedisExtraButtons(session: session)
                 EngineReadOnlyPill(engine: .redis)
             }
             if let selection, keys.values.indices.contains(selection) {
@@ -353,6 +355,11 @@ struct RedisView: View {
                 } tools: {
                     Button("Copy key") { copyKey(keys.values[selection]) }
                     Button("Refresh key") { inspect(session, move: .first) }
+                    // Key shape: a sorted set's scores, a geo set's positions, a HyperLogLog's estimate or a bitmap's bits.
+                    InsightButton(label: "Shape", systemImage: "chart.bar.xaxis",
+                                  help: "A sorted set's score histogram, a geo set's positions, a HyperLogLog's estimate or a bitmap's set bits",
+                                  title: "Show the shape of this key", subtitle: "Key shape",
+                                  load: { [session, key = keys.values[selection]] in RedisTypes.report(try await session.shape(key)) })
                 }
                 VStack(alignment: .leading, spacing: 10) {
                     if let detail {

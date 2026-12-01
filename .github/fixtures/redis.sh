@@ -63,3 +63,39 @@ if client COMMAND INFO VADD | grep -qi 'vadd'; then
   client -n 3 VADD vectors:cargo VALUES 3 0 1 0 east >/dev/null
   client -n 3 VADD vectors:cargo VALUES 3 0.7071 0.7071 0 northeast >/dev/null
 fi
+
+# The slow log and latency, streams, Pub/Sub, console and cluster views read with admin and connection commands
+# outside @read; the reader may run these reads only. allchannels lets it subscribe (it may not publish).
+client ACL SETUSER cowboy_reader '+slowlog|get' '+slowlog|len' '+latency|latest' '+latency|history' '+latency|doctor' \
+  '+command|list' '+command|info' '+command|docs' '+command|count' \
+  '+pubsub|channels' '+pubsub|numsub' '+pubsub|numpat' '+pubsub|shardchannels' '+subscribe' '+psubscribe' '+unsubscribe' '+punsubscribe' \
+  '+cluster|info' '+cluster|shards' '+cluster|nodes' '+cluster|myid' '+cluster|keyslot' '+cluster|countkeysinslot' allchannels >/dev/null
+# A publisher the checks use to send Pub/Sub messages to the reader's live view; it may only publish to cowboy:*.
+client ACL SETUSER cowboy_publisher reset on '>cowboy-redis-fixture-publisher' resetchannels '&cowboy:*' '+publish' '+ping' >/dev/null
+# Latency events and slow log entries: two busy scripts (40 and 30 million loop turns, roughly 50 to 100 ms and 40 to
+# 75 ms), a second apart, over a 20 ms threshold. TIME is frozen inside a script, so the loops count turns instead.
+client CONFIG SET latency-monitor-threshold 20 >/dev/null
+client EVAL "for i = 1, 40000000 do local x = i * 2 end return 1" 0 >/dev/null
+sleep 1.1
+client EVAL "for i = 1, 30000000 do local x = i * 2 end return 2" 0 >/dev/null
+# A stream with two consumer groups: shippers has read three entries (alice holds two unacknowledged, bob acknowledged
+# his one), audit has read nothing, so its lag is all five.
+client -n 3 XADD stream:orders 1-1 item crate-1 >/dev/null
+client -n 3 XADD stream:orders 1-2 item crate-2 >/dev/null
+client -n 3 XADD stream:orders 1-3 item crate-3 >/dev/null
+client -n 3 XADD stream:orders 1-4 item crate-4 >/dev/null
+client -n 3 XADD stream:orders 1-5 item crate-5 >/dev/null
+client -n 3 XGROUP CREATE stream:orders shippers 0 >/dev/null
+client -n 3 XGROUP CREATE stream:orders audit 0 >/dev/null
+client -n 3 XREADGROUP GROUP shippers alice COUNT 2 STREAMS stream:orders '>' >/dev/null
+client -n 3 XREADGROUP GROUP shippers bob COUNT 1 STREAMS stream:orders '>' >/dev/null
+client -n 3 XACK stream:orders shippers 1-3 >/dev/null
+# Key shapes: a sorted set of 40 scores, a geo set of three depots, a HyperLogLog and a bitmap.
+index=1
+while [ "$index" -le 40 ]; do
+  echo "ZADD shape:scores $((index * index % 97)) member-$index"
+  index=$((index + 1))
+done | client -n 3 --pipe >/dev/null
+client -n 3 GEOADD shape:depots -111.891 40.7608 'Salt Lake City' -116.2023 43.615 Boise -122.6765 45.5231 Portland >/dev/null
+client -n 3 PFADD shape:visitors ada bo cy dee >/dev/null
+for bit in 1 3 4 10; do client -n 3 SETBIT shape:active "$bit" 1 >/dev/null; done
