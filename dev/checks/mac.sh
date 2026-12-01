@@ -10,7 +10,12 @@ case "${1:?mode}" in
     build)
         shift
         for engine in "$@"; do
-            CQL_DRIVER_BUILD=/linux-build bash /src/mac/tests/foundation/build.sh "$engine" /out
+            # The harnesses compile with a 2 s type-check limit per expression, which a busy host can push an
+            # expression over; a second failure is a real one.
+            CQL_DRIVER_BUILD=/linux-build bash /src/mac/tests/foundation/build.sh "$engine" /out || {
+                echo "The $engine harness did not compile; trying once more in case the host was busy."
+                CQL_DRIVER_BUILD=/linux-build bash /src/mac/tests/foundation/build.sh "$engine" /out
+            }
         done ;;
     run)
         engine=$2

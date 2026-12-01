@@ -6,7 +6,7 @@
 #   build.sh <engine> <output directory>
 #
 # The CQL harness links the Cassandra driver the Linux build compiles; set CQL_DRIVER_BUILD to that build's
-# directory (it holds _deps/cql_driver-src/include and _deps/cql_driver-build/libcassandra_static.a).
+# directory (it holds libcassandra_static.a and _deps/cql_driver-src/include).
 # A harness is rebuilt only when its sources or flags change.
 set -euo pipefail
 
@@ -26,6 +26,8 @@ case "$engine" in
         # The app's --check without the keychain fixture (ProfilePasswords needs Security.framework).
         flags+=(-I "$mac/CLibPQ" $(cflags libpq))
         files+=("$here/postgres/stub.swift")
+        # Bundle.main is the executable's folder here; the app bundle keeps the guide in Contents/Resources.
+        cp "$mac/Resources/postgresql-extensions.json" "$out/postgresql-extensions.json"
         add Database SshTunnel WorkspaceStore ResultChartModel ResultChartSVG SQLLanguage PlanSteps ServerOverview \
             EngineCompletion CellJSONPreview CommandSearch ExtensionGuide VectorLens PostgresPlan ExtensionInsight Figures \
             AqlLanguage EngineConnectionModel SqliteRecent ;;
@@ -49,7 +51,7 @@ case "$engine" in
     cql)
         driver=${CQL_DRIVER_BUILD:?Set CQL_DRIVER_BUILD to the Linux build directory}
         mkdir -p "$out/cql-lib"
-        cp "$driver/_deps/cql_driver-build/libcassandra_static.a" "$out/cql-lib/libcassandra.a"
+        cp "$driver/libcassandra_static.a" "$out/cql-lib/libcassandra.a"
         flags+=(-I "$mac/CCql" -Xcc -I"$driver/_deps/cql_driver-src/include" -L "$out/cql-lib"
                 -lcassandra -luv -lssl -lcrypto -lz -lstdc++)
         add Figures CqlModel CqlSearch SearchHits ServerOverview CqlWorkspace CqlCluster CqlSchema CqlCells ;;
