@@ -5,7 +5,7 @@ using MySqlConnector;
 
 namespace DbCowboy;
 
-internal sealed class MySqlWorkspace
+internal sealed partial class MySqlWorkspace
 {
     const int pageSize = 100;
     const int resultLimit = 2_000;

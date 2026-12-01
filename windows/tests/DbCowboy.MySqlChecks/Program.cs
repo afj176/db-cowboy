@@ -44,6 +44,39 @@ foreach (var (full, saved, secret) in new[]
         $"A saved MySQL address must drop only the password: {address}");
 }
 
+// Extras (README, MySQL and MariaDB extras) that need no server: histogram formats, replication column names,
+// routine signatures, event schedules and the time travel slider.
+var binary = MySqlExtras.ParseMariaDb("t", "c", "SINGLE_PREC_HB", "4080C0", "0", "100", 0, "");
+var doubled = MySqlExtras.ParseMariaDb("t", "c", "DOUBLE_PREC_HB", "FF7F", "a", "z", .5, "");
+using (var singleton = System.Text.Json.JsonDocument.Parse("\"base64:type254:ZWFzdA==\""))
+    Require(binary.Buckets.Count == 4 && binary.Buckets[0] is { From: "0", Share: .25 } && binary.Buckets[0].To.StartsWith("25.09", StringComparison.Ordinal) &&
+        binary.Buckets[3].To == "100" && doubled.Buckets.Count == 2 && doubled.Buckets[0].Share == .25 && doubled.Buckets[0].To.EndsWith("of the range", StringComparison.Ordinal) &&
+        MySqlExtras.HistogramValue(singleton.RootElement) == "east",
+        $"MariaDB binary histograms or MySQL base64 values were read wrongly: {string.Join(" / ", binary.Buckets)}");
+var mysqlHistogram = MySqlExtras.ParseMySql("t", "c", """{"buckets": [[1, 4, 0.25, 4], [5, 9, 0.75, 5], [10, 12, 0.9, 3]], "null-values": 0.1, "last-updated": "2026-01-02 03:04:05.000000", "sampling-rate": 0.5, "histogram-type": "equi-height", "number-of-buckets-specified": 4, "data-type": "int"}""");
+Require(mysqlHistogram is { Type: "equi-height", Sampling: "50% of rows", Requested: 4, Nulls: .1 } && mysqlHistogram.Buckets.Count == 3 &&
+    Math.Abs(mysqlHistogram.Buckets[1].Share - .5) < 1e-9 && mysqlHistogram.Buckets[2] is { From: "10", To: "12", Distinct: 3 } &&
+    MySqlExtras.CreateHistogram(false, "a`b", "c") == "ANALYZE TABLE `a``b` UPDATE HISTOGRAM ON `c` WITH 32 BUCKETS;" &&
+    MySqlExtras.CreateHistogram(true, "t", "c") == "ANALYZE TABLE `t` PERSISTENT FOR COLUMNS (`c`) INDEXES ();" &&
+    !MySqlExtras.Histogrammable(false, "json") && MySqlExtras.Histogrammable(true, "longtext") &&
+    MySqlExtras.HistogramColumns(mysqlHistogram.Buckets, 100).Marks.Count(m => m.Kind == "Rect") == 3,
+    "MySQL histograms were read or drawn wrongly.");
+var replicaStatus = new DataTable();
+foreach (var name in new[] { "Connection_name", "Master_Host", "Master_Port", "Slave_IO_Running", "Slave_SQL_Running", "Seconds_Behind_Master", "Gtid_IO_Pos", "Gtid_Slave_Pos", "Last_IO_Errno", "Last_IO_Error", "Last_SQL_Errno", "Last_SQL_Error", "Slave_SQL_Running_State" })
+    replicaStatus.Columns.Add(name, typeof(string));
+replicaStatus.Rows.Add("east", "db1", "3307", "Connecting", "Yes", DBNull.Value, "0-1-5", "0-1-4", "2003", "Can't connect", "0", "", "");
+var channel = MySqlExtras.Channels(replicaStatus).Single();
+Require(channel is { Name: "east", Source: "db1:3307", Io: "Connecting", Lag: "", IoError: "2003: Can't connect", SqlError: "" } && channel.Gtid == "received 0-1-5 · applied 0-1-4" &&
+    !MySqlExtras.Healthy(channel), $"Replication channels were read wrongly: {channel}");
+Require(MySqlExtras.Signature("f", "FUNCTION", "int", [new("f", 1, "IN", "a", "int")]) == "FUNCTION `f`(`a` int) RETURNS int" &&
+    MySqlExtras.Signature("p", "PROCEDURE", "", [new("p", 2, "OUT", "b", "int"), new("p", 1, "IN", "a", "int")]) == "PROCEDURE `p`(IN `a` int, OUT `b` int)" &&
+    MySqlExtras.Schedule("RECURRING", "", "1", "DAY", "2030-01-01 00:00:00", "") == "EVERY 1 DAY STARTS '2030-01-01 00:00:00'" &&
+    MySqlExtras.Schedule("RECURRING", "", "1 2", "DAY_HOUR", "", "2031-01-01 00:00:00") == "EVERY '1 2' DAY_HOUR ENDS '2031-01-01 00:00:00'" &&
+    MySqlExtras.Schedule("ONE TIME", "2030-01-01 00:00:00", "", "", "", "") == "AT '2030-01-01 00:00:00'" &&
+    MySqlExtras.Offset(.5, 1000) == 500 && MySqlExtras.Offset(2, 1000) == 1000 && MySqlExtras.Offset(double.NaN, 10) == 10 &&
+    MySqlExtras.IsMoment("2024-06-01 00:00:00.000000") && !MySqlExtras.IsMoment("2024-06-01' OR 1"),
+    "Routine signatures, event schedules or the time travel slider were wrong.");
+
 if (fixture is null)
 {
     Require(args.Contains("--parser-only"), "Set DBCOWBOY_TEST_MYSQL_URI or pass --parser-only.");
@@ -245,4 +278,116 @@ using (var searchDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(30)
         MySqlSearch.VectorSupport("11.4.5-MariaDB", true).Contains("11.7") && MySqlSearch.VectorSupport("9.1.0", false).Contains("HeatWave"),
         "MySQL vector metadata was read wrongly.");
 }
-Console.WriteLine($"{expected} schema browsing, paging, generated columns, read-only SQL, query plans, server status, health, plugins and search passed.");
+// Extras (README, MySQL and MariaDB extras): the cowboy_extras database (mysql-extras.sql, and mariadb-extras.sql on
+// MariaDB) has histograms, routines, a trigger, an event, an ignored index, generated and JSON columns, and on MariaDB a
+// sequence and a system-versioned table with history at fixed moments.
+var extras = "";
+if (Environment.GetEnvironmentVariable("DBCOWBOY_TEST_MYSQL_EXTRAS") == "1")
+{
+    using var extrasDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+    var extrasUri = fixture.Replace("/cowboy_fixture", "/cowboy_extras", StringComparison.Ordinal);
+    var extrasSession = new MySqlWorkspace(extrasUri);
+    var maria = expected == "MariaDB";
+    // Histograms: equi-height and singleton on MySQL, JSON_HB on MariaDB; every other column says how to build one.
+    var histograms = await extrasSession.Histograms("parcels.zone", extrasDeadline.Token);
+    var weight = histograms.Histograms.SingleOrDefault(h => h.Name == "parcels.weight");
+    var zone = histograms.Histograms.SingleOrDefault(h => h.Name == "parcels.zone");
+    var histogramReport = MySqlExtras.HistogramReport(histograms);
+    Require(histograms.Note == "" && weight is not null && zone is not null && weight.Buckets.Count == 8 && weight.Buckets[0].From == "0" && weight.Buckets[^1].To == "100" &&
+        Math.Abs(weight.Buckets.Sum(b => b.Share) - 1) < .02 && weight.Buckets.All(b => b.Distinct > 0) && weight.Updated.Length > 0 &&
+        zone.Buckets.Select(b => b.From).SequenceEqual(["east", "north", "south", "west"]) && zone.Buckets.All(b => Math.Abs(b.Share - .25) < 1e-6) &&
+        (maria ? weight.Type == "JSON_HB" && weight.Sampling.Contains("100") : weight is { Type: "equi-height", Sampling: "100% of rows" } && zone.Type == "singleton") &&
+        histograms.Without.Any(c => c is ("parcels", "id", _)) && histograms.Without.All(c => c.Column != "weight") && histograms.Without.Any(c => c.Column == "details") == maria &&
+        histogramReport.Facts.Any(f => f is { Name: "Column", Value: "parcels.zone" }) && histogramReport.Figure!.Marks.Count(m => m.Role == "series:0") == 4 &&
+        histogramReport.Sections[2].Table.Rows.Cast<DataRow>().Any(r => (string)r["To create one"] == MySqlExtras.CreateHistogram(maria, "parcels", "id")),
+        $"{expected} histograms were read wrongly: {histograms.Note} {string.Join(" / ", histograms.Histograms.Select(h => $"{h.Name}:{h.Type}:{string.Join(",", h.Buckets)}"))}");
+    // Time travel: MariaDB's prices table at each recorded change; MySQL says it has no system versioning.
+    var travel = await extrasSession.TimeTravel("", 1, null, extrasDeadline.Token);
+    if (maria)
+    {
+        Require(travel.Tables.SequenceEqual(["prices"]) && travel.Changes.Count == 3 &&
+            travel.Changes.Select(c => c.Moment[..10]).SequenceEqual(["2024-01-01", "2024-06-01", "2025-01-01"]) && travel.Changes[0].Offset == 0 &&
+            travel.Count == 2 && travel.CurrentCount == 2 && travel.Moment == travel.Now && travel.Fraction == 1,
+            $"MariaDB time travel read the range wrongly: {travel.Note} {string.Join(", ", travel.Changes)} {travel.Count}");
+        var middle = await extrasSession.TimeTravel("prices", 0, travel.Changes[1].Moment, extrasDeadline.Token);
+        var earliest = await extrasSession.TimeTravel("prices", 0, null, extrasDeadline.Token);
+        var halfway = await extrasSession.TimeTravel("prices", .5, null, extrasDeadline.Token);
+        var travelReport = MySqlExtras.TimeTravelReport(middle);
+        Require(middle.Count == 3 && middle.Rows!.Rows.Cast<DataRow>().Select(r => $"{r["id"]}:{r["price"]}").SequenceEqual(["1:5.50", "2:6.00", "3:7.00"]) &&
+            Math.Abs(middle.Fraction - (double)travel.Changes[1].Offset / middle.Span) < 1e-3 &&
+            earliest.Moment == earliest.Earliest && earliest.Count == 2 && earliest.Rows!.Rows.Cast<DataRow>().Select(r => (string)r["price"]).SequenceEqual(["5.00", "6.00"]) &&
+            halfway.Fraction is > .49 and < .51 && string.CompareOrdinal(halfway.Moment, travel.Changes[2].Moment) > 0 && halfway.Count == 2 &&
+            travelReport.Figure!.Marks.Count(m => m.Key.StartsWith("change:", StringComparison.Ordinal)) == 3 && travelReport.Sections[0].Table.Rows.Count == 3,
+            $"MariaDB time travel showed the wrong rows: {middle.Count} {earliest.Moment} {earliest.Earliest} {halfway.Moment}");
+    }
+    else Require(travel.Rows is null && travel.Note.Contains("MariaDB") && MySqlExtras.TimeTravelReport(travel).Figure is null, "MySQL time travel didn't say it needs MariaDB.");
+    // Replication on a server that isn't a replica, for an account without the monitoring privileges.
+    var replication = await extrasSession.Replication(extrasDeadline.Token);
+    var replicationReport = MySqlExtras.ReplicationReport(replication);
+    Require(replication.Channels is null && replication.ChannelNote.Contains(maria ? "SLAVE MONITOR" : "REPLICATION CLIENT") &&
+        replication.Replicas is null && replication.ReplicaNote.Contains(maria ? "REPLICATION MASTER ADMIN" : "REPLICATION SLAVE") &&
+        replication.BinaryLog is null && (maria ? replication.BinaryLogNote.Contains("log_bin is off") : replication.BinaryLogNote.Contains("REPLICATION CLIENT")) &&
+        MySqlExtras.Role(replication).StartsWith(maria ? "Not a source" : "Writes a binary log", StringComparison.Ordinal) && !replication.Galera &&
+        replicationReport.Sections.Count == 3 && replicationReport.Figure is not null && replicationReport.FigureCaption.Contains("privilege"),
+        $"{expected} replication without privileges was reported wrongly: {MySqlExtras.Role(replication)} / {replication.ChannelNote} / {replication.BinaryLogNote}");
+    // Schema objects with their definitions.
+    var objects = await extrasSession.Objects(extrasDeadline.Token);
+    var objectReport = MySqlExtras.ObjectReport(objects);
+    string Cell(DataTable? table, string column, int row = 0) => table is { } t && t.Rows.Count > row ? t.Rows[row][column] as string ?? "" : "";
+    Require(objects.Routines!.Rows.Count == 2 && Cell(objects.Routines, "Signature").StartsWith("FUNCTION `is_heavy`(`weight` int", StringComparison.Ordinal) &&
+        Cell(objects.Routines, "Definition").EndsWith("RETURN weight > 50", StringComparison.Ordinal) &&
+        Cell(objects.Routines, "Signature", 1).StartsWith("PROCEDURE `parcels_in_zone`(IN `wanted` varchar(10), OUT `total` int", StringComparison.Ordinal) &&
+        objects.Triggers!.Rows.Count == 1 && Cell(objects.Triggers, "Definition").Contains("BEFORE INSERT ON `parcels` FOR EACH ROW\nSET NEW.weight", StringComparison.Ordinal) &&
+        objects.Events!.Rows.Count == 1 && Cell(objects.Events, "Schedule") == "EVERY 1 DAY STARTS '2030-01-01 00:00:00'" && Cell(objects.Events, "Status") == "DISABLED" &&
+        objects.Invisible!.Rows.Count == 1 && Cell(objects.Invisible, "Index") == "parcels_weight" && Cell(objects.Invisible, "Columns") == "`weight`" &&
+        Cell(objects.Invisible, "To use it again").EndsWith(maria ? "NOT IGNORED;" : "VISIBLE;", StringComparison.Ordinal) &&
+        objects.Generated!.Rows.Cast<DataRow>().Select(r => $"{r["Column"]}:{r["Kind"]}").SequenceEqual(["label:Virtual", "heavy:Stored"]) &&
+        objects.Json!.Rows.Count == 1 && Cell(objects.Json, "Column") == "details" &&
+        (maria ? objects.Sequences!.Rows.Count == 1 && Cell(objects.Sequences, "Next value not cached") == "1000" && Cell(objects.Sequences, "Increment") == "10" &&
+                 Cell(objects.Sequences, "Definition").Contains("increment by 10", StringComparison.Ordinal)
+               : objects.Sequences is null) &&
+        objectReport.Sections.Count == (maria ? 7 : 6) && objectReport.Figure is not null && objects.Scheduler.Length > 0,
+        $"{expected} schema objects were read wrongly: {objects.RoutineNote} {objects.TriggerNote} {objects.EventNote} {objects.SequenceNote} {objects.InvisibleNote} {objects.JsonNote}");
+    // Activity: an idle connection sleeps while the view reads; hiding sleeping connections leaves it out.
+    var idleOptions = new MySqlConnector.MySqlConnectionStringBuilder
+    {
+        Server = "127.0.0.1", Port = MySqlWorkspace.Parse(extrasUri).Port, UserID = "cowboy_reader", Password = "cowboy-mysql-fixture",
+        Database = "cowboy_extras", SslMode = MySqlConnector.MySqlSslMode.None, Pooling = false
+    };
+    await using var idle = new MySqlConnector.MySqlConnection(idleOptions.ConnectionString);
+    await idle.OpenAsync(extrasDeadline.Token);
+    var activity = await extrasSession.Activity(false, extrasDeadline.Token);
+    var sleeper = activity.Connections.SingleOrDefault(c => c.Id == idle.ServerThread);
+    var shownAll = MySqlExtras.ActivityReport(activity).Sections[0].Table.Rows.Count;
+    activity.HideSleeping = true;
+    var hidden = MySqlExtras.ActivityReport(activity);
+    Require(sleeper is { Command: "Sleep", User: "cowboy_reader", Database: "cowboy_extras" } && activity.Connections.Any(c => c.Id == activity.Self && c.Command == "Query") &&
+        activity.Source == (maria ? "information_schema.PROCESSLIST" : "performance_schema.threads") &&
+        (maria ? activity.Note.Contains("performance_schema is off") : !activity.Note.Contains("PROCESSLIST")) &&
+        hidden.Sections[0].Table.Rows.Cast<DataRow>().All(r => (string)r["Command"] != "Sleep") && hidden.Sections[0].Table.Rows.Count < shownAll &&
+        hidden.Facts.Any(f => f.Name == "Sleeping" && f.Value != "0"),
+        $"{expected} activity was read wrongly: {activity.Source} {activity.Note} {string.Join(", ", activity.Connections.Select(c => $"{c.Id}:{c.User}:{c.Command}"))}");
+    if (maria && Environment.GetEnvironmentVariable("DBCOWBOY_TEST_MARIADB_HISTORY_LIMITED_URI") is { } limitedExtras)
+    {
+        var denied = await new MySqlWorkspace(limitedExtras).Histograms("", extrasDeadline.Token);
+        Require(denied.Histograms.Count == 0 && denied.Note.Contains("SELECT on mysql.column_stats"), $"MariaDB histograms without the grant were reported wrongly: {denied.Note}");
+    }
+    extras = ", extras";
+}
+// Replication on a real replica and its source (local only: a source and replica container pair with a monitoring account).
+if (Environment.GetEnvironmentVariable("DBCOWBOY_TEST_MYSQL_REPLICA_URI") is { } replicaUri && Environment.GetEnvironmentVariable("DBCOWBOY_TEST_MYSQL_SOURCE_URI") is { } sourceUri)
+{
+    using var replicaDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+    var onReplica = await new MySqlWorkspace(replicaUri).Replication(replicaDeadline.Token);
+    var onSource = await new MySqlWorkspace(sourceUri).Replication(replicaDeadline.Token);
+    var replicaReport = MySqlExtras.ReplicationReport(onReplica);
+    var link = onReplica.Channels?.SingleOrDefault();
+    Require(link is { Io: "Yes", Sql: "Yes", Lag: "0", IoError: "", SqlError: "" } && link.Source.Length > 0 && link.Gtid.Contains("applied") &&
+        MySqlExtras.Role(onReplica).StartsWith("Replica of " + link.Source, StringComparison.Ordinal) &&
+        replicaReport.Facts.Any(f => f is { Name: "Read only", Value: "Yes" }) && replicaReport.Figure!.Marks.Any(m => m.Role == "teal") &&
+        onSource.Channels is { Count: 0 } && onSource.Replicas is { Rows.Count: 1 } && onSource.BinaryLog is { Rows.Count: 1 } &&
+        MySqlExtras.Role(onSource).Contains("Source for 1 replica") && MySqlExtras.ReplicationReport(onSource).Sections[1].Table.Rows.Count == 1,
+        $"Replication on a real replica was read wrongly: {MySqlExtras.Role(onReplica)} / {MySqlExtras.Role(onSource)} / {onReplica.ChannelNote} {onSource.ReplicaNote} {onSource.BinaryLogNote}");
+    extras += ", replication on a replica";
+}
+Console.WriteLine($"{expected} schema browsing, paging, generated columns, read-only SQL, query plans, server status, health, plugins, search{extras} passed.");
