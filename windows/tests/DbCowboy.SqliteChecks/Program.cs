@@ -459,6 +459,8 @@ try
     Require(replacement.Discover(CancellationToken.None).Relations.Count == 4 && !replacement.ProtectsExportDestination(alias),
         "An explicit reopen did not adopt the replacement file.");
     Console.WriteLine("SQLite file discovery, metadata, typed previews, paging, query plans and read-only checks passed.");
+    // Reviewed row edits (README, SQLite) on a file of their own; not for the startup fixtures.
+    if (startupDirectory is null && Environment.GetEnvironmentVariable("DBCOWBOY_TEST_EDITS") == "1") SqliteEditChecks.RunAll();
 }
 finally
 {

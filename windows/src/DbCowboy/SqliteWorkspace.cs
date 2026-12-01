@@ -9,7 +9,7 @@ using static SQLitePCL.raw;
 
 namespace DbCowboy;
 
-internal sealed class SqliteWorkspace
+internal sealed partial class SqliteWorkspace
 {
     public const int PageSize = 100;
     internal sealed record Relation(string Name, string Kind, string Definition)
@@ -18,7 +18,11 @@ internal sealed class SqliteWorkspace
     }
 
     internal sealed record Overview(string SQLiteVersion, string JournalMode, long FileBytes, IReadOnlyList<Relation> Relations);
-    internal sealed record Result(DataTable Table, bool MoreRows);
+    internal sealed record Result(DataTable Table, bool MoreRows)
+    {
+        /// <summary>For browsed rows of an editable table: each row's key (rowid or primary key), typed.</summary>
+        public IReadOnlyDictionary<DataRow, object?[]>? Keys { get; init; }
+    }
     sealed class Authorization { public bool Denied; }
     public string FilePath { get; }
     readonly string openedPath;
@@ -95,10 +99,15 @@ internal sealed class SqliteWorkspace
         var keys = columns.Rows.Cast<DataRow>().Where(row => ((long)row["PK"]) > 0)
             .OrderBy(row => (long)row["PK"]).Select(row => Identifier((string)row["Column"])).ToArray();
         var order = keys.Length == 0 ? "" : $" ORDER BY {string.Join(", ", keys)}";
-        using var command = Command(database, $"SELECT * FROM main.{Identifier(relation.Name)}{order} LIMIT $limit OFFSET $offset");
+        // Row edits find a row again by its rowid or primary key, typed: read after the table's own columns and kept
+        // beside the grid instead of in it.
+        var editKey = relation.Kind == "table" ? InspectEdits(database, relation.Name) : null;
+        var key = editKey is { CanChangeRows: true } ? editKey.Key : [];
+        var hidden = string.Concat(key.Select(k => ", " + KeyTerm(editKey!, k)));
+        using var command = Command(database, $"SELECT *{hidden} FROM main.{Identifier(relation.Name)}{order} LIMIT $limit OFFSET $offset");
         command.Parameters.AddWithValue("$limit", PageSize + 1);
         command.Parameters.AddWithValue("$offset", (long)page * PageSize);
-        return Materialize(command, PageSize);
+        return Materialize(command, PageSize, key.Count);
     });
 
     public DataTable Structure(Relation relation, CancellationToken token) =>
@@ -674,12 +683,18 @@ internal sealed class SqliteWorkspace
         return table;
     }
 
-    static Result Materialize(SqliteCommand command, int maximum)
+    /// <summary>
+    /// The rows as display strings. The last <paramref name="hidden"/> columns are a row edit key: kept per row,
+    /// typed, in <see cref="Result.Keys"/>, not shown.
+    /// </summary>
+    static Result Materialize(SqliteCommand command, int maximum, int hidden = 0)
     {
         var table = new DataTable { Locale = CultureInfo.InvariantCulture };
         using var reader = command.ExecuteReader();
         var aliases = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        for (int column = 0; column < reader.FieldCount; column++)
+        var shown = reader.FieldCount - hidden;
+        var keys = hidden > 0 ? new Dictionary<DataRow, object?[]>() : null;
+        for (int column = 0; column < shown; column++)
         {
             var title = reader.GetName(column);
             if (title.Length == 0) title = $"Column {column + 1}";
@@ -690,8 +705,8 @@ internal sealed class SqliteWorkspace
 
         while (reader.Read())
         {
-            if (table.Rows.Count == maximum) return new Result(table, true);
-            var values = new object[reader.FieldCount];
+            if (table.Rows.Count == maximum) return new Result(table, true) { Keys = keys };
+            var values = new object[shown];
             for (var column = 0; column < values.Length; column++)
             {
                 if (reader.IsDBNull(column)) values[column] = DBNull.Value;
@@ -709,9 +724,10 @@ internal sealed class SqliteWorkspace
                 }
                 else values[column] = "";
             }
-            table.Rows.Add(values);
+            var row = table.Rows.Add(values);
+            if (keys is not null) keys[row] = Enumerable.Range(shown, hidden).Select(i => Typed(reader, i)).ToArray();
         }
-        return new Result(table, false);
+        return new Result(table, false) { Keys = keys };
     }
 
     T Read<T>(CancellationToken token, Func<SqliteConnection, T> read)

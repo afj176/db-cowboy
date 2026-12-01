@@ -17,7 +17,11 @@ internal sealed partial class MySqlWorkspace
         public override string ToString() => $"{Name} · {Kind}";
     }
     internal sealed record Overview(string Engine, string Version, IReadOnlyList<Relation> Relations);
-    internal sealed record Result(DataTable Table, bool More);
+    internal sealed record Result(DataTable Table, bool More)
+    {
+        /// <summary>For browsed rows of an editable table: each row's key in the form row edits find it by.</summary>
+        public IReadOnlyDictionary<DataRow, object?[]>? Keys { get; init; }
+    }
     internal sealed record VersionPair(int Newer, int Older, string Changes);
     internal sealed record History(Result Preview, IReadOnlyList<VersionPair> Pairs)
     {
@@ -118,12 +122,17 @@ internal sealed partial class MySqlWorkspace
             await using var reader = await keyCommand.ExecuteReaderAsync(token).ConfigureAwait(false);
             while (await reader.ReadAsync(token).ConfigureAwait(false)) keys.Add(Quote(reader.GetString(0)));
         }
+        // Row edits find a row again by its key in server text form, so the key is read that way too, after the
+        // table's own columns, and kept beside the grid instead of in it.
+        var editKey = relation.HasTableMetadata ? await EditKey(connection, transaction, relation.Name, token).ConfigureAwait(false) : [];
+        if (keys.Count == 0) keys.AddRange(editKey.Select(k => Quote(k.Name)));
         var order = keys.Count == 0 ? "" : $" ORDER BY {string.Join(", ", keys)}";
+        var hidden = string.Concat(editKey.Select((k, i) => $", {TextForm("t." + Quote(k.Name), k.Hex)} AS `__dbcowboy_key{i}`"));
         await using var command = Command(connection, transaction,
-            $"SELECT * FROM {Quote(endpoint.Database)}.{Quote(relation.Name)}{order} LIMIT @limit OFFSET @offset");
+            $"SELECT t.*{hidden} FROM {Quote(endpoint.Database)}.{Quote(relation.Name)} AS t{order} LIMIT @limit OFFSET @offset");
         command.Parameters.AddWithValue("@limit", pageSize + 1);
         command.Parameters.AddWithValue("@offset", (long)page * pageSize);
-        return await Materialize(command, pageSize, token).ConfigureAwait(false);
+        return await Materialize(command, pageSize, token, editKey.Count).ConfigureAwait(false);
     });
 
     public Task<Result> Indexes(Relation relation, CancellationToken token) => Read(token, async (connection, transaction) =>
@@ -650,12 +659,18 @@ internal sealed partial class MySqlWorkspace
 
     static string Quote(string name) => $"`{name.Replace("`", "``")}`";
 
-    static async Task<Result> Materialize(MySqlCommand command, int maximum, CancellationToken token)
+    /// <summary>
+    /// The rows as display strings. The last <paramref name="hidden"/> columns are a row edit key: kept per row in
+    /// <see cref="Result.Keys"/>, not shown.
+    /// </summary>
+    static async Task<Result> Materialize(MySqlCommand command, int maximum, CancellationToken token, int hidden = 0)
     {
         var table = new DataTable { Locale = CultureInfo.InvariantCulture };
         await using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
         var headers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        for (var column = 0; column < reader.FieldCount; column++)
+        var shown = reader.FieldCount - hidden;
+        var keys = hidden > 0 ? new Dictionary<DataRow, object?[]>() : null;
+        for (var column = 0; column < shown; column++)
         {
             var title = reader.GetName(column);
             if (title.Length == 0) title = $"Column {column + 1}";
@@ -665,8 +680,8 @@ internal sealed partial class MySqlWorkspace
         }
         while (await reader.ReadAsync(token).ConfigureAwait(false))
         {
-            if (table.Rows.Count == maximum) return new Result(table, true);
-            var values = new object[reader.FieldCount];
+            if (table.Rows.Count == maximum) return new Result(table, true) { Keys = keys };
+            var values = new object[shown];
             for (var column = 0; column < values.Length; column++)
             {
                 if (reader.IsDBNull(column)) { values[column] = DBNull.Value; continue; }
@@ -686,9 +701,11 @@ internal sealed partial class MySqlWorkspace
                 }
                 values[column] = value.Replace("\0", "\\0", StringComparison.Ordinal);
             }
-            table.Rows.Add(values);
+            var row = table.Rows.Add(values);
+            if (keys is not null)
+                keys[row] = Enumerable.Range(shown, hidden).Select(i => reader.IsDBNull(i) ? null : (object?)reader.GetString(i)).ToArray();
         }
-        return new Result(table, false);
+        return new Result(table, false) { Keys = keys };
     }
 
     static readonly HashSet<string> Forbidden = new(StringComparer.OrdinalIgnoreCase)

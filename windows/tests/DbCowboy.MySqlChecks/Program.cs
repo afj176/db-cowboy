@@ -400,4 +400,6 @@ if (Environment.GetEnvironmentVariable("DBCOWBOY_TEST_MYSQL_SOURCE_URI") is { } 
         $"Replication on a source was read wrongly: {MySqlExtras.Role(onSource)} / {onSource.ReplicaNote} {onSource.BinaryLogNote}");
     extras += ", replication on a source";
 }
+// Reviewed row edits on cowboy_edits (README, MySQL and MariaDB; .github/fixtures/mysql-edits.sql).
+if (Environment.GetEnvironmentVariable("DBCOWBOY_TEST_EDITS") == "1") extras += ", " + await MySqlEditChecks.RunAll(fixture);
 Console.WriteLine($"{expected} schema browsing, paging, generated columns, read-only SQL, query plans, server status, health, plugins, search{extras} passed.");

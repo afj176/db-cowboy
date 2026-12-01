@@ -19,5 +19,7 @@
     <Compile Include="../../src/DbCowboy/Figures.cs" Link="Figures.cs" />
     <Compile Include="../../src/DbCowboy/PlanSteps.cs" Link="PlanSteps.cs" />
     <Compile Include="../../src/DbCowboy/EngineAddress.cs" Link="EngineAddress.cs" />
+    <Compile Include="../../src/DbCowboy/EngineChanges.cs" Link="EngineChanges.cs" />
+    <Compile Include="../../src/DbCowboy/MySqlWorkspace.Edits.cs" Link="MySqlWorkspace.Edits.cs" />
   </ItemGroup>
 </Project>

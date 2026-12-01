@@ -105,6 +105,9 @@ public sealed partial class MainWindow
         output.ViewChanged += () => { foreach (var pane in panes) pane.Hide(); };
         output.ViewChanged += () => { if (planView.Visibility == Visibility.Visible && !showingPlan) { planView.Visibility = Visibility.Collapsed; chartHost.Visibility = Visibility.Visible; } };
         int page = 0;
+        // Reviewed row edits (README, SQLite): the browsed rows' keys (rowid or primary key), read beside the grid.
+        EngineEditBar? edits = null;
+        IReadOnlyDictionary<DataRow, object?[]>? rowKeys = null;
 
         void UpdateControls()
         {
@@ -130,6 +133,7 @@ public sealed partial class MainWindow
             header.Set(sqliteSession is { } open ? Path.GetFileName(open.FilePath) : "", relation?.Name ?? "SQLite",
                 relation is null ? null : relation.Kind == "table" ? "Table" : char.ToUpperInvariant(relation.Kind[0]) + relation.Kind[1..],
                 relation is null ? (connected ? identity.Text : "No file open") : resultHeading.Text.Replace(relation.Name + " · ", ""));
+            edits?.Refresh();
             RefreshShell();
         }
 
@@ -137,6 +141,7 @@ public sealed partial class MainWindow
         {
             pagination = more = false;
             page = 0;
+            rowKeys = null;
             resultHeading.Text = "Results";
             output.Show(new DataTable());
         }
@@ -184,6 +189,7 @@ public sealed partial class MainWindow
             pagination = true;
             more = result.MoreRows;
             resultHeading.Text = $"{relation.Name} · Page {page + 1:N0}";
+            rowKeys = result.Keys;
             output.Show(result.Table);
             notice.Text = $"{result.Table.Rows.Count:N0} rows on this page" + (more ? " · More rows available" : "");
         });
@@ -442,7 +448,12 @@ public sealed partial class MainWindow
             await OpenPath(dropped);
         };
 
-        Task OpenPath(string path) => Work("Reading SQLite file…", async token =>
+        async Task OpenPath(string path)
+        {
+            if (edits is not null && await edits.BlocksSwitch()) return;
+            await OpenFilePath(path);
+        }
+        Task OpenFilePath(string path) => Work("Reading SQLite file…", async token =>
         {
             var session = new SqliteWorkspace(path);
             var schema = await Task.Run(() => session.Discover(token), token);
@@ -458,6 +469,7 @@ public sealed partial class MainWindow
             sqliteSession = session;
             sql.Text = "";
             sql.Connect(session.FilePath);
+            edits?.Reset();
             UpdateSchema(session, schema);
             saved.Connected(session.FilePath);
             RefreshShell();
@@ -480,9 +492,11 @@ public sealed partial class MainWindow
             }
             if (file is not null) await OpenPath(file.Path);
         };
-        closeFile.Click += (_, _) =>
+        closeFile.Click += async (_, _) =>
         {
+            if (edits is not null && await edits.BlocksSwitch()) return;
             sqliteSession = null;
+            edits?.Reset();
             relations.ItemsSource = null;
             sql.Text = "";
             sql.Catalog = [];
@@ -503,7 +517,7 @@ public sealed partial class MainWindow
         });
         relations.SelectionChanged += async (_, _) =>
         {
-            if (!replacing && sqliteOperation is null) ResetResult();
+            if (!replacing && sqliteOperation is null) { edits?.Reset(); ResetResult(); }
             UpdateControls();
             if (!replacing && sqliteOperation is null && relations.SelectedItem is SqliteWorkspace.Relation) await Browse(0);
         };
@@ -540,6 +554,18 @@ public sealed partial class MainWindow
         openSqlitePath = OpenPath;
         openSqliteFile = () => { InvokeButton(openFile); return Task.CompletedTask; };
 
+        edits = BuildEngineEdits("the SQLite file", new EngineEditHost(
+            () => sqliteSession,
+            () => pagination && sqliteSession is not null && relations.SelectedItem is SqliteWorkspace.Relation { Kind: "table" } shown ? shown.Name : null,
+            output,
+            row => rowKeys is not null && rowKeys.TryGetValue(row, out var key) ? key : null,
+            () => sqliteOperation is not null,
+            (message, seconds, operation) => Work(message, operation, seconds),
+            text => notice.Text = text,
+            () => Browse(page),
+            () => activeEngineConnections.TryGetValue("sqlite", out var active) && active.Production,
+            UpdateControls));
+
         // ---- Sidebar, tabs and inspector ----
         engineExplorers[SqliteRoute] = EngineExplorer(null, Row(refresh), SidebarGroup("Tables and views", first: true), SidebarList(relations));
         engineObjects[SqliteRoute] = (() => (relations.SelectedItem as SqliteWorkspace.Relation)?.Name, name =>
@@ -557,7 +583,7 @@ public sealed partial class MainWindow
         var modeRow = CommandRow([views], [space.Open, capabilities.Open, search.Open, json.Open, rtree.Open, traits.Open, logic.Open, chartToggle, definition, previous, next, export]);
         var sqlCard = Surface(Stack(sql.Editor, CommandRow([execute, explain, cancel], [sql.Library])), 14);
         resultHeading.Visibility = Visibility.Collapsed;
-        var layout = EnginePage(strip, header.Root, modeRow, sqlCard, notice, logic.Over());
+        var layout = EnginePage(strip, header.Root, modeRow, edits.View, sqlCard, notice, logic.Over());
         UpdateControls();
         return layout;
     }
