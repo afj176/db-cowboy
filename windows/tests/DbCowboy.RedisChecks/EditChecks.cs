@@ -262,7 +262,9 @@ static class RedisEditChecks
         var address = Writer(reader);
         var writer = RedisWorkspace.Parse(address);
         string[] keys = ["edits:{crate}:a", "edits:{crate}:b", "edits:other"];
-        await Raw(writer, true, token, ["DEL", .. keys]);
+        // One DEL per key: the keys are in different slots, and a DEL across slots is refused (CROSSSLOT).
+        async Task Clean() { foreach (var key in keys) Require((await Raw(writer, true, token, "DEL", key)).Error is null, $"{key} couldn't be removed."); }
+        await Clean();
         try
         {
             using var node = await RedisWorkspace.Connect(address, token);
@@ -286,6 +288,6 @@ static class RedisEditChecks
             try { await node.StageEdit(new(RedisEditKind.Rename, B("edits:{crate}:a")) { Part = B("edits:elsewhere") }, token); throw new InvalidOperationException("Redis edits: a cross-slot rename was staged."); }
             catch (ArgumentException error) when (error.Message.Contains("same hash slot")) { }
         }
-        finally { await Raw(writer, true, token, ["DEL", .. keys]); }
+        finally { await Clean(); }
     }
 }
