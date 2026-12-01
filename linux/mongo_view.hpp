@@ -5,6 +5,7 @@
 
 #include "mongo_workspace.hpp"
 #include "mongo_schema.hpp"
+#include "mongo_extras_view.hpp"
 #include "insight_window.hpp"
 #include "search_window.hpp"
 #include "server_window.hpp"
@@ -823,6 +824,16 @@ public:
                     return MongoSearch::report(reading, nullptr, "");
                 });
         }), this);
+        // Change stream, time series, validation rules, GridFS and index health (README, MongoDB views).
+        MongoExtrasView::append(explorer, GTK_WINDOW(window), [this]() -> std::optional<MongoExtrasView::Target> {
+            if (!session) return std::nullopt;
+            MongoExtrasView::Target target{sessionAddress, sessionDatabase, "", false};
+            if (const auto selection = index(collections); selection >= 0 && static_cast<size_t>(selection) < sources.size()) {
+                target.collection = sources.at(selection).name;
+                target.view = sources.at(selection).view;
+            }
+            return target;
+        });
         sidebarRoot = explorer;
 
         // Content: Documents / Aggregation / Indexes / Validation, the filter row, then documents beside their fields.
