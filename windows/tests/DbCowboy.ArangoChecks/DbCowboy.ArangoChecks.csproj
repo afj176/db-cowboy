@@ -12,6 +12,8 @@
     <Compile Include="../../src/DbCowboy/ArangoServices.cs" Link="ArangoServices.cs" />
     <Compile Include="../../src/DbCowboy/ArangoSearch.cs" Link="ArangoSearch.cs" />
     <Compile Include="../../src/DbCowboy/SearchHits.cs" Link="SearchHits.cs" />
+    <Compile Include="../../src/DbCowboy/ArangoCollections.cs" Link="ArangoCollections.cs" />
+    <Compile Include="../../src/DbCowboy/ArangoQueries.cs" Link="ArangoQueries.cs" />
     <Compile Include="../../src/DbCowboy/Figures.cs" Link="Figures.cs" />
     <Compile Include="../../src/DbCowboy/EngineAddress.cs" Link="EngineAddress.cs" />
     <Compile Include="../../src/DbCowboy/SqlLanguage.cs" Link="SqlLanguage.cs" />

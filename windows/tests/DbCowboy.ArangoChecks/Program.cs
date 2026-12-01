@@ -92,6 +92,38 @@ Require(SqlDialect.MySql.CompleteAt("SELECT * FROM sh", 16, tables) is { Items: 
     SqlDialect.Cql.CompleteAt("SELECT * FROM t WHERE x = 'sh", 29, tables) is null,
     "Engine SQL completion offered the wrong words.");
 
+// Indexes, schema rules, query lists and profiles read without a server (README, ArangoDB collections and queries).
+Require(ArangoCollections.Options(Json("""{"type":"ttl","expireAfter":3600,"estimates":false}""")) == "expires after 3600 s" &&
+    ArangoCollections.Options(Json("""{"type":"mdi-prefixed","fieldValueTypes":"double","prefixFields":["state"]}""")) == "double values, prefix fields state" &&
+    ArangoCollections.Options(Json("""{"type":"vector","params":{"metric":"l2","dimension":3,"nLists":2,"defaultNProbe":1},"trainingState":"ready"}""")) == "metric l2, 3 dimensions, 2 lists, training ready" &&
+    ArangoCollections.Options(Json("""{"type":"persistent","estimates":false,"storedValues":["code"],"cacheEnabled":true,"deduplicate":true}""")) == "stores code, cached, no estimates" &&
+    ArangoCollections.Options(Json("""{"type":"inverted","analyzer":"text_en","storedValues":[],"primarySort":{"fields":[{"field":"created","direction":"asc"}]}}""")) == "analyzer text_en, sorted by created" &&
+    ArangoCollections.Options(Json("""{"type":"geo","geoJson":true,"legacyPolygons":false}""")) == "GeoJSON" &&
+    ArangoCollections.Options(Json("""{"type":"fulltext","minLength":3}""")) == "min length 3" &&
+    ArangoCollections.ReadIndex("notes", Json("""{"name":"notes_inverted","type":"inverted","fields":[{"name":"title"},{"name":"body"}],"figures":{"indexSize":1171},"sparse":true}""")) is
+        { Fields: ["title", "body"], Memory: 1171, Sparse: true, Unique: false, Selectivity: null },
+    "ArangoDB index options were not written out.");
+Require(ArangoCollections.Describe(Json("""{"type":"object","properties":{"weight":{"type":"number","minimum":0},"code":{"type":"string","pattern":"^M[0-9]+$"},"tags":{"type":"array","items":{"type":"string"}}},"required":["code","id"],"additionalProperties":false}"""))
+        .SequenceEqual(["code (required): string matching ^M[0-9]+$", "tags: array of string", "weight: number, at least 0", "id (required): any value", "No other attributes allowed"]) &&
+    ArangoCollections.Flatten(Json("""{"indexes":{"count":1,"size":2048},"cacheInUse":false,"engine":{"documents":53,"indexes":[{"type":"primary","id":0,"count":53}]}}""")) is
+        [("Indexes", "1"), ("Index memory", "2.0 KB"), ("Cache in use", "No"), ("Documents (storage engine)", "53"), ("Index entries · primary 0", "53")],
+    "ArangoDB schema rules or collection figures were not read.");
+var profiledSample = ArangoQueries.Profiled(Json("""
+    [{"type":"SingletonNode","id":1,"dependencies":[],"estimatedCost":1,"estimatedNrItems":1},
+     {"type":"EnumerateCollectionNode","id":2,"dependencies":[1],"collection":"shipments","estimatedCost":55,"estimatedNrItems":53},
+     {"type":"ReturnNode","id":3,"dependencies":[2],"estimatedCost":108,"estimatedNrItems":53}]
+    """), Json("""[{"id":1,"calls":1,"items":1,"runtime":0.001},{"id":2,"calls":1,"items":1,"filtered":52,"runtime":0.004},{"id":3,"calls":1,"items":1,"runtime":0.005}]"""));
+Require(profiledSample is [{ Step.FullScan: true, Items: 1, Filtered: 52 } scanStep, { Step.Label: "Return" }] &&
+    ArangoQueries.StepNote(scanStep) == "3.00 ms here (60% of the run) · 1 out, estimated 53 · 1 call · 52 filtered" &&
+    ArangoQueries.StepNote(profiledSample[1]) == "1.00 ms here (20% of the run) · 1 out, estimated 53 · 1 call",
+    "A profiled AQL plan lost its own times or row counts.");
+var listedQueries = new ArangoQueries.Reading { Tracking = ArangoQueries.ReadTracking(Json("""{"enabled":true,"trackSlowQueries":true,"trackBindVars":true,"slowQueryThreshold":1,"slowStreamingQueryThreshold":10,"maxSlowQueries":64,"maxQueryStringLength":4096}""")) };
+listedQueries.Running.Add(ArangoQueries.ReadQuery(Json("""{"id":"9","query":"RETURN SLEEP(@n)","bindVars":{"n":2},"runTime":1.5,"state":"executing","user":"cowboy_reader","started":"2026-01-01T00:00:00Z","stream":false}"""), false));
+var listedReport = ArangoQueries.Report(listedQueries);
+Require(listedReport.Sections[0].Table.Rows[0]["Bind variables"] as string == """{"n":2}""" && listedReport.Sections[0].Table.Rows[0]["Run time"] as string == "1.5 s" &&
+    listedReport.Facts.Any(f => f is { Name: "Slow query threshold", Value: "1 s" }) && listedReport.Figure is not null && listedReport.Sections[1].Note.Contains("superuser"),
+    "ArangoDB running and slow queries were not listed.");
+
 if (uri is null)
 {
     Require(args.Contains("--parser-only"), "Set DBCOWBOY_TEST_ARANGO_URI or pass --parser-only.");
@@ -246,4 +278,62 @@ if (ArangoSearch.Access("d", "a.b") != "d.`a`.`b`" || ArangoSearch.Metric("l2") 
 try { ArangoSearch.Access("d", "a`b"); throw new InvalidOperationException("A backtick in a field name was accepted."); }
 catch (ArgumentException) { }
 Console.WriteLine("ArangoDB search passed.");
+
+// Indexes, figures and schema rules: the cowboy_extras database (arango-extras.js) with one index of each kind on
+// parcels (the vector index only with --vector-index) and a JSON Schema rule on manifests.
+var extrasUri = uri.Replace("/cowboy_arango_fixture", "/cowboy_extras", StringComparison.Ordinal);
+var extras = new ArangoWorkspace(extrasUri);
+var details = await extras.CollectionDetails(cancellation.Token);
+var vectors = targets.Vectors.Count > 0;
+var parcelIndexes = details.Indexes.Where(i => i.Collection == "parcels").ToDictionary(i => i.Name);
+string[] kinds = ["fulltext", "geo", "inverted", "mdi", "mdi-prefixed", "persistent", "primary", "ttl", .. (vectors ? new[] { "vector" } : Array.Empty<string>())];
+if (details.Collections.Select(c => c.Name).SequenceEqual(["manifests", "parcels"]) is false ||
+    details.Collections[1] is not { Documents: 12, Edge: false } parcelDetail || parcelDetail.Indexes != (vectors ? 10 : 9) || parcelDetail.IndexMemory <= 0 ||
+    !parcelIndexes.Values.Select(i => i.Type).Distinct().Order(StringComparer.Ordinal).SequenceEqual(kinds.Order(StringComparer.Ordinal)) ||
+    parcelIndexes["expiry"].Options != "expires after 3600 s" || parcelIndexes["by_code"] is not { Unique: true, Sparse: true, Fields: ["code"] } ||
+    parcelIndexes["by_state_created"] is not { Options: "stores code", Fields: ["state", "created"], Selectivity: > 0 } ||
+    parcelIndexes["grid_by_state"].Options != "double values, prefix fields state" || parcelIndexes["grid"].Options != "double values" ||
+    parcelIndexes["where"].Options != "GeoJSON" || parcelIndexes["note_words"].Options != "min length 3" ||
+    parcelIndexes["note_search"] is not { Options: "analyzer text_en", Fields: ["note"], Memory: > 0 } || parcelIndexes["primary"] is not { Selectivity: 1, Memory: > 0 } ||
+    (vectors && parcelIndexes["parcel_embedding"].Options != "metric l2, 3 dimensions, 2 lists, training ready") ||
+    !parcelDetail.Figures.Contains(("Documents (storage engine)", "12")) || parcelDetail.Schema is not null)
+    throw new InvalidOperationException($"ArangoDB indexes were read wrongly: {string.Join(" / ", details.Indexes.Select(i => $"{i.Name}:{i.Type}:{i.Options}"))}");
+var manifestSchema = details.Collections[0].Schema;
+var collectionsReport = ArangoCollections.Report(details);
+if (manifestSchema is not { Level: "moderate", Message: "A manifest needs a code like M1 and a weight of at least 0." } ||
+    !manifestSchema.Summary.SequenceEqual(["code (required): string matching ^M[0-9]+$", "tags: array of string", "weight: number, at least 0", "No other attributes allowed"]) ||
+    !manifestSchema.Rule.Contains("\"pattern\"") || collectionsReport.Sections.Select(s => s.Title).SequenceEqual(["Indexes", "Collections", "Figures", "Schema rules"]) is false ||
+    collectionsReport.Sections[3].Table.Rows.Count != 1 || collectionsReport.Figure is null || !collectionsReport.Facts.Any(f => f is { Name: "Schema rules", Value: "1" }))
+    throw new InvalidOperationException($"ArangoDB schema rules were read wrongly: {string.Join("; ", manifestSchema?.Summary ?? [])}");
+Console.WriteLine("ArangoDB indexes, collection figures and schema rules passed.");
+
+// Running and slow queries: a sleeping read on a second connection shows while it runs, then in the slow list
+// (arango-extras.js lowers the slow threshold to 1 second). The app only reads these lists.
+const string sleepy = "FOR p IN parcels FILTER p.state == @state LIMIT 1 RETURN SLEEP(1.5)";
+var sleeping = new ArangoWorkspace(extrasUri).RunAql(sleepy, """{"state":"held"}""", cancellation.Token);
+var during = new ArangoQueries.Reading();
+for (int attempt = 0; attempt < 12 && !during.Running.Any(q => q.Aql == sleepy); attempt++)
+{
+    await Task.Delay(100, cancellation.Token);
+    during = await extras.Queries(cancellation.Token);
+}
+await sleeping;
+var after = await extras.Queries(cancellation.Token);
+if (during.Tracking is not { Enabled: true, SlowThreshold: 1, TrackBindVars: true } || during.Notes.Count > 0 ||
+    !during.Running.Any(q => q is { Aql: sleepy, User: "cowboy_reader", State: "executing", Slow: false } && q.BindVars.Contains("\"held\"")) ||
+    !after.Slow.Any(q => q is { Aql: sleepy, State: "finished", Slow: true, Seconds: >= 1.4 } && q.BindVars.Contains("\"held\"")) ||
+    after.Running.Any(q => q.Aql == sleepy) || ArangoQueries.Report(after).Sections[1].Table.Rows.Count < 1)
+    throw new InvalidOperationException($"ArangoDB running or slow queries were missed: {during.Running.Count} running, {after.Slow.Count} slow, {string.Join(" ", during.Notes)}");
+Console.WriteLine("ArangoDB running and slow queries passed.");
+
+// Profile: the same read-only check as Run, then each step's rows, calls and own time on the drawn plan.
+var profile = await session.ProfileAql("FOR s IN shipments FILTER s.state == @state RETURN s._key", """{"state":"received"}""", cancellation.Token);
+if (profile is not { Rows: 1, More: false, ScannedFull: 53 } || profile.Seconds <= 0 || !profile.Phases.Any(p => p.Phase == "executing") ||
+    !profile.Steps.Any(p => p is { Step.FullScan: true, Step.Detail: "shipments", Items: 1, Filtered: 52, Calls: >= 1 }) ||
+    profile.Steps[^1] is not { Step.Label: "Return", Items: 1 } || profile.Steps.Any(p => p.Seconds < 0 || p.Share is < 0 or > 1) ||
+    profile.Steps.Sum(p => p.Share) is < 0.5 or > 1.0001 || !ArangoQueries.Summary(profile)[0].StartsWith("Ran in ", StringComparison.Ordinal))
+    throw new InvalidOperationException($"The ArangoDB profile was read wrongly: {string.Join(" / ", profile.Steps.Select(ArangoQueries.StepNote))}");
+try { await session.ProfileAql("FOR s IN shipments REMOVE s IN shipments", "", cancellation.Token); throw new InvalidOperationException("A writing AQL query was profiled."); }
+catch (ArgumentException error) when (error.Message.Contains("changes data")) { }
+Console.WriteLine("ArangoDB profile passed.");
 

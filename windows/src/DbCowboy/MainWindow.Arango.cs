@@ -79,9 +79,12 @@ public sealed partial class MainWindow
         AutomationProperties.SetName(bindParameters, "AQL bind parameters");
         var runAql = Button("Run", accent: true);
         var explainAql = Button("Explain");
-        runAql.Name = "ArangoRunAql"; explainAql.Name = "ArangoExplainAql";
+        var profileAql = Button("Profile");
+        runAql.Name = "ArangoRunAql"; explainAql.Name = "ArangoExplainAql"; profileAql.Name = "ArangoProfileAql";
         AutomationProperties.SetName(runAql, "Run AQL query");
         AutomationProperties.SetName(explainAql, "Explain AQL query");
+        AutomationProperties.SetName(profileAql, "Profile AQL query");
+        ToolTipService.SetToolTip(profileAql, "Run the query with profiling and show each plan step's own time and row counts");
         var results = new ListView { SelectionMode = ListViewSelectionMode.Single, ItemContainerStyle = documents.ItemContainerStyle };
         AutomationProperties.SetName(results, "AQL results");
         var resultJson = new TextBox
@@ -103,7 +106,7 @@ public sealed partial class MainWindow
         var resultArea = new Grid();
         resultArea.Children.Add(resultBrowser);
         resultArea.Children.Add(planView);
-        var aqlPanel = EnginePage(Surface(Stack(editor, bindParameters, CommandRow([runAql, explainAql], [aql.Library])), 14), resultSummary, Surface(resultArea, 0, 12));
+        var aqlPanel = EnginePage(Surface(Stack(editor, bindParameters, CommandRow([runAql, explainAql, profileAql], [aql.Library])), 14), resultSummary, Surface(resultArea, 0, 12));
         aqlPanel.Visibility = Visibility.Collapsed;
         IReadOnlyList<JsonElement> aqlRows = [];
         bool aqlMode = false;
@@ -114,8 +117,8 @@ public sealed partial class MainWindow
         int page = 0;
         bool more = false, changing = false;
 
-        Button? explorerOpen = null, servicesOpen = null, searchOpen = null;
-        Action? hideServices = null, hideSearch = null;
+        Button? explorerOpen = null, servicesOpen = null, searchOpen = null, collectionsOpen = null, queriesOpen = null;
+        Action? hideServices = null, hideSearch = null, hideCollections = null, hideQueries = null;
         Func<Grid>? servicesOver = null;
         Action? hideExplorer = null;
         void UpdateControls()
@@ -140,11 +143,13 @@ public sealed partial class MainWindow
             if (explorerOpen is not null) explorerOpen.IsEnabled = idle && graph;
             if (servicesOpen is not null) servicesOpen.IsEnabled = idle && connected;
             if (searchOpen is not null) searchOpen.IsEnabled = idle && connected;
+            if (collectionsOpen is not null) collectionsOpen.IsEnabled = idle && connected;
+            if (queriesOpen is not null) queriesOpen.IsEnabled = idle && connected;
             graphSection.IsEnabled = idle;
             documentsPanel.Visibility = aqlMode || graph ? Visibility.Collapsed : Visibility.Visible;
             aqlPanel.Visibility = aqlMode ? Visibility.Visible : Visibility.Collapsed;
             bool written = !string.IsNullOrWhiteSpace(editor.Text);
-            runAql.IsEnabled = explainAql.IsEnabled = idle && connected && written;
+            runAql.IsEnabled = explainAql.IsEnabled = profileAql.IsEnabled = idle && connected && written;
             aql.IsEnabled = bindParameters.IsEnabled = idle && connected;
             if (server is not null) server.Open.IsEnabled = idle && connected;
             copyResult.IsEnabled = idle && results.SelectedIndex >= 0;
@@ -337,6 +342,8 @@ public sealed partial class MainWindow
             hideExplorer?.Invoke();
             hideServices?.Invoke();
             hideSearch?.Invoke();
+            hideCollections?.Invoke();
+            hideQueries?.Invoke();
             aqlMode = query;
             if (views.Tag is Action<int> select) select(query ? 1 : 0);
             UpdateControls();
@@ -402,6 +409,24 @@ public sealed partial class MainWindow
             statusLine.Text = "Query finished.";
             aql.Record(text, parameters, aqlRows.Count, clock.ElapsedMilliseconds);
         });
+
+        // Profile (README, ArangoDB queries): the query runs read-only with profiling, and the plan shows each step's
+        // own time, rows out against the estimate, and calls.
+        Task ProfileQuery() => Work("Profiling the AQL query…", async token =>
+        {
+            if (arangoSession is not { } session) return;
+            var profile = await session.ProfileAql(editor.Text, bindParameters.Text, token);
+            token.ThrowIfCancellationRequested();
+            planView.Show(profile.Steps.Select(p => new PlanStep(p.Step.Depth, p.Step.Label, p.Step.Detail, p.Calls == 0 ? null : p.Items, p.Step.Cost,
+                p.Step.FullScan, ArangoQueries.StepNote(p))).ToArray(), ArangoQueries.Summary(profile), "out");
+            resultBrowser.Visibility = Visibility.Collapsed;
+            planView.Visibility = Visibility.Visible;
+            var slowest = profile.Steps.OrderByDescending(p => p.Seconds).FirstOrDefault();
+            resultSummary.Text = $"Profiled in {profile.Seconds * 1000:N2} ms · {profile.Rows:N0} rows" + (profile.More ? " and more" : "") +
+                (slowest is { Seconds: > 0 } ? $" · most time in {slowest.Step.Label.ToLowerInvariant()} ({slowest.Share:P0})" : "");
+            statusLine.Text = "Profile ready.";
+        });
+        profileAql.Click += async (_, _) => await ProfileQuery();
 
         address.PasswordChanged += (_, _) => UpdateControls();
         documentsView.Click += (_, _) => ShowMode(false);
@@ -667,13 +692,43 @@ public sealed partial class MainWindow
         search.RefreshRequested += async () => await RunSearch(!string.IsNullOrWhiteSpace(searchText.Text));
         runSearch.Click += async (_, _) => await RunSearch(true);
         searchText.KeyDown += async (_, e) => { if (e.Key == Windows.System.VirtualKey.Enter) { e.Handled = true; await RunSearch(true); } };
-        servicesOver = search.Over;
+        // Collections: every index, the collection figures and schema rules (README, ArangoDB collections).
+        var collectionsPane = new InsightPane(search.Over(), "Collections", "Show every collection's indexes, figures and schema rules",
+            "Indexes of every type with their options and memory, document counts and sizes, and JSON Schema rules");
+        collectionsOpen = collectionsPane.Open;
+        hideCollections = collectionsPane.Hide;
+        Task ReadCollections() => Work("Reading indexes and collection figures…", async token =>
+        {
+            if (arangoSession is not { } current) return;
+            var reading = await current.CollectionDetails(token);
+            token.ThrowIfCancellationRequested();
+            collectionsPane.Show(ArangoCollections.Report(reading));
+            statusLine.Text = $"{reading.Collections.Count:N0} collections · {reading.Indexes.Count:N0} indexes";
+        });
+        collectionsPane.Open.Click += async (_, _) => await ReadCollections();
+        collectionsPane.RefreshRequested += async () => await ReadCollections();
+        // Queries: running and slow AQL queries and the tracking settings (README, ArangoDB queries). Read only.
+        var queriesPane = new InsightPane(collectionsPane.Over(), "Queries", "Show running and slow AQL queries",
+            "AQL queries running now and recent slow ones with their bind variables, and the query tracking settings");
+        queriesOpen = queriesPane.Open;
+        hideQueries = queriesPane.Hide;
+        Task ReadQueries() => Work("Reading running and slow queries…", async token =>
+        {
+            if (arangoSession is not { } current) return;
+            var reading = await current.Queries(token);
+            token.ThrowIfCancellationRequested();
+            queriesPane.Show(ArangoQueries.Report(reading));
+            statusLine.Text = $"{reading.Running.Count:N0} running · {reading.Slow.Count:N0} slow";
+        });
+        queriesPane.Open.Click += async (_, _) => await ReadQueries();
+        queriesPane.RefreshRequested += async () => await ReadQueries();
+        servicesOver = queriesPane.Over;
         hideExplorer = explorer.Hide;
         explorer.Open.Click += async (_, _) => await Explore();
         draw.Click += async (_, _) => await Explore();
         explorer.RefreshRequested += async () => await Explore();
         explorer.Figure.Picked += async id => await Work("Drawing neighbours…", token => Traverse(id, false, token));
-        var layout = EnginePage(strip, header.Root, CommandRow([views], [explorer.Open, servicesOpen!, searchOpen!, server.Open]), statusLine, servicesOver!());
+        var layout = EnginePage(strip, header.Root, CommandRow([views], [explorer.Open, servicesOpen!, searchOpen!, collectionsOpen!, queriesOpen!, server.Open]), statusLine, servicesOver!());
         UpdateControls();
         return layout;
     }
