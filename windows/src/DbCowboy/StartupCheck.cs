@@ -742,6 +742,7 @@ public sealed partial class MainWindow
         if (query.Text != initialFilter) throw new InvalidOperationException("The initial MongoDB connection cleared the prewritten filter.");
         collections.SelectedItem = collections.Items.OfType<MongoWorkspace.Source>().Single(source => source.Name == "shipments");
         await AwaitStartupFixture(() => mongoOperation is null && documents.Items.Count > 0, "MongoDB initial document preview");
+        await VerifyDocumentEditsToggle(MongoRoute, "shipments", () => mongoOperation is null);
         mode.SelectedIndex = 1;
         order.SelectedIndex = 1;
         preview.SelectedIndex = 2;
@@ -1353,6 +1354,7 @@ public sealed partial class MainWindow
         var previousRead = RequireControl<TextBlock>(ArangoRoute, control => control.Name == "ArangoPreviousRead");
         collections.SelectedItem = collections.Items.OfType<ArangoWorkspace.Collection>().Single(item => item.Name == "shipments");
         await Until(() => next.IsEnabled && documents.Items.Count == 50, "first shipments page");
+        await VerifyDocumentEditsToggle(ArangoRoute, "shipments", () => arangoOperation is null);
         Invoke(next);
         await Until(() => previous.IsEnabled && documents.Items.OfType<string>().SequenceEqual(["051", "052", "053"]), "second shipments page");
         field.Text = "state";

@@ -76,6 +76,8 @@ public sealed partial class MainWindow
         var queryDrafts = new[] { "{}", "[]" };
         IReadOnlyList<MongoWorkspace.Source> sources = [];
         int queryMode = 0;
+        // Reviewed document edits (README, MongoDB): staged on the browsed documents of a collection.
+        DocumentEditBar? edits = null;
 
         void ResetQueryDrafts()
         {
@@ -178,8 +180,10 @@ public sealed partial class MainWindow
         }, MongoWorkspace.SplitPassword, () => mongoSession?.DatabaseName);
         connectMongo.Click += async (_, _) => await ConnectMongo();
         address.PasswordChanged += (_, _) => UpdateControls();
-        disconnectMongo.Click += (_, _) =>
+        disconnectMongo.Click += async (_, _) =>
         {
+            if (edits is not null && await edits.BlocksSwitch()) return;
+            edits?.Reset();
             server?.Hide();
             hideExtras?.Invoke();
             mongoSession?.Dispose();
@@ -257,12 +261,13 @@ public sealed partial class MainWindow
             previousPage.IsEnabled = available && paging && currentFind && pageStarts.Length > 1;
             nextPage.IsEnabled = available && paging && currentFind && moreDocuments && shown.Count > 0 && pageStarts[^1] <= int.MaxValue - shown.Count;
             cancelMongo.Visibility = available ? Visibility.Collapsed : Visibility.Visible;
+            edits?.Refresh();
         }
 
-        async Task Work(string description, Func<CancellationToken, Task> action)
+        async Task Work(string description, Func<CancellationToken, Task> action, int seconds = 20)
         {
             if (mongoOperation is not null) return;
-            using var token = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            using var token = new CancellationTokenSource(TimeSpan.FromSeconds(seconds));
             mongoOperation = token;
             notice.Text = description;
             UpdateControls();
@@ -306,7 +311,12 @@ public sealed partial class MainWindow
 
         objectSearch.TextChanged += (_, _) => ShowCollections(sources, (collections.SelectedItem as MongoWorkspace.Source)?.Name);
 
-        Task ConnectMongo() => Work("Connecting to MongoDB…", async token =>
+        async Task ConnectMongo()
+        {
+            if (edits is not null && await edits.BlocksSwitch()) return;
+            await OpenMongo();
+        }
+        Task OpenMongo() => Work("Connecting to MongoDB…", async token =>
         {
             var full = address.Password.Trim();
             var next = new MongoWorkspace(full, database.Text);
@@ -319,6 +329,7 @@ public sealed partial class MainWindow
                 mongoSession?.Dispose();
                 mongoSession = next;
                 attached = true;
+                edits?.Reset();
                 objectSearch.Text = "";
                 ShowCollections(names);
                 if (switching) ResetQueryDrafts();
@@ -400,6 +411,7 @@ public sealed partial class MainWindow
             if (showsQuery) query.Text = queryDrafts[queryMode];
             resultHeading.Text = queryMode switch { 3 => "Validation", 2 => "Indexes", _ => "Documents" };
             SelectSegment(modeSegments, queryMode);
+            edits?.Reset();
             ClearDocuments();
             UpdateControls();
         };
@@ -422,6 +434,7 @@ public sealed partial class MainWindow
             hideExtras?.Invoke();
             var selected = collections.SelectedItem as MongoWorkspace.Source;
             if (selected?.IsView == true && queryMode >= 2) mode.SelectedIndex = 0;
+            edits?.Reset();
             ClearDocuments();
             UpdateControls();
             if (selected is not null) await ReadMongo();
@@ -554,23 +567,35 @@ public sealed partial class MainWindow
         searchText.KeyDown += async (_, e) => { if (e.Key == Windows.System.VirtualKey.Enter) { e.Handled = true; await RunSearch(true); } };
         execute.Click += (_, _) => search.Hide();
         // Change stream, time series, validation rules, GridFS and index health (README, MongoDB views).
-        var extras = BuildMongoExtras(search.Over(), Work, () => mongoSession, () => collections.SelectedItem as MongoWorkspace.Source, text => notice.Text = text);
+        var extras = BuildMongoExtras(search.Over(), (message, operation) => Work(message, operation), () => mongoSession, () => collections.SelectedItem as MongoWorkspace.Source, text => notice.Text = text);
         modeTools.Children.Insert(2, extras.Menu);
         extrasOpen = extras.Menu;
         hideExtras = extras.Hide;
         execute.Click += (_, _) => extras.Hide();
         foreach (var other in new[] { server.Open, schema.Open, search.Open }) other.Click += (_, _) => extras.Hide();
 
+        edits = BuildDocumentEdits(new DocumentEditHost(
+            () => mongoSession,
+            () => queryMode == 0 && mongoSession is not null && collections.SelectedItem is MongoWorkspace.Source source ? source.Name : null,
+            () => queryMode == 0 && selected is not null && selected.TryGetValue("_id", out var id) ? MongoWorkspace.DocumentKey(id) : null,
+            () => mongoOperation is not null,
+            (message, seconds, operation) => Work(message, operation, seconds),
+            text => notice.Text = text,
+            () => ReadMongo(pageStarts.Length > 0 ? pageStarts : null),
+            () => activeEngineConnections.TryGetValue("mongodb", out var active) && active.Production,
+            UpdateControls));
+
         var page = new Grid { RowSpacing = 12 };
-        foreach (var height in new[] { GridLength.Auto, GridLength.Auto, GridLength.Auto, GridLength.Auto, GridLength.Auto, new GridLength(1, GridUnitType.Star) })
+        foreach (var height in new[] { GridLength.Auto, GridLength.Auto, GridLength.Auto, GridLength.Auto, GridLength.Auto, GridLength.Auto, new GridLength(1, GridUnitType.Star) })
             page.RowDefinitions.Add(new() { Height = height });
         page.Children.Add(strip);
         Grid.SetRow(header.Root, 1); page.Children.Add(header.Root);
         Grid.SetRow(modeRow, 2); page.Children.Add(modeRow);
-        Grid.SetRow(filterRow, 3); page.Children.Add(filterRow);
-        Grid.SetRow(notice, 4); page.Children.Add(notice);
+        Grid.SetRow(edits.View, 3); page.Children.Add(edits.View);
+        Grid.SetRow(filterRow, 4); page.Children.Add(filterRow);
+        Grid.SetRow(notice, 5); page.Children.Add(notice);
         var cardHost = extras.Host;
-        Grid.SetRow(cardHost, 5); page.Children.Add(cardHost);
+        Grid.SetRow(cardHost, 6); page.Children.Add(cardHost);
         RenderMongoInspector();
         UpdateControls();
         return page;

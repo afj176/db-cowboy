@@ -306,3 +306,11 @@ if (Environment.GetEnvironmentVariable("DBCOWBOY_MONGO_SEARCH_URI") is { Length:
     Console.WriteLine("MongoDB change stream checks passed.");
 }
 Console.WriteLine("MongoDB collection access, typed BSON, filtering, aggregation, indexes, validation, preview bounds, server status and schema sampling and search passed.");
+// Reviewed document edits (DBCOWBOY_TEST_EDITS=1): on the standalone server (one by one, and the reader refused) and on
+// Atlas local (one transaction).
+if (Environment.GetEnvironmentVariable("DBCOWBOY_TEST_EDITS") == "1")
+{
+    Console.WriteLine(await MongoEditChecks.RunAll(uri, refusalChecked: true));
+    if (Environment.GetEnvironmentVariable("DBCOWBOY_MONGO_SEARCH_URI") is { Length: > 0 } atlasUri)
+        Console.WriteLine(await MongoEditChecks.RunAll(atlasUri, refusalChecked: false));
+}

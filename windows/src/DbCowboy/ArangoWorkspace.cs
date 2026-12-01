@@ -5,7 +5,7 @@ using System.Text.Json;
 
 namespace DbCowboy;
 
-internal sealed class ArangoWorkspace
+internal sealed partial class ArangoWorkspace
 {
     const int pageSize = 50;
     const int responseLimit = 16 * 1024 * 1024;

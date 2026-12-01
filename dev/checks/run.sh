@@ -316,6 +316,9 @@ seed_mongo() {
     dc exec -T atlas mongosh --quiet /fixtures/mongo-search.js
     dc exec -T mongo mongosh --quiet "${root_login[@]}" /fixtures/mongo-extras.js
     dc exec -T atlas mongosh --quiet /fixtures/mongo-extras.js
+    # Reviewed document edits: cowboy_edits and its writer on both servers.
+    dc exec -T mongo mongosh --quiet "${root_login[@]}" /fixtures/mongo-edits.js
+    dc exec -T atlas mongosh --quiet /fixtures/mongo-edits.js
 }
 seed_redis() {
     set -e
@@ -341,7 +344,7 @@ seed_mysql() {
 seed_arango() {
     set -e
     for service in arango arango-vector; do
-        for fixture in arango.js arango-search.js arango-extras.js; do
+        for fixture in arango.js arango-search.js arango-extras.js arango-edits.js; do
             dc exec -T "$service" arangosh --server.endpoint tcp://127.0.0.1:8529 --server.username root \
                 --server.password cowboy-root-fixture --quiet --javascript.execute "/fixtures/$fixture"
         done
@@ -446,12 +449,14 @@ checks_sqlite() {
     has_edition mac && step "macOS: SQLite harness" "${edits[@]}" mac run sqlite
 }
 checks_mongo() {
+    # DBCOWBOY_TEST_EDITS=1: reviewed document edits on cowboy_edits (mongo-edits.js), on the standalone server (one by
+    # one, the reader refused) and on Atlas local (one transaction); the writer's address is derived from the reader's.
     has_edition windows && step "Windows: MongoDB (DbCowboy.MongoChecks)" \
-        envrun DBCOWBOY_MONGO_TEST_URI="$mongo_uri" DBCOWBOY_MONGO_SEARCH_URI="$atlas_uri" win DbCowboy.MongoChecks
+        envrun DBCOWBOY_TEST_EDITS=1 DBCOWBOY_MONGO_TEST_URI="$mongo_uri" DBCOWBOY_MONGO_SEARCH_URI="$atlas_uri" win DbCowboy.MongoChecks
     has_edition linux && step "Linux: --check-mongo" \
-        envrun DBCOWBOY_TEST_MONGO_URI="$mongo_uri" DBCOWBOY_MONGO_SEARCH_URI="$atlas_uri" linux check --check-mongo
+        envrun DBCOWBOY_TEST_EDITS=1 DBCOWBOY_TEST_MONGO_URI="$mongo_uri" DBCOWBOY_MONGO_SEARCH_URI="$atlas_uri" linux check --check-mongo
     has_edition mac && step "macOS: MongoDB harness (with Atlas local change streams)" \
-        envrun DBCOWBOY_TEST_MONGO_URI="$mongo_uri" DBCOWBOY_MONGO_SEARCH_URI="$atlas_uri" mac run mongo
+        envrun DBCOWBOY_TEST_EDITS=1 DBCOWBOY_TEST_MONGO_URI="$mongo_uri" DBCOWBOY_MONGO_SEARCH_URI="$atlas_uri" mac run mongo
 }
 checks_redis() {
     local both=(envrun DBCOWBOY_TEST_REDIS_URI="$redis_uri" DBCOWBOY_TEST_REDIS_CLUSTER_URI="$cluster_uri")
@@ -490,10 +495,12 @@ checks_arango() {
     local port label
     for port in 46529 46530; do
         label="ArangoDB"; [[ $port == 46530 ]] && label="ArangoDB with --vector-index"
+        # DBCOWBOY_TEST_EDITS=1: reviewed document edits on cowboy_edits (arango-edits.js) as cowboy_writer, derived
+        # from the reader's address.
         has_edition windows && step "Windows: $label (DbCowboy.ArangoChecks)" \
-            envrun DBCOWBOY_TEST_ARANGO_URI="$(arango_uri $port)" win DbCowboy.ArangoChecks
+            envrun DBCOWBOY_TEST_EDITS=1 DBCOWBOY_TEST_ARANGO_URI="$(arango_uri $port)" win DbCowboy.ArangoChecks
         has_edition linux && step "Linux: --check-arango on $label" \
-            envrun DBCOWBOY_TEST_ARANGO_URI="$(arango_uri $port)" linux check --check-arango
+            envrun DBCOWBOY_TEST_EDITS=1 DBCOWBOY_TEST_ARANGO_URI="$(arango_uri $port)" linux check --check-arango
         has_edition mac && step "macOS: $label harness" \
             envrun DBCOWBOY_TEST_ARANGO_URI="$(arango_uri $port)" mac run arango
     done

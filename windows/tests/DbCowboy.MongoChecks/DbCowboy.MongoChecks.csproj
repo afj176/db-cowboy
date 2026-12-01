@@ -17,5 +17,7 @@
     <Compile Include="../../src/DbCowboy/SearchHits.cs" Link="SearchHits.cs" />
     <Compile Include="../../src/DbCowboy/Figures.cs" Link="Figures.cs" />
     <Compile Include="../../src/DbCowboy/EngineAddress.cs" Link="EngineAddress.cs" />
+    <Compile Include="../../src/DbCowboy/DocumentEdits.cs" Link="DocumentEdits.cs" />
+    <Compile Include="../../src/DbCowboy/MongoWorkspace.DocumentEdits.cs" Link="MongoWorkspace.DocumentEdits.cs" />
   </ItemGroup>
 </Project>
