@@ -12,13 +12,15 @@
 
 #include "cql_workspace.hpp"
 #include "relational_grid.hpp"
+#include "engine_changes_view.hpp"
 
 #include <functional>
 
 class CqlView : public EnginePage {
     enum class Mode { rows, columns, indexes, query };
     enum class PageMove { first, previous, next };
-    struct Job { std::function<void(GCancellable*)> run; std::function<void()> show; std::string error; };
+    // always: the main-thread part runs even when the operation was cancelled (row edits say what an apply wrote).
+    struct Job { std::function<void(GCancellable*)> run; std::function<void()> show; std::string error; bool always = false; };
     GtkWindow* window;
     GApplication* app;
     GtkWidget *address, *status, *title, *connectButton, *disconnect, *picker, *refresh, *read, *structure;
@@ -37,6 +39,8 @@ class CqlView : public EnginePage {
     unsigned page = 0;
     std::string pageStart;
     std::vector<std::string> previousStarts;
+    // Reviewed row edits (README, Cassandra and ScyllaDB row edits): off until turned on for the open table.
+    std::unique_ptr<StagedRowEdits> edits;
 
     static GtkWidget* caption(const char* message) {
         auto label = gtk_label_new(message);
@@ -80,8 +84,35 @@ class CqlView : public EnginePage {
         for (auto widget : {copy, exportCsv, exportJson}) gtk_widget_set_sensitive(widget, idle && !results.rows.columns.empty());
         if (chart) gtk_widget_set_sensitive(chart, idle && !results.rows.rows.empty());
         gtk_widget_set_visible(cancel, !idle);
+        if (edits) edits->refresh();
     }
-    void work(const char* name, std::function<void(GCancellable*)> runJob, std::function<void()> show) {
+    // The engine for staged row edits, bound to the session open now.
+    std::optional<StagedRowEdits::Engine> editEngine() const {
+        if (!session) return std::nullopt;
+        StagedRowEdits::Engine engine;
+        engine.name = session->engine;
+        engine.castNote = CqlEdits::valueNote();
+        engine.guidance = CqlEdits::guidance(session->engine);
+        engine.describe = [current = session](const std::string& name, GCancellable* cancel) { return current->describe(name, cancel); };
+        engine.capture = [current = session](const std::string& name, EngineChanges::Kind kind, const std::vector<EngineChanges::Cell>& key,
+                                             GCancellable* cancel) { return current->capture(name, kind, key, cancel); };
+        engine.statements = [current = session](const EngineChanges::Table& table, const EngineChanges::Change& change) {
+            return current->statements(table, change);
+        };
+        engine.apply = [current = session, level = readLevel](const std::vector<EngineChanges::Change>& batch, GCancellable* cancel) {
+            current->apply(batch, cancel, level);
+        };
+        engine.reviewValues = [current = session](const EngineChanges::Table& table, const EngineChanges::Change& change) {
+            return current->reviewValues(table, change);
+        };
+        return engine;
+    }
+    bool productionConnection() const {
+        if (!saved || !connectionLibrary() || saved->activeConnection().empty()) return false;
+        const auto item = connectionLibrary()->find(saved->activeConnection());
+        return item && item->production;
+    }
+    void work(const char* name, std::function<void(GCancellable*)> runJob, std::function<void()> show, bool always = false) {
         if (operation) return;
         operation = g_cancellable_new();
         controls();
@@ -92,7 +123,7 @@ class CqlView : public EnginePage {
             auto job = static_cast<Job*>(g_task_get_task_data(G_TASK(asyncResult)));
             const bool visible = view->pageShown;
             if (visible) {
-                if (g_cancellable_is_cancelled(view->operation)) view->message("CQL request cancelled.");
+                if (g_cancellable_is_cancelled(view->operation) && !job->always) view->message("CQL request cancelled.");
                 else if (!job->error.empty()) view->message(job->error);
                 else job->show();
             }
@@ -100,12 +131,12 @@ class CqlView : public EnginePage {
             if (visible) view->controls();
             g_application_release(view->app);
         }, this);
-        g_task_set_task_data(task, new Job{std::move(runJob), std::move(show), {}}, +[](gpointer data) {
+        g_task_set_task_data(task, new Job{std::move(runJob), std::move(show), {}, always}, +[](gpointer data) {
             delete static_cast<Job*>(data);
         });
         g_task_run_in_thread(task, +[](GTask* task, gpointer, gpointer data, GCancellable* token) {
             auto job = static_cast<Job*>(data);
-            try { if (!g_cancellable_is_cancelled(token)) job->run(token); }
+            try { if (!g_cancellable_is_cancelled(token) || job->always) job->run(token); }
             catch (const std::exception& error) { job->error = error.what(); }
             g_task_return_boolean(task, true);
         });
@@ -207,6 +238,7 @@ class CqlView : public EnginePage {
             gtk_drop_down_set_selected(GTK_DROP_DOWN(picker), GTK_INVALID_LIST_POSITION);
             gtk_label_set_text(GTK_LABEL(title), (session->engine + " · " + session->identity()).c_str());
             if (queries) queries->connect(session->identity());
+            if (edits) edits->connectionChanged();
             showCatalogue(std::move(pending->catalogue));
             announceConnected(source, session->engine + " · " + session->identity());
         });
@@ -218,7 +250,7 @@ class CqlView : public EnginePage {
             *pending = current->discover(cancel);
         }, [this, pending] { showCatalogue(std::move(*pending)); });
     }
-    void fetch(Mode mode, PageMove move = PageMove::first) {
+    void fetch(Mode mode, PageMove move = PageMove::first, std::string after = {}) {
         auto source = mode == Mode::query ? query() : table();
         if (!session || source.empty()) return;
         if (move != PageMove::first && (mode != activeMode || source != activeSource)) return;
@@ -253,7 +285,7 @@ class CqlView : public EnginePage {
                 case Mode::indexes: *pending = current->indexes(source, token, cancel); break;
                 case Mode::query: *pending = current->query(source, token, cancel, level); break;
             }
-        }, [this, pending, source, mode, move, token, started] {
+        }, [this, pending, source, mode, move, token, started, after] {
             if (mode == Mode::query && move == PageMove::first && queries)
                 queries->record(source, "", pending->rows.rows.size(), (g_get_monotonic_time() - started) / 1000);
             switch (move) {
@@ -284,6 +316,7 @@ class CqlView : public EnginePage {
             message(mode == Mode::indexes && page == 1 && results.rows.rows.empty() && results.next.empty()
                 ? "No secondary indexes are visible for this table."
                 : "Page " + std::to_string(page) + " · " + std::to_string(results.rows.rows.size()) + units);
+            if (!after.empty()) message(after);
         });
     }
     void exportResults(bool json) {
@@ -321,6 +354,12 @@ public:
         };
         gtk_editable_set_text(GTK_EDITABLE(address), fixture);
         if (!click(connectButton) || !session || table() != "shipments") return false;
+        // Row edits: off on the open table, on and off again without staging anything (README, Cassandra row edits).
+        const auto wait = [&] { return awaitOperation([this] { return operation != nullptr; }); };
+        if (!click(read) || !edits->verifyToggle(wait, "shipments", [this] { return std::string(gtk_label_get_text(GTK_LABEL(status))); })) {
+            g_printerr("CQL row edit toggle regression.\n");
+            return false;
+        }
         auto buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
         const char* sql = "SELECT sequence FROM shipments WHERE depot = 'western'";
         gtk_text_buffer_set_text(buffer, sql, -1);
@@ -424,6 +463,7 @@ public:
         gtk_widget_add_css_class(connectButton, "suggested-action");
         disconnect = button(connection, "Disconnect", G_CALLBACK(+[](CqlView* self) {
             self->session.reset();
+            if (self->edits) self->edits->connectionChanged();
             gtk_editable_set_text(GTK_EDITABLE(self->address), "");
             self->catalogue = {};
             gtk_drop_down_set_model(GTK_DROP_DOWN(self->picker), nullptr);
@@ -618,6 +658,32 @@ public:
         for (auto tool : {previous, next, copy, exportCsv, exportJson, cancel}) gtk_widget_add_css_class(tool, "tool");
         cancelButton = cancel;
         bindWorkspaceShortcuts(panel, run, cancel);
+        StagedRowEdits::Host editHost;
+        editHost.window = window;
+        editHost.work = [this](const char* caption, std::function<void(GCancellable*)> background, std::function<void()> done) {
+            work(caption, std::move(background), std::move(done), true);
+        };
+        editHost.idle = [this] { return !operation && session != nullptr; };
+        editHost.say = [this](const std::string& text) { message(text); };
+        editHost.engine = [this] { return editEngine(); };
+        editHost.connection = [this] { return session ? session->engine + " · " + session->identity() : std::string(); };
+        editHost.production = [this] { return productionConnection(); };
+        editHost.showingRows = [this] { return activeMode == Mode::rows && !activeSource.empty() && activeSource == table(); };
+        editHost.rows = [this]() -> const Result& { return results.rows; };
+        editHost.grid = [this] { return gtk_widget_get_first_child(grid); };
+        editHost.reload = [this](const std::string& text) {
+            // After the apply's operation has finished: read the table's first page again, then say what was written.
+            struct Reload { CqlView* view; std::string text; };
+            g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, +[](gpointer data) -> gboolean {
+                auto reload = static_cast<Reload*>(data);
+                if (reload->view->operation) return G_SOURCE_CONTINUE;
+                if (reload->view->activeMode == Mode::rows && !reload->view->activeSource.empty())
+                    reload->view->fetch(Mode::rows, PageMove::first, reload->text);
+                return G_SOURCE_REMOVE;
+            }, new Reload{this, text}, +[](gpointer data) { delete static_cast<Reload*>(data); });
+        };
+        edits = std::make_unique<StagedRowEdits>(std::move(editHost));
+        gtk_box_append(GTK_BOX(panel), edits->widget());
         grid = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
         gtk_widget_set_vexpand(grid, true);
         gtk_box_append(GTK_BOX(panel), grid);
@@ -630,6 +696,7 @@ public:
         g_signal_connect_swapped(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), "changed",
             G_CALLBACK(+[](CqlView* self) { self->controls(); }), this);
         g_signal_connect_swapped(picker, "notify::selected", G_CALLBACK(+[](CqlView* self) {
+            if (self->edits) self->edits->tableOpened(self->table().empty() ? std::nullopt : std::optional(self->table()));
             if (!self->operation && self->activeMode != Mode::query && !self->activeSource.empty()) {
                 self->resetResults();
                 self->message("Choose Browse rows or Columns and keys.");
