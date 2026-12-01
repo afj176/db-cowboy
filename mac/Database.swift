@@ -58,6 +58,8 @@ struct QueryResult: Sendable {
     var primaryKey: [String] = []
     var rowEditAccess: RowEditAccess?
     var partialProjection = false
+    /// MySQL, MariaDB and SQLite browse pages: each row's key in exact form, for staging row edits.
+    var rowKeys: [[String]] = []
 
     func isNull(row: Int, column: Int) -> Bool {
         nullColumns.indices.contains(row) && nullColumns[row].contains(column)

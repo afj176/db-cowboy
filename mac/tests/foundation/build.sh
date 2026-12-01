@@ -34,14 +34,14 @@ case "$engine" in
     sqlite)
         flags+=(-I "$mac/CSqlite")
         add Figures SqliteSpace SqliteCapabilities SqliteSearch SqliteJson SqliteRtree SqliteTraits SqliteTriggers \
-            SqliteRecent SearchHits ServerOverview SqliteWorkspace ;;
+            SqliteRecent SearchHits ServerOverview EngineChanges SqliteWorkspace ;;
     mongo)
         # CWriter is the harness's own writer for the change stream check; the app only reads.
         flags+=(-I "$mac/CMongo" -I "$here/mongo/CWriter" $(cflags libmongoc-1.0))
         add Figures MongoSchema MongoSearch SearchHits ServerOverview MongoWorkspace MongoExtras MongoExtrasChecks ;;
     mysql)
         flags+=(-I "$mac/CMySql" $(cflags mysqlclient))
-        add Figures MySqlHealth MySqlPlugins MySqlSearch MySqlExtras SearchHits ServerOverview MySqlWorkspace PlanSteps ;;
+        add Figures MySqlHealth MySqlPlugins MySqlSearch MySqlExtras SearchHits ServerOverview EngineChanges MySqlWorkspace PlanSteps ;;
     redis)
         add Figures RedisMemory RedisModules RedisSearch SearchHits ServerOverview RedisWorkspace RedisReply RedisFigures \
             RedisLatency RedisStreams RedisPubSub RedisTypes RedisConsole RedisCluster RedisLive RedisExtras RedisExtrasChecks ;;

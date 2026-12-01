@@ -48,9 +48,17 @@ struct CellInspector: View {
 struct SqlResultTable: View {
     let output: QueryResult
     var options: Binding<ResultGridOptions>? = nil
+    /// The checked rows; a caller that stages row edits passes a binding to read them.
+    var selection: Binding<Set<Int>>? = nil
     @State private var column = 0
     @State private var widths: [Int: CGFloat] = [:]
-    @State private var selectedRows: Set<Int> = []
+    @State private var ownSelection: Set<Int> = []
+    private var selectedRows: Set<Int> {
+        get { selection?.wrappedValue ?? ownSelection }
+        nonmutating set {
+            if let selection { selection.wrappedValue = newValue } else { ownSelection = newValue }
+        }
+    }
     @State private var copyFeedback = ""
     @State private var inspectedCell: InspectedCell?
     @Environment(\.trail) private var theme
