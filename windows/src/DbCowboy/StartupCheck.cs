@@ -930,6 +930,15 @@ public sealed partial class MainWindow
         var healthy = sqliteSession ?? throw new InvalidOperationException($"The SQLite fixture did not open. {notice.Text}");
         if (schema.Items.Count != 4 || !integrity.IsEnabled)
             throw new InvalidOperationException("The SQLite fixture schema or integrity control did not load.");
+        // The JSON, R*Tree, traits and triggers-and-views panes read the fixture; the file is remembered as recent.
+        foreach (var (label, expected) in new[] { ("JSON", "0 JSON columns"), ("R*Tree", "No R*Tree tables in this file."),
+            ("Traits", "ANALYZE hasn't run on this file"), ("Triggers and views", "0 triggers · 1 views") })
+        {
+            InvokeStartupButton(RequireControl<Button>(SqliteRoute, control => Equals(control.Content, label), label), SqliteRoute);
+            await AwaitStartupFixture(() => sqliteOperation is null && notice.Text.Contains(expected, StringComparison.Ordinal), $"SQLite {label} pane");
+        }
+        if (Store.Read<List<SqliteRecentFile>>(SqliteRecent.File) is not [{ } recentFile, ..] || recentFile.Path != Path.GetFullPath(fixture) || recentFile.Bytes <= 0)
+            throw new InvalidOperationException("The opened SQLite file was not remembered as recent.");
         schema.SelectedItem = schema.Items.OfType<SqliteWorkspace.Relation>().Single(relation => relation.Name == "ship\"ments");
         await AwaitStartupFixture(() => next.IsEnabled && !previous.IsEnabled &&
             output.Table is { Rows.Count: 100 } first && first.Rows[0].IsNull("note"), "SQLite first page");
