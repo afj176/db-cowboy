@@ -810,8 +810,13 @@ public:
         requireOriginalFile();
         if (::access(path.c_str(), W_OK) != 0)
             throw std::runtime_error("The SQLite file isn't writable, so the batch can't be applied. Nothing was written.");
-        if (::access(path.parent_path().c_str(), W_OK) != 0)
+        // SQLite writes its journal beside the file: the folder must take a new file.
+        auto probe = (path.parent_path() / ".dbcowboy-write-probe-XXXXXX").string();
+        const auto made = g_mkstemp(probe.data());
+        if (made < 0)
             throw std::runtime_error("The folder holding the SQLite file isn't writable, and SQLite needs it for its journal, so the batch can't be applied. Nothing was written.");
+        ::close(made);
+        ::unlink(probe.c_str());
         Connection connection(*this, cancel, true);
         const auto db = connection.db.get();
         const auto begun = sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr);

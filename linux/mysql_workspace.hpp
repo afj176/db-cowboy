@@ -104,7 +104,6 @@ private:
                 execute("START TRANSACTION READ ONLY");
                 return;
             }
-            execute("SET NAMES utf8mb4 COLLATE utf8mb4_bin");
             execute("SET SESSION innodb_lock_wait_timeout = 5");
             // MariaDB can stop a statement that runs too long; MySQL's max_execution_time covers only SELECT.
             if (std::string_view(mysql_get_server_info(handle.get())).find("MariaDB") != std::string_view::npos)
@@ -1081,11 +1080,11 @@ public:
     // ---- Reviewed row edits (README, MySQL and MariaDB row edits). Browsing stays in the read-only transaction; only
     // apply() opens a write connection, and only for one batch.
 
-    // A column in the form its original value is captured and compared in: the server's text form, or hex for binary
-    // columns, so floats, dates, JSON and bytes compare equal to what was read.
-    static std::string exactForm(const EngineChanges::Column& column, const std::string& prefix = "") {
+    // A column in the form its original value is captured in: the server's text form, or hex for binary columns, so
+    // floats, dates, JSON and bytes compare equal to what was read. compared: the form in a WHERE, byte for byte.
+    static std::string exactForm(const EngineChanges::Column& column, const std::string& prefix = "", bool compared = false) {
         const auto name = prefix + identifier(column.name);
-        return column.binary ? "HEX(" + name + ")" : "CAST(" + name + " AS CHAR)";
+        return column.binary ? "HEX(" + name + ")" : "CAST(" + name + " AS CHAR CHARACTER SET utf8mb4)" + (compared ? " COLLATE utf8mb4_bin" : "");
     }
 
     static bool binaryType(std::string type) {
@@ -1113,7 +1112,7 @@ public:
         else if (type != "BASE TABLE" && type != "SYSTEM VERSIONED")
             table.readOnly = "Only base tables can be edited here; " + name + " is a " + type + ".";
         else if (!(upper == "INNODB" || upper == "ROCKSDB" ||
-                   (upper == "ARIA" && lowerOptions.find("transactional=0") == std::string::npos && (format.empty() || format == "Page"))))
+                   (upper == "ARIA" && lowerOptions.find("transactional=1") != std::string::npos)))
             table.readOnly = EngineChanges::engineReason(engine.empty() ? "unknown" : engine);
         const auto columns = connection.rows("SELECT COLUMN_NAME, COLUMN_TYPE, DATA_TYPE, IS_NULLABLE, COLUMN_DEFAULT IS NOT NULL, EXTRA "
             "FROM information_schema.COLUMNS" + where + " ORDER BY ORDINAL_POSITION", 4096);
@@ -1139,7 +1138,7 @@ public:
         std::set<std::string> unusable;
         for (const auto& row : indexes.rows) {
             const auto column = table.column(row[1]);
-            if (row[2] != "0" || row[3] != "0" || !column || column->nullable) unusable.insert(row[0]);
+            if (row[2] != "0" || !column || column->nullable) unusable.insert(row[0]);
             if (candidates.empty() || candidates.back().first != row[0]) candidates.push_back({row[0], {}});
             candidates.back().second.push_back(row[1]);
         }
@@ -1236,7 +1235,7 @@ public:
             if (column.key) continue;
             const auto original = change.originalValue(column.name);
             if (!original) throw std::runtime_error(table.name + " changed since the row was staged. Discard the change and stage it again.");
-            where += " AND " + exactForm(column) + " <=> ?";
+            where += " AND " + exactForm(column, "", true) + " <=> ?";
             prepared.parameters.push_back(original->type == EngineChanges::Cell::Type::null ? std::nullopt : std::optional(original->bytes));
         }
         prepared.sql = change.kind == Kind::update ? "UPDATE " + target + " SET " + assignments + " WHERE " + where
@@ -1268,7 +1267,7 @@ public:
                 long long matched = 0;
                 try { matched = connection.run(prepared.sql, prepared.parameters); }
                 catch (const StatementError& error) {
-                    if (denied(error) || error.code == 1370 || error.code == 1045) throw EngineChanges::denied(change.table, error.what());
+                    if (denied(error) || error.code == 1045) throw EngineChanges::denied(change.table, error.what());
                     throw std::runtime_error(std::string(EngineChanges::kindName(change.kind)) + " on " + change.table + " failed: " + error.what() +
                         " The entire batch was rolled back.");
                 }

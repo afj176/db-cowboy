@@ -148,7 +148,7 @@ struct Column {
     // The facts the row dialog shows under the name, as PostgreSQL's dialog does.
     std::string facts() const {
         std::string text = name + " · " + type;
-        if (binary) text += " · hex";
+        if (binary) text += " · Hexadecimal";
         if (!nullable) text += " · Required";
         if (autoIncrement) text += " · Assigned automatically";
         else if (hasDefault) text += " · Has a default";
@@ -280,7 +280,7 @@ inline std::string committed(size_t count) {
 // A statement that didn't change exactly one row: the batch is rolled back whole.
 inline std::runtime_error conflict(const Change& change, long long matched) {
     return std::runtime_error(std::string(kindName(change.kind)) + " on " + change.table + " matched " + std::to_string(matched) +
-        (matched == 1 ? " row" : " rows") + ": a row may have changed; the entire batch was rolled back. The staged changes are kept; refresh the table and review them.");
+        " rows: a row may have changed; the entire batch was rolled back.");
 }
 
 inline std::runtime_error denied(const std::string& table, const std::string& detail) {

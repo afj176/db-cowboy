@@ -153,8 +153,7 @@ private:
             describing = false;
             if (table == name && enabled()) info = std::move(*result);
             refresh();
-            say(info && info->readOnly.empty() ? "Row edits are on · changes are staged locally until you review and apply them" :
-                info ? info->readOnly : "");
+            say(info && info->readOnly.empty() ? "Row edits on for " + name : info ? info->readOnly : "");
         });
     }
 
@@ -190,7 +189,7 @@ public:
         auto spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
         gtk_widget_set_hexpand(spacer, true);
         gtk_box_append(GTK_BOX(row), spacer);
-        discardButton = button(row, "Discard…", [this] { confirmDiscard(); });
+        discardButton = button(row, "Discard", [this] { confirmDiscard(); });
         reviewButton = button(row, "Review and apply", [this] { review(); });
         gtk_widget_add_css_class(reviewButton, "suggested-action");
         for (auto tool : {insertButton, editButton, deleteButton, discardButton}) gtk_widget_add_css_class(tool, "tool");
