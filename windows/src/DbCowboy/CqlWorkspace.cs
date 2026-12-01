@@ -114,7 +114,8 @@ internal sealed class CqlWorkspace
         foreach (var (table, columns) in new[]
         {
             ("system_views.clients", "address, port, username, driver_name, driver_version, request_count, connection_stage, keyspace_name"),
-            ("system.clients", "address, port, username, driver_name, driver_version, request_count, connection_stage, keyspace_name")
+            // ScyllaDB's system.clients has no request_count or keyspace_name.
+            ("system.clients", "address, port, username, driver_name, driver_version, connection_stage")
         })
         {
             try
@@ -122,7 +123,7 @@ internal sealed class CqlWorkspace
                 foreach (var row in (await session.ExecuteAsync(new SimpleStatement($"SELECT {columns} FROM {table}").SetConsistencyLevel(ConsistencyLevel.LocalOne))
                     .WaitAsync(token).ConfigureAwait(false)).Take(200))
                 {
-                    string Field(string name) => Convert.ToString(row.GetValue<object>(name), System.Globalization.CultureInfo.InvariantCulture) ?? "";
+                    string Field(string name) => row.GetColumn(name) is null ? "" : Convert.ToString(row.GetValue<object>(name), System.Globalization.CultureInfo.InvariantCulture) ?? "";
                     activity.Rows.Add($"{Field("address")}:{Field("port")}", Field("username"),
                         string.Join(" ", new[] { Field("driver_name"), Field("driver_version") }.Where(part => part.Length > 0)),
                         Field("request_count"), Field("connection_stage"), Field("keyspace_name"));

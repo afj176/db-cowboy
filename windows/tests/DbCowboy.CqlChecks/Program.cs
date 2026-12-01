@@ -142,7 +142,7 @@ Require(query.Rows.Rows.Count == 1 && (string)query.Rows.Rows[0]["note"] == "Shi
 var serverStatus = await session.ServerStatus(deadline.Token);
 Require(serverStatus.Facts.Any(fact => fact.Name == "Engine" && fact.Value == session.Engine) &&
     serverStatus.Facts.Any(fact => fact.Name == "Nodes" && fact.Value == "1") && serverStatus.ActivityNote.Length > 0 &&
-    (session.Engine != "Cassandra" || serverStatus.Activity.Rows.Count >= 1),
+    serverStatus.Activity.Rows.Count >= 1,
     $"CQL server status failed: {serverStatus.ActivityNote}");
 // The data model of the fixture table, and a traced read of one partition.
 var shape = await session.Model(table, deadline.Token);

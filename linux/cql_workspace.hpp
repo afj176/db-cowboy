@@ -619,14 +619,17 @@ public:
             {"Nodes", std::to_string(peers + 1)}, {"Partitioner", partitioner}, {"CQL", value(5)}});
         overview.activity.columns = {"Address", "User", "Driver", "Requests", "Stage", "Keyspace"};
         overview.note = "This server has no clients table to read (it needs Cassandra 4.0 or later, or ScyllaDB).";
-        for (const auto* table : {"system_views.clients", "system.clients"}) {
+        // ScyllaDB's system.clients has no request_count or keyspace_name.
+        for (const auto& [table, full] : {std::pair{"system_views.clients", true}, std::pair{"system.clients", false}}) {
             try {
-                const auto page = execute(session.get(), std::string("SELECT address, port, username, driver_name, driver_version, request_count, connection_stage, keyspace_name FROM ") + table, {}, {}, cancel);
+                const auto page = execute(session.get(), std::string("SELECT address, port, username, driver_name, driver_version, ") +
+                    (full ? "request_count, connection_stage, keyspace_name" : "connection_stage") + " FROM " + table, {}, {}, cancel);
                 for (const auto& client : page.rows.rows) {
-                    if (client.size() < 8 || overview.activity.rows.size() >= 200) break;
+                    if (client.size() < (full ? 8u : 6u) || overview.activity.rows.size() >= 200) break;
                     auto driver = client[3];
                     if (!client[4].empty()) driver += (driver.empty() ? "" : " ") + client[4];
-                    overview.activity.rows.push_back({client[0] + ":" + client[1], client[2], driver, client[5], client[6], client[7]});
+                    overview.activity.rows.push_back({client[0] + ":" + client[1], client[2], driver,
+                        full ? client[5] : "", full ? client[6] : client[5], full ? client[7] : ""});
                     overview.activity.nullColumns.push_back(std::vector<bool>(6, false));
                 }
                 overview.note = "Clients connected to this node.";

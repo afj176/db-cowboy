@@ -313,12 +313,15 @@ struct CqlWorkspace: Sendable {
             ])
             var activity = QueryResult(columns: ["Address", "User", "Driver", "Requests", "Stage", "Keyspace"])
             var note = "This server has no clients table to read (it needs Cassandra 4.0 or later, or ScyllaDB)."
-            for table in ["system_views.clients", "system.clients"] {
+            // ScyllaDB's system.clients has no request_count or keyspace_name.
+            for (table, full) in [("system_views.clients", true), ("system.clients", false)] {
                 do {
-                    let page = try Self.execute(session, "SELECT address, port, username, driver_name, driver_version, request_count, connection_stage, keyspace_name FROM \(table)")
+                    let columns = full ? "request_count, connection_stage, keyspace_name" : "connection_stage"
+                    let page = try Self.execute(session, "SELECT address, port, username, driver_name, driver_version, \(columns) FROM \(table)")
                     activity.rows = page.rows.rows.prefix(200).map { client in
-                        ["\(client[0]):\(client[1])", client[2], [client[3], client[4]].filter { !$0.isEmpty }.joined(separator: " "),
-                         client[5], client[6], client[7]]
+                        let driver = [client[3], client[4]].filter { !$0.isEmpty }.joined(separator: " ")
+                        return full ? ["\(client[0]):\(client[1])", client[2], driver, client[5], client[6], client[7]]
+                            : ["\(client[0]):\(client[1])", client[2], driver, "", client[5], ""]
                     }
                     note = "Clients connected to this node."
                     break
