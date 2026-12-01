@@ -1,4 +1,206 @@
 // `dbcowboy --check-sqlite`. Included inside main.cpp's anonymous namespace.
+// Reviewed row edits on SQLite (README, SQLite row edits), on a file this check builds: a rowid table with generated
+// columns and typed values, a WITHOUT ROWID table, a view and a virtual table. Part of `dbcowboy --check-sqlite`.
+void checkSqliteEdits() {
+    using EngineChanges::Cell;
+    using EngineChanges::Change;
+    using EngineChanges::Kind;
+    auto require = [](bool value, const std::string& error) { if (!value) throw std::runtime_error("SQLite row edits: " + error); };
+    const std::unique_ptr<char, decltype(&g_free)> made(g_dir_make_tmp("dbcowboy-edits-XXXXXX", nullptr), g_free);
+    require(made != nullptr, "could not create a temporary folder.");
+    struct Cleanup {
+        std::filesystem::path directory;
+        ~Cleanup() {
+            std::error_code error;
+            std::filesystem::permissions(directory, std::filesystem::perms::owner_all, std::filesystem::perm_options::add, error);
+            std::filesystem::remove_all(directory, error);
+        }
+    } cleanup{made.get()};
+    const auto file = cleanup.directory / "edits.db";
+    // A plain read-write connection, as another program would have: builds the file and changes it behind the workspace.
+    const auto plain = [&](const std::string& sql) {
+        sqlite3* raw = nullptr;
+        const auto opened = sqlite3_open_v2(file.c_str(), &raw, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
+        std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)> db(raw, sqlite3_close_v2);
+        char* message = nullptr;
+        if (opened != SQLITE_OK || sqlite3_exec(db.get(), sql.c_str(), nullptr, nullptr, &message) != SQLITE_OK) {
+            const std::string text = message ? message : sqlite3_errmsg(db.get());
+            sqlite3_free(message);
+            throw std::runtime_error("SQLite row edits fixture: " + text);
+        }
+    };
+    // One value from the plain connection, with its storage class: "real:0.5", "null", "text:tied".
+    const auto value = [&](const std::string& sql) {
+        sqlite3* raw = nullptr;
+        sqlite3_open_v2(file.c_str(), &raw, SQLITE_OPEN_READONLY, nullptr);
+        std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)> db(raw, sqlite3_close_v2);
+        sqlite3_stmt* statement = nullptr;
+        if (sqlite3_prepare_v2(db.get(), sql.c_str(), -1, &statement, nullptr) != SQLITE_OK)
+            throw std::runtime_error(std::string("SQLite row edits fixture: ") + sqlite3_errmsg(db.get()));
+        std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> held(statement, sqlite3_finalize);
+        if (sqlite3_step(statement) != SQLITE_ROW) return std::string("none");
+        const auto type = sqlite3_column_type(statement, 0);
+        if (type == SQLITE_NULL) return std::string("null");
+        const auto text = reinterpret_cast<const char*>(sqlite3_column_text(statement, 0));
+        return std::string(type == SQLITE_INTEGER ? "integer:" : type == SQLITE_FLOAT ? "real:" : type == SQLITE_BLOB ? "blob:" : "text:") + text;
+    };
+    const auto fingerprint = [&] {
+        std::string bytes;
+        for (const char* suffix : {"", "-wal", "-journal"}) {
+            gchar* contents = nullptr;
+            gsize length = 0;
+            if (g_file_get_contents((file.string() + suffix).c_str(), &contents, &length, nullptr)) bytes.append(contents, length);
+            g_free(contents);
+            bytes += '|';
+        }
+        struct stat attributes {};
+        ::stat(file.c_str(), &attributes);
+        return bytes + std::to_string(attributes.st_mtim.tv_sec) + "." + std::to_string(attributes.st_mtim.tv_nsec);
+    };
+    plain(R"sql(
+        CREATE TABLE items (
+            id INTEGER PRIMARY KEY, name TEXT NOT NULL, price REAL, qty INTEGER DEFAULT 1, data BLOB, note TEXT,
+            doubled REAL GENERATED ALWAYS AS (price * 2) VIRTUAL, shout TEXT GENERATED ALWAYS AS (upper(name)) STORED);
+        INSERT INTO items (id, name, price, qty, data, note) VALUES
+            (1, 'Saddle', 2.5, 3, X'00FF10', NULL), (2, 'Lasso', 0.1, 1, X'CAFE', 'coiled'), (3, 'Spurs', NULL, NULL, NULL, 'x');
+        CREATE TABLE lanes (zone TEXT, code INTEGER, name TEXT, PRIMARY KEY (zone, code)) WITHOUT ROWID;
+        INSERT INTO lanes VALUES ('north', 1, 'North'), ('north', 2, 'North east'), ('south', 1, 'South');
+        CREATE VIEW item_names AS SELECT id, name FROM items;
+        CREATE VIRTUAL TABLE notes USING fts5(body);
+        INSERT INTO notes VALUES ('a note');
+    )sql");
+    const SqliteWorkspace sqlite(file);
+    const auto untouched = fingerprint();
+
+    // Off, browsing and staging only read: the file is byte for byte and time for time the same.
+    const auto overview = sqlite.discover(nullptr);
+    const auto relation = [&](const char* name) {
+        const auto found = std::ranges::find(overview.relations, name, &SqliteWorkspace::Relation::name);
+        require(found != overview.relations.end(), std::string("the fixture has no ") + name + ".");
+        return *found;
+    };
+    const auto items = sqlite.browse(relation("items"), 0, nullptr), lanes = sqlite.browse(relation("lanes"), 0, nullptr);
+    const auto names = sqlite.browse(relation("item_names"), 0, nullptr);
+    require(items.columns.size() == 8 && items.snapshots.size() == 3 && Cell::decode(items.snapshots[1]) == std::vector<Cell>{{Cell::Type::integer, "2"}},
+        "rowid table rows didn't carry their rowid.");
+    require(lanes.snapshots.size() == 3 && lanes.columns.size() == 3 &&
+        Cell::decode(lanes.snapshots[1]) == std::vector<Cell>{{Cell::Type::text, "north"}, {Cell::Type::integer, "2"}},
+        "WITHOUT ROWID rows didn't carry their typed primary key.");
+    require(names.snapshots.empty() && names.rows.size() == 3, "view rows carried keys.");
+    const auto itemTable = sqlite.describe("items", nullptr), laneTable = sqlite.describe("lanes", nullptr);
+    require(itemTable.keyed() && itemTable.rowid && itemTable.key == std::vector<std::string>{"rowid"} &&
+        itemTable.column("doubled")->generated && itemTable.column("shout")->generated && itemTable.column("id")->autoIncrement &&
+        !itemTable.column("name")->nullable && itemTable.column("qty")->hasDefault, "the rowid table was described wrongly.");
+    const auto insertable = itemTable.assignable(Kind::insert);
+    require(insertable.size() == 6 && std::ranges::none_of(insertable, &EngineChanges::Column::generated),
+        "generated columns were offered for assignment.");
+    require(laneTable.keyed() && !laneTable.rowid && laneTable.key == std::vector<std::string>{"zone", "code"} &&
+        laneTable.assignable(Kind::update).size() == 1, "the WITHOUT ROWID table was described wrongly.");
+    const auto view = sqlite.describe("item_names", nullptr), virtualTable = sqlite.describe("notes", nullptr);
+    require(view.readOnly == EngineChanges::viewReason() && virtualTable.readOnly == EngineChanges::virtualReason() && !virtualTable.insertable(),
+        "a view or virtual table wasn't refused with its reason.");
+    auto lasso = sqlite.capture("items", Kind::update, Cell::decode(items.snapshots[1]), nullptr);
+    require(lasso.original.size() == 8 && *lasso.originalValue("price") == Cell{Cell::Type::real, "0.10000000000000001"} &&
+        *lasso.originalValue("data") == Cell{Cell::Type::blob, std::string("\xCA\xFE", 2)} && lasso.originalValue("doubled")->type == Cell::Type::real,
+        "the staged original wasn't captured with its storage classes.");
+    auto northEast = sqlite.capture("lanes", Kind::remove, Cell::decode(lanes.snapshots[1]), nullptr);
+    require(fingerprint() == untouched, "browsing or staging changed the file.");
+
+    // A batch across both tables, applied in one transaction and read back.
+    Change rope{Kind::insert, "items", {{"name", "Rope"}, {"price", "7.25"}, {"note", std::nullopt}}, {}, {}};
+    lasso.values = {{"note", "tied"}, {"price", "0.5"}};
+    auto south = sqlite.capture("lanes", Kind::update, {{Cell::Type::text, "south"}, {Cell::Type::integer, "1"}}, nullptr);
+    south.values = {{"name", "Southbound"}};
+    const auto preview = SqliteWorkspace::statements(itemTable, lasso);
+    require(preview.size() == 1 && preview[0].sql.starts_with("UPDATE main.\"items\" SET \"note\" = ?, \"price\" = ? WHERE \"rowid\" = ? AND \"id\" IS ?") &&
+        preview[0].sql.find("\"doubled\" IS ?") != std::string::npos && preview[0].parameters.size() == 11 &&
+        preview[0].parameters[0] == "'tied'" && preview[0].parameters[2] == "2" && preview[0].parameters[7] == "X'CAFE'",
+        "the reviewed statement or its parameters were wrong: " + (preview.empty() ? std::string() : preview[0].text()));
+    bool refused = false;
+    try { SqliteWorkspace::statements(itemTable, Change{Kind::insert, "items", {{"doubled", "1"}}, {}, {}}); }
+    catch (const std::runtime_error& error) { refused = std::string_view(error.what()).find("generated column") != std::string_view::npos; }
+    require(refused, "a generated column was assignable.");
+    sqlite.apply({rope, lasso, northEast, south}, nullptr);
+    require(value("SELECT qty FROM items WHERE name = 'Rope'") == "integer:1" && value("SELECT price FROM items WHERE name = 'Rope'") == "real:7.25" &&
+        value("SELECT shout FROM items WHERE name = 'Rope'") == "text:ROPE" && value("SELECT note FROM items WHERE id = 2") == "text:tied" &&
+        value("SELECT price FROM items WHERE id = 2") == "real:0.5" && value("SELECT count(*) FROM lanes WHERE zone = 'north'") == "integer:1" &&
+        value("SELECT name FROM lanes WHERE zone = 'south'") == "text:Southbound", "the applied batch didn't read back.");
+
+    // Setting a value it already has still changes one row.
+    auto spurs = sqlite.capture("items", Kind::update, {{Cell::Type::integer, "3"}}, nullptr);
+    spurs.values = {{"name", "Spurs"}};
+    sqlite.apply({spurs}, nullptr);
+
+    // A row changed by another program between staging and apply: the whole batch rolls back, the file as it was.
+    auto saddle = sqlite.capture("items", Kind::update, {{Cell::Type::integer, "1"}}, nullptr);
+    saddle.values = {{"note", "conflict"}};
+    const auto spursGone = sqlite.capture("items", Kind::remove, {{Cell::Type::integer, "3"}}, nullptr);
+    plain("UPDATE items SET qty = 9 WHERE id = 1");
+    const auto beforeConflict = fingerprint();
+    std::string conflict;
+    try { sqlite.apply({spursGone, saddle}, nullptr); }
+    catch (const std::runtime_error& error) { conflict = error.what(); }
+    require(conflict.find("a row may have changed; the entire batch was rolled back") != std::string::npos,
+        "a conflicting batch wasn't refused: " + conflict);
+    require(value("SELECT name FROM items WHERE id = 3") == "text:Spurs" && value("SELECT note FROM items WHERE id = 1") == "null" &&
+        fingerprint().substr(0, beforeConflict.rfind('|')) == beforeConflict.substr(0, beforeConflict.rfind('|')),
+        "a rolled-back batch changed the file.");
+
+    // Read-only files and folders are refused before anything is opened for writing. Root may write anyway, so the
+    // check runs as nobody when it is root.
+    const auto unprivileged = [&](const std::function<std::string()>& attempt) {
+        if (::geteuid() != 0) return attempt();
+        int pipe[2];
+        if (::pipe(pipe) != 0) throw std::runtime_error("SQLite row edits: could not run as an unprivileged user.");
+        const auto child = ::fork();
+        if (child == 0) {
+            ::close(pipe[0]);
+            std::string message = "could not drop privileges";
+            if (::setgid(65534) == 0 && ::setuid(65534) == 0) message = attempt();
+            [[maybe_unused]] const auto written = ::write(pipe[1], message.data(), message.size());
+            ::_exit(0);
+        }
+        ::close(pipe[1]);
+        std::string message;
+        char buffer[512];
+        for (ssize_t read; (read = ::read(pipe[0], buffer, sizeof buffer)) > 0;) message.append(buffer, static_cast<size_t>(read));
+        ::close(pipe[0]);
+        int status = 0;
+        ::waitpid(child, &status, 0);
+        return message;
+    };
+    const auto attemptInsert = [&] {
+        try { sqlite.apply({rope}, nullptr); return std::string("applied"); }
+        catch (const std::exception& error) { return std::string(error.what()); }
+    };
+    namespace fs = std::filesystem;
+    const auto readable = fs::perms::owner_read | fs::perms::group_read | fs::perms::others_read;
+    const auto folder = readable | fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec;
+    fs::permissions(cleanup.directory, folder | fs::perms::owner_write);
+    fs::permissions(file, readable);
+    const auto fileRefusal = unprivileged(attemptInsert);
+    require(fileRefusal.find("The SQLite file isn't writable") != std::string::npos, "a read-only file wasn't refused: " + fileRefusal);
+    fs::permissions(file, readable | fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write);
+    fs::permissions(cleanup.directory, folder);
+    const auto folderRefusal = unprivileged(attemptInsert);
+    require(folderRefusal.find("folder holding the SQLite file isn't writable") != std::string::npos, "a read-only folder wasn't refused: " + folderRefusal);
+    fs::permissions(cleanup.directory, fs::perms::owner_all);
+    fs::permissions(file, fs::perms::owner_read | fs::perms::owner_write);
+    require(value("SELECT count(*) FROM items WHERE name = 'Rope'") == "integer:1", "a refused batch wrote to the file.");
+
+    // A file replaced since it was opened is never written.
+    fs::rename(file, cleanup.directory / "moved.db");
+    fs::copy_file(cleanup.directory / "moved.db", file);
+    std::string replaced;
+    try { sqlite.apply({rope}, nullptr); }
+    catch (const std::runtime_error& error) { replaced = error.what(); }
+    require(replaced.find("Reopen it to continue") != std::string::npos, "a replaced file was written: " + replaced);
+    std::vector<Change> tooMany(EngineChanges::batchLimit + 1, rope);
+    try { sqlite.apply(tooMany, nullptr); replaced.clear(); }
+    catch (const std::runtime_error& error) { replaced = error.what(); }
+    require(replaced.find("at most 1,000") != std::string::npos, "an oversized batch was accepted.");
+}
+
 int runSqliteCheck() {
         try {
             const auto file = g_getenv("DBCOWBOY_TEST_SQLITE_FILE");
@@ -427,7 +629,8 @@ int runSqliteCheck() {
                 catch (const std::invalid_argument&) { continue; }
                 throw std::runtime_error("SQLite accepted a blocked statement.");
             }
-            std::cout << "SQLite file discovery, metadata, typed previews, paging, query plans and read-only checks passed.\n";
+            checkSqliteEdits();
+            std::cout << "SQLite file discovery, metadata, typed previews, paging, query plans, read-only checks and reviewed row edits passed.\n";
             return 0;
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';
