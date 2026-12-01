@@ -283,6 +283,14 @@ inline std::runtime_error conflict(const Change& change, long long matched) {
         " rows: a row may have changed; the entire batch was rolled back.");
 }
 
+// Engines that can't apply a batch in one transaction (Cassandra and ScyllaDB) write change by change and stop at the
+// first conflict or error with this: the first `applied` changes were written and stay written, the view keeps the rest
+// staged, and the message says what was and wasn't written.
+struct PartialApply : std::runtime_error {
+    size_t applied = 0;
+    PartialApply(const std::string& message, size_t written) : std::runtime_error(message), applied(written) {}
+};
+
 inline std::runtime_error denied(const std::string& table, const std::string& detail) {
     return std::runtime_error("This account can't write to the table " + table + "; the entire batch was rolled back. " + detail);
 }

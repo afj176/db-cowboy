@@ -643,11 +643,17 @@ struct EngineReadOnlyPill: View {
     var rowEdits: Bool? = nil
     /// nil for an engine without typed key edits; else whether "Enable edits" is on for the selected Redis key.
     var keyEdits: Bool? = nil
+    /// What the pill says while row edits are on, for an engine that doesn't apply in one transaction (Cassandra, ScyllaDB).
+    var editingNote: String? = nil
     @ObservedObject private var library = EngineConnectionLibrary.shared
+
+    private var editingText: String {
+        editingNote ?? "Inserts, edits and deletes for this table are staged locally and written only after you review and apply them, in one transaction. The query editor stays read-only."
+    }
     @Environment(\.trail) private var theme
 
     private var rowText: String {
-        rowEdits == true ? "Inserts, edits and deletes for this table are staged locally and written only after you review and apply them, in one transaction. The query editor stays read-only."
+        rowEdits == true ? editingText
             : rowEdits == false ? "This \(engine.title) connection is read-only. Turn on Enable row edits above a table's rows to stage changes for review; the query editor stays read-only."
             : "This edition opens \(engine.title) connections read-only. You can browse, filter and inspect; nothing here changes data on the server."
     }

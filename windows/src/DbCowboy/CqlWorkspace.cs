@@ -7,7 +7,7 @@ using Cassandra;
 
 namespace DbCowboy;
 
-internal sealed class CqlWorkspace
+internal sealed partial class CqlWorkspace
 {
     internal sealed record Endpoint(string Host, int Port, string Keyspace, string User, string Password, bool Tls, string Engine);
     internal sealed record Table(string Name, int DefaultTtl, int GraceSeconds)
@@ -15,7 +15,11 @@ internal sealed class CqlWorkspace
         public override string ToString() => Name;
     }
     internal sealed record Catalogue(string Version, string ClusterName, IReadOnlyList<Table> Tables);
-    internal sealed record Page(DataTable Rows, byte[]? Continuation);
+    internal sealed record Page(DataTable Rows, byte[]? Continuation)
+    {
+        /// <summary>For browsed rows: each row's primary key as row edits find it again (CqlWorkspace.Edits.cs).</summary>
+        public IReadOnlyDictionary<DataRow, object?[]>? Keys { get; init; }
+    }
     private readonly Endpoint endpoint;
     public string Identity => $"{(endpoint.Host.Contains(':') ? $"[{endpoint.Host}]" : endpoint.Host)}:{endpoint.Port}/{endpoint.Keyspace}";
     public string Engine => endpoint.Engine;
@@ -495,8 +499,17 @@ internal sealed class CqlWorkspace
     }, token);
 
     public Task<Page> Browse(Table table, byte[]? paging, CancellationToken token) => Read(async session =>
-        Materialize(await Execute(session, Paged($"SELECT * FROM {Identifier(endpoint.Keyspace)}.{Identifier(table.Name)}", paging), token, Level(ReadConsistency))
-            .ConfigureAwait(false)), token);
+    {
+        // Row edits find a browsed row again by its primary key, so the key is read too, exactly, with toJson() after
+        // the table's own columns (in SELECT *'s order) and kept beside the grid instead of in it.
+        var shape = await EditShape(session, table.Name, token).ConfigureAwait(false);
+        if (shape is null)
+            return Materialize(await Execute(session, Paged($"SELECT * FROM {Identifier(endpoint.Keyspace)}.{Identifier(table.Name)}", paging), token,
+                Level(ReadConsistency)).ConfigureAwait(false));
+        var select = string.Join(", ", shape.Columns.Select(c => Identifier(c.Name)).Concat(shape.PrimaryKey.Select(c => $"toJson({Identifier(c.Name)})")));
+        return Materialize(await Execute(session, Paged($"SELECT {select} FROM {Identifier(endpoint.Keyspace)}.{Identifier(table.Name)}", paging), token,
+            Level(ReadConsistency)).ConfigureAwait(false), shape);
+    }, token);
 
     public Task<Page> Query(string sql, byte[]? paging, CancellationToken token)
     {
@@ -519,11 +532,16 @@ internal sealed class CqlWorkspace
     static Task<RowSet> Execute(ISession session, SimpleStatement statement, CancellationToken token, ConsistencyLevel level = ConsistencyLevel.LocalOne) =>
         session.ExecuteAsync(statement.SetConsistencyLevel(level)).Observed(token);
 
-    static Page Materialize(RowSet rows)
+    /// <summary>
+    /// The rows as display strings. With a shape, the last columns are the primary key read with toJson(): kept per
+    /// row in <see cref="Page.Keys"/> in the form row edits use, not shown.
+    /// </summary>
+    static Page Materialize(RowSet rows, CqlEdits.Shape? shape = null)
     {
         var table = new DataTable { Locale = CultureInfo.InvariantCulture };
         var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var column in rows.Columns)
+        var keys = shape is null ? null : new Dictionary<DataRow, object?[]>();
+        foreach (var column in rows.Columns.SkipLast(shape?.PrimaryKey.Count ?? 0))
         {
             var name = column.Name;
             for (int suffix = 2; !used.Add(name); suffix++) name = $"{column.Name} ({suffix})";
@@ -534,9 +552,10 @@ internal sealed class CqlWorkspace
             var values = new object[table.Columns.Count];
             for (var index = 0; index < values.Length; index++)
                 values[index] = row.IsNull(index) ? DBNull.Value : Display(row.GetValue<object>(index), 0);
-            table.Rows.Add(values);
+            var added = table.Rows.Add(values);
+            if (keys is not null && RowKey(row, values.Length, shape!) is { } key) keys[added] = key;
         }
-        return new Page(table, rows.PagingState);
+        return new Page(table, rows.PagingState) { Keys = keys };
     }
 
     static string Display(object? value, int depth)

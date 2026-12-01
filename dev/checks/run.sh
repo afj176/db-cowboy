@@ -355,6 +355,8 @@ seed_cql_server() { # what .github/fixtures/check-cql.sh loads, up to (not inclu
     set -e
     local service=$1
     cq "$service" -f /fixtures/cql.cql
+    # Reviewed row edits: the cowboy_edits keyspace and the cowboy_writer role (after cql.cql, which makes the reader).
+    cq "$service" -f /fixtures/cql-edits.cql
     if [[ $service == cassandra ]]; then
         cq cassandra -e 'GRANT SELECT ON TABLE system_views.clients TO cowboy_reader'
         cq cassandra -f /fixtures/cql-search.cql
@@ -510,7 +512,9 @@ checks_arango() {
 cql_pass() { # label uri [extra env...]
     local label=$1 uri=$2
     shift 2
-    local with=(envrun DBCOWBOY_TEST_CQL_URI="$uri" "$@")
+    # DBCOWBOY_TEST_EDITS=1: reviewed row edits on cowboy_edits (cql-edits.cql); the checks derive the writer's
+    # address from the reader's (role cowboy_writer, password cowboy-cql-writer, keyspace cowboy_edits).
+    local with=(envrun DBCOWBOY_TEST_EDITS=1 DBCOWBOY_TEST_CQL_URI="$uri" "$@")
     has_edition windows && step "Windows: $label (DbCowboy.CqlChecks)" "${with[@]}" win DbCowboy.CqlChecks
     if has_edition linux; then
         step "Linux: --check-cql on $label" "${with[@]}" linux check --check-cql
