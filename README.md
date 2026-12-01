@@ -122,10 +122,14 @@ cpack --config linux/artifacts/CPackConfig.cmake -B linux/artifacts
 ### Checks
 
 The [Native builds](.github/workflows/build.yml) workflow builds, packages and verifies each edition in its own job
-(`windows`, `mac`, `linux`) and runs only the checks that need no database: parsers, charts, packaging, and each app's
-window startup without a server. No job builds or depends on another edition.
+(`windows`, `mac`, `linux`): parsers, charts, packaging, and each app's window startup. The Windows job checks the
+packaged app's startup against PostgreSQL, MongoDB and SQLite on Windows. The `checks` job runs
+[`dev/checks/run.sh`](dev/checks/run.sh), described below, once per engine on Ubuntu, so every engine is checked on
+every edition's data layer in parallel. The `mac-data` job runs the packaged macOS app's own checks and startup
+against Homebrew servers, one engine per runner; it is the slowest part, so a pull request runs it only with the
+`mac-checks` label, and pushes to `main` and releases always do.
 
-Everything that needs a database runs locally with [`dev/checks/run.sh`](dev/checks/run.sh). It needs Docker and, for
+Everything that needs a database also runs locally with [`dev/checks/run.sh`](dev/checks/run.sh). It needs Docker and, for
 the Windows edition, the .NET 10 SDK; run it from Git Bash (or `dev/checks/run.ps1` from PowerShell). It starts
 disposable PostgreSQL (pgvector), MongoDB, MongoDB Atlas local (Search and change streams), Redis and a one-node Redis
 Cluster, MySQL 8.4, MariaDB 11.8 and 11.4, ArangoDB (and a second one with `--vector-index`), Cassandra 5.0 and

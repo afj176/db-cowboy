@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# DB Cowboy's database checks, run locally against disposable servers in Docker (dev/checks/compose.yml).
-# CI builds, packages and verifies the editions; every check that needs a database runs here instead.
+# DB Cowboy's database checks against disposable servers in Docker (dev/checks/compose.yml). Run it locally while
+# working; CI's "checks" job runs it too, once per engine on an Ubuntu runner.
 #
 #   dev/checks/run.sh                                   everything: all engines, all editions
 #   dev/checks/run.sh --engine redis --edition linux    one engine on one edition
@@ -19,6 +19,10 @@
 # Windows checks run on this machine with dotnet; the Linux edition is built and checked in the Linux image; the
 # macOS edition's data layer is compiled with Swift for Linux (mac/tests/foundation) and run in the Swift image.
 # Both images use host networking, so every edition reaches the servers at the same 127.0.0.1 addresses.
+#
+# On a Linux or macOS host the Windows edition's checks still run with dotnet, except what needs Windows itself: the
+# net10.0-windows checks projects (charts, vectors and connections from PostgreSQL) and the published app's startup
+# check. CHECKS_CCACHE_DIR, when set, is a host directory the Linux build uses as its ccache.
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -26,6 +30,8 @@ root=$(cd "$here/../.." && pwd)
 work="$here/.out"
 export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
 native() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
+windows_host=0
+command -v cygpath >/dev/null 2>&1 && windows_host=1
 
 all_engines=(postgres sqlite mongo redis mysql arango cql)
 all_editions=(windows linux mac)
@@ -168,6 +174,7 @@ has_edition mac && image dbcowboy-checks-swift swift.Dockerfile
 linux() { # mode [args]: runs dev/checks/linux.sh in the Linux image with the exported fixture variables
     local flags=()
     for name in $(compgen -e | grep -E '^(DBCOWBOY_|STARTUP_SQLITE)' || true); do flags+=(-e "$name"); done
+    [[ -n "${CHECKS_CCACHE_DIR:-}" ]] && flags+=(-v "$(native "$CHECKS_CCACHE_DIR"):/ccache" -e CCACHE_DIR=/ccache)
     docker run --rm --label "dbcowboy-checks-run=$run_id" --network host --shm-size 256m -v "$src:/src:ro" -v dbcowboy-checks-linux-build:/build \
         -v "$workm:/work" "${flags[@]}" dbcowboy-checks-linux bash /src/dev/checks/linux.sh "$@"
 }
@@ -194,7 +201,9 @@ windows_projects=()
 if has_edition windows; then
     for engine in "${engines[@]}"; do
         case $engine in
-            postgres) windows_projects+=(DbCowboy.Checks DbCowboy.ChartChecks DbCowboy.VectorChecks DbCowboy.ConnectionChecks) ;;
+            postgres)
+                windows_projects+=(DbCowboy.Checks)
+                [[ $windows_host == 1 ]] && windows_projects+=(DbCowboy.ChartChecks DbCowboy.VectorChecks DbCowboy.ConnectionChecks) ;;
             sqlite) windows_projects+=(DbCowboy.SqliteChecks) ;;
             mongo) windows_projects+=(DbCowboy.MongoChecks) ;;
             redis) windows_projects+=(DbCowboy.RedisChecks) ;;
@@ -203,7 +212,7 @@ if has_edition windows; then
             cql) windows_projects+=(DbCowboy.CqlChecks) ;;
         esac
     done
-    if [[ $startup == 1 ]] && ! has_engine sqlite; then windows_projects+=(DbCowboy.SqliteChecks); fi
+    if [[ $startup == 1 && $windows_host == 1 ]] && ! has_engine sqlite; then windows_projects+=(DbCowboy.SqliteChecks); fi
     build_windows() {
         local pids=() status=0
         for project in "${windows_projects[@]}"; do
@@ -221,7 +230,7 @@ if has_edition windows; then
         return $status
     }
     background "Windows: build checks projects" build_windows
-    if [[ $startup == 1 ]]; then
+    if [[ $startup == 1 && $windows_host == 1 ]]; then
         # The app the way the release ships it (self-contained win-x64), for the DB-backed startup check.
         background "Windows: publish the app" dotnet publish "$winroot/windows/src/DbCowboy/DbCowboy.csproj" -c Release \
             -r win-x64 --self-contained true -p:Platform=x64 -p:NuGetAudit=false -nologo -v q -o "$(native "$work/windows-app")"
@@ -430,7 +439,7 @@ checks_postgres() {
     has_edition windows && step "Windows: PostgreSQL (DbCowboy.Checks)" envrun \
         DBCOWBOY_CHECK_CONNECTION="Host=127.0.0.1;Port=46432;Database=dbcowboy_windows_fixture;Username=postgres;Password=cowboy-fixture;SSL Mode=Disable" \
         win DbCowboy.Checks
-    if has_edition windows; then
+    if has_edition windows && [[ $windows_host == 1 ]]; then
         local vectors="Host=127.0.0.1;Port=46432;Database=dbcowboy_vectors;Username=postgres;Password=cowboy-fixture;SSL Mode=Disable"
         step "Windows: charts from PostgreSQL (DbCowboy.ChartChecks)" envrun DBCOWBOY_CHECK_CONNECTION="$vectors" win DbCowboy.ChartChecks
         step "Windows: vectors (DbCowboy.VectorChecks)" envrun DBCOWBOY_CHECK_CONNECTION="$vectors" win DbCowboy.VectorChecks
@@ -588,7 +597,7 @@ staged_cleanup() {
 }
 
 if [[ $startup == 1 ]]; then
-    if has_edition windows; then
+    if has_edition windows && [[ $windows_host == 1 ]]; then
         await "Windows: publish the app" && step "Windows: app --startup-check with the servers" windows_startup
     fi
     # CQL's Linux startup checks ran with the CQL checks, one server at a time, as in CI.

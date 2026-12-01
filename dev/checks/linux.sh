@@ -33,12 +33,20 @@ gui() {
     xvfb-run -a dbus-run-session -- "$@"
 }
 
+configure() {
+    # With CCACHE_DIR (run.sh mounts CHECKS_CCACHE_DIR there), compile through ccache so CI keeps objects between runs.
+    local launcher=()
+    [[ -n "${CCACHE_DIR:-}" ]] && launcher=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+    cmake -S /src/linux -B /build -DCMAKE_BUILD_TYPE=Release -DCPACK_PACKAGE_VERSION=0.0.0 "${launcher[@]}" >/dev/null
+}
+
 case "${1:?mode}" in
     build)
-        cmake -S /src/linux -B /build -DCMAKE_BUILD_TYPE=Release -DCPACK_PACKAGE_VERSION=0.0.0 >/dev/null
-        cmake --build /build --parallel ;;
+        configure
+        cmake --build /build --parallel
+        if [[ -n "${CCACHE_DIR:-}" ]]; then ccache --show-stats; fi ;;
     cql-driver)
-        cmake -S /src/linux -B /build -DCMAKE_BUILD_TYPE=Release -DCPACK_PACKAGE_VERSION=0.0.0 >/dev/null
+        configure
         cmake --build /build --parallel --target cassandra_static ;;
     check)
         "$app" "$2" ;;
