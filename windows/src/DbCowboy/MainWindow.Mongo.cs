@@ -156,7 +156,8 @@ public sealed partial class MainWindow
         var header = ObjectHeader("mongodb");
         ServerPane server = null!;
         Button? schemaOpen = null, searchOpen = null;
-        Action? hideSchema = null, hideSearch = null;
+        Action? hideSchema = null, hideSearch = null, hideExtras = null;
+        Button? extrasOpen = null;
         var modeButtons = operations.Select(option => new Button { Content = option.Content }).ToArray();
         for (int i = 0; i < modeButtons.Length; i++) { int index = i; modeButtons[i].Click += (_, _) => mode.SelectedIndex = index; Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(modeButtons[i], operations[i].Content + " view"); }
         var modeSegments = SegmentedButtons(0, modeButtons);
@@ -180,6 +181,7 @@ public sealed partial class MainWindow
         disconnectMongo.Click += (_, _) =>
         {
             server?.Hide();
+            hideExtras?.Invoke();
             mongoSession?.Dispose();
             mongoSession = null;
             engineTabs.Remove(MongoRoute);
@@ -219,6 +221,7 @@ public sealed partial class MainWindow
             if (server is not null) server.Open.IsEnabled = available && mongoSession is not null;
             if (schemaOpen is not null) schemaOpen.IsEnabled = available && mongoSession is not null && collections.SelectedItem is MongoWorkspace.Source;
             if (searchOpen is not null) searchOpen.IsEnabled = available && mongoSession is not null && collections.SelectedItem is MongoWorkspace.Source { IsView: false };
+            if (extrasOpen is not null) extrasOpen.IsEnabled = available && mongoSession is not null;
             address.IsEnabled = database.IsEnabled = available;
             connectMongo.Content = mongoSession is null ? "Connect" : "Switch connection";
             connectMongo.IsEnabled = available && !string.IsNullOrWhiteSpace(address.Password);
@@ -416,6 +419,7 @@ public sealed partial class MainWindow
             if (repopulating) return;
             hideSchema?.Invoke();
             hideSearch?.Invoke();
+            hideExtras?.Invoke();
             var selected = collections.SelectedItem as MongoWorkspace.Source;
             if (selected?.IsView == true && queryMode >= 2) mode.SelectedIndex = 0;
             ClearDocuments();
@@ -549,6 +553,13 @@ public sealed partial class MainWindow
         runSearch.Click += async (_, _) => await RunSearch(true);
         searchText.KeyDown += async (_, e) => { if (e.Key == Windows.System.VirtualKey.Enter) { e.Handled = true; await RunSearch(true); } };
         execute.Click += (_, _) => search.Hide();
+        // Change stream, time series, validation rules, GridFS and index health (README, MongoDB views).
+        var extras = BuildMongoExtras(search.Over(), Work, () => mongoSession, () => collections.SelectedItem as MongoWorkspace.Source, text => notice.Text = text);
+        modeTools.Children.Insert(2, extras.Menu);
+        extrasOpen = extras.Menu;
+        hideExtras = extras.Hide;
+        execute.Click += (_, _) => extras.Hide();
+        foreach (var other in new[] { server.Open, schema.Open, search.Open }) other.Click += (_, _) => extras.Hide();
 
         var page = new Grid { RowSpacing = 12 };
         foreach (var height in new[] { GridLength.Auto, GridLength.Auto, GridLength.Auto, GridLength.Auto, GridLength.Auto, new GridLength(1, GridUnitType.Star) })
@@ -558,7 +569,7 @@ public sealed partial class MainWindow
         Grid.SetRow(modeRow, 2); page.Children.Add(modeRow);
         Grid.SetRow(filterRow, 3); page.Children.Add(filterRow);
         Grid.SetRow(notice, 4); page.Children.Add(notice);
-        var cardHost = search.Over();
+        var cardHost = extras.Host;
         Grid.SetRow(cardHost, 5); page.Children.Add(cardHost);
         RenderMongoInspector();
         UpdateControls();
