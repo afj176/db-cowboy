@@ -99,3 +99,17 @@ done | client -n 3 --pipe >/dev/null
 client -n 3 GEOADD shape:depots -111.891 40.7608 'Salt Lake City' -116.2023 43.615 Boise -122.6765 45.5231 Portland >/dev/null
 client -n 3 PFADD shape:visitors ada bo cy dee >/dev/null
 for bit in 1 3 4 10; do client -n 3 SETBIT shape:active "$bit" 1 >/dev/null; done
+# Reviewed edits (README, Redis): a writer that may write only keys under edits:*, and a key of each type in database 3
+# for it to edit. The edit checks put these keys back as they are here before they start.
+client ACL SETUSER cowboy_writer reset on '>cowboy-redis-writer' '~edits:*' resetchannels \
+  '+@read' '+@write' '+@transaction' '-@dangerous' '+ping' '+echo' '+select' '+info' '+client|setname' '+client|setinfo' >/dev/null
+client -n 3 SET edits:string 'first draft' >/dev/null
+client -n 3 HSET edits:hash state received destination Boise >/dev/null
+client -n 3 RPUSH edits:list Portland Boise Ogden >/dev/null
+client -n 3 SADD edits:set cold dry >/dev/null
+client -n 3 ZADD edits:zset 1 normal 2 rush >/dev/null
+client -n 3 XADD edits:stream 1-1 state received >/dev/null
+client -n 3 SET edits:expiring soon EX 86400 >/dev/null
+if client COMMAND INFO JSON.SET | grep -qi 'json.set'; then
+  client -n 3 JSON.SET edits:json '$' '{"name":"Durango","route":{"from":"Boise"},"stops":[1,2]}' >/dev/null
+fi

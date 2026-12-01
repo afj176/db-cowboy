@@ -47,12 +47,15 @@ internal sealed partial class RedisWorkspace : IDisposable
 
     readonly ConnectionMultiplexer connection;
     readonly IDatabase database;
+    /// <summary>The endpoint with its password, for the connection reviewed edits apply on (RedisWorkspace.Edits.cs).</summary>
+    readonly Endpoint signIn;
     public Endpoint Target { get; }
 
     RedisWorkspace(ConnectionMultiplexer connection, Endpoint target, bool cluster)
     {
         this.connection = connection;
         database = connection.GetDatabase(target.Database);
+        signIn = target;
         Target = target with { Password = null };
         Cluster = cluster;
     }

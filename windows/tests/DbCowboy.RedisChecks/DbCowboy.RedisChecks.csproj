@@ -26,5 +26,7 @@
     <Compile Include="../../src/DbCowboy/RedisConsole.cs" Link="RedisConsole.cs" />
     <Compile Include="../../src/DbCowboy/RedisCluster.cs" Link="RedisCluster.cs" />
     <Compile Include="../../src/DbCowboy/RedisLive.cs" Link="RedisLive.cs" />
+    <Compile Include="../../src/DbCowboy/RedisEdits.cs" Link="RedisEdits.cs" />
+    <Compile Include="../../src/DbCowboy/RedisWorkspace.Edits.cs" Link="RedisWorkspace.Edits.cs" />
   </ItemGroup>
 </Project>
