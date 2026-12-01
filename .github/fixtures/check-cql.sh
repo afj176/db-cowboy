@@ -43,6 +43,9 @@ for engine in cassandra scylla; do
         fi
         docker cp "$fixture" "$container:/tmp/cowboy-fixture.cql"
         docker exec "$container" cqlsh 127.0.0.1 -u cassandra -p cassandra -f /tmp/cowboy-fixture.cql
+        # Reviewed row edits: the cowboy_edits keyspace and the cowboy_writer role (checked with DBCOWBOY_TEST_EDITS=1).
+        docker cp "$(dirname "$fixture")/cql-edits.cql" "$container:/tmp/cowboy-edits.cql"
+        docker exec "$container" cqlsh 127.0.0.1 -u cassandra -p cassandra -f /tmp/cowboy-edits.cql
         if [[ "$engine" == cassandra ]]; then
             # The Server view lists connected clients from this virtual table (ScyllaDB has system.clients instead).
             docker exec "$container" cqlsh 127.0.0.1 -u cassandra -p cassandra                 -e 'GRANT SELECT ON TABLE system_views.clients TO cowboy_reader'

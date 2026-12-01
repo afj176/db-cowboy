@@ -82,6 +82,8 @@ if [[ ! -s "$directory/log/system.log" || ! -d "$directory/system-data" ]]; then
     exit 1
 fi
 admin -f "$fixture"
+# Reviewed row edits: the cowboy_edits keyspace and the cowboy_writer role (checked with DBCOWBOY_TEST_EDITS=1).
+admin -f "$(dirname "$fixture")/cql-edits.cql"
 admin -e "GRANT SELECT ON KEYSPACE system_traces TO cowboy_reader"
 # Storage-attached indexes and vectors for the Search view (Cassandra 5.0+).
 admin -f "$(dirname "$fixture")/cql-search.cql"
