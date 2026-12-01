@@ -206,6 +206,10 @@ jobs:
           docker exec "$MONGOCONTAINER" mongosh --quiet -u cowboy_root -p cowboy-root-fixture --authenticationDatabase admin /tmp/cowboy-mongo-fixture.js
           docker cp .github/fixtures/mongo-search.js "$ATLASCONTAINER:/tmp/cowboy-mongo-search.js"
           docker exec "$ATLASCONTAINER" mongosh --quiet /tmp/cowboy-mongo-search.js
+          docker cp .github/fixtures/mongo-extras.js "$MONGOCONTAINER:/tmp/cowboy-mongo-extras.js"
+          docker exec "$MONGOCONTAINER" mongosh --quiet -u cowboy_root -p cowboy-root-fixture --authenticationDatabase admin /tmp/cowboy-mongo-extras.js
+          docker cp .github/fixtures/mongo-extras.js "$ATLASCONTAINER:/tmp/cowboy-mongo-extras.js"
+          docker exec "$ATLASCONTAINER" mongosh --quiet /tmp/cowboy-mongo-extras.js
           DBCOWBOY_MONGO_TEST_URI="mongodb://cowboy_reader:cowboy-mongo-fixture@127.0.0.1:$MONGOPORT/cowboy_mongo_fixture" \
             DBCOWBOY_MONGO_SEARCH_URI="mongodb://cowboy_reader:cowboy-mongo-fixture@127.0.0.1:$ATLASPORT/cowboy_search?directConnection=true" \
             dotnet run --project $tests/DbCowboy.MongoChecks -c Release -p:RestoreLockedMode=true
@@ -245,6 +249,9 @@ jobs:
           docker cp .github/fixtures/arango-search.js "$ARANGOCONTAINER:/tmp/cowboy-arango-search.js"
           docker exec "$ARANGOCONTAINER" arangosh --server.endpoint tcp://127.0.0.1:8529 --server.username root \
             --server.password cowboy-root-fixture --quiet --javascript.execute /tmp/cowboy-arango-search.js
+          docker cp .github/fixtures/arango-extras.js "$ARANGOCONTAINER:/tmp/cowboy-arango-extras.js"
+          docker exec "$ARANGOCONTAINER" arangosh --server.endpoint tcp://127.0.0.1:8529 --server.username root \
+            --server.password cowboy-root-fixture --quiet --javascript.execute /tmp/cowboy-arango-extras.js
           DBCOWBOY_TEST_ARANGO_URI="http://cowboy_reader:cowboy-arango-fixture@127.0.0.1:$ARANGOPORT/cowboy_arango_fixture" \
             dotnet run --project $tests/DbCowboy.ArangoChecks -c Release
           # Vector indexes need ArangoDB started with --vector-index, which a service container can't be given.
@@ -254,7 +261,7 @@ jobs:
               --quiet --javascript.execute-string 'print(db._version())' >/dev/null 2>&1; then break; fi
             sleep 2
           done
-          for script in arango.js arango-search.js; do
+          for script in arango.js arango-search.js arango-extras.js; do
             docker cp ".github/fixtures/$script" "$arangovec:/tmp/$script"
             docker exec "$arangovec" arangosh --server.endpoint tcp://127.0.0.1:8529 --server.username root \
               --server.password cowboy-root-fixture --quiet --javascript.execute "/tmp/$script"
@@ -366,6 +373,7 @@ jobs:
           mongosh --quiet --port 55495 admin \
             --eval 'db.createUser({user:"cowboy_root",pwd:"cowboy-root-fixture",roles:["root"]})'
           mongosh --quiet --port 55495 -u cowboy_root -p cowboy-root-fixture --authenticationDatabase admin .github/fixtures/mongo.js
+          mongosh --quiet --port 55495 -u cowboy_root -p cowboy-root-fixture --authenticationDatabase admin .github/fixtures/mongo-extras.js
           export DBCOWBOY_TEST_MONGO_URI='mongodb://cowboy_reader:cowboy-mongo-fixture@127.0.0.1:55495/cowboy_mongo_fixture'
           "$MAC_APP" --check-mongo
           DBCOWBOY_STARTUP_MONGO_URI="$DBCOWBOY_TEST_MONGO_URI" \
@@ -554,6 +562,10 @@ jobs:
           docker exec "$MONGOCONTAINER" mongosh --quiet -u cowboy_root -p cowboy-root-fixture --authenticationDatabase admin /tmp/cowboy-mongo-fixture.js
           docker cp .github/fixtures/mongo-search.js "$ATLASCONTAINER:/tmp/cowboy-mongo-search.js"
           docker exec "$ATLASCONTAINER" mongosh --quiet /tmp/cowboy-mongo-search.js
+          docker cp .github/fixtures/mongo-extras.js "$MONGOCONTAINER:/tmp/cowboy-mongo-extras.js"
+          docker exec "$MONGOCONTAINER" mongosh --quiet -u cowboy_root -p cowboy-root-fixture --authenticationDatabase admin /tmp/cowboy-mongo-extras.js
+          docker cp .github/fixtures/mongo-extras.js "$ATLASCONTAINER:/tmp/cowboy-mongo-extras.js"
+          docker exec "$ATLASCONTAINER" mongosh --quiet /tmp/cowboy-mongo-extras.js
           export DBCOWBOY_TEST_MONGO_URI="mongodb://cowboy_reader:cowboy-mongo-fixture@127.0.0.1:$MONGOPORT/cowboy_mongo_fixture"
           DBCOWBOY_MONGO_SEARCH_URI="mongodb://cowboy_reader:cowboy-mongo-fixture@127.0.0.1:$ATLASPORT/cowboy_search?directConnection=true" \
             linux/artifacts/dbcowboy --check-mongo
@@ -602,6 +614,9 @@ jobs:
           docker cp .github/fixtures/arango-search.js "$ARANGOCONTAINER:/tmp/cowboy-arango-search.js"
           docker exec "$ARANGOCONTAINER" arangosh --server.endpoint tcp://127.0.0.1:8529 --server.username root \
             --server.password cowboy-root-fixture --quiet --javascript.execute /tmp/cowboy-arango-search.js
+          docker cp .github/fixtures/arango-extras.js "$ARANGOCONTAINER:/tmp/cowboy-arango-extras.js"
+          docker exec "$ARANGOCONTAINER" arangosh --server.endpoint tcp://127.0.0.1:8529 --server.username root \
+            --server.password cowboy-root-fixture --quiet --javascript.execute /tmp/cowboy-arango-extras.js
           export DBCOWBOY_TEST_ARANGO_URI="http://cowboy_reader:cowboy-arango-fixture@127.0.0.1:$ARANGOPORT/cowboy_arango_fixture"
           linux/artifacts/dbcowboy --check-arango
           # Vector indexes need ArangoDB started with --vector-index, which a service container can't be given.
@@ -611,7 +626,7 @@ jobs:
               --quiet --javascript.execute-string 'print(db._version())' >/dev/null 2>&1; then break; fi
             sleep 2
           done
-          for script in arango.js arango-search.js; do
+          for script in arango.js arango-search.js arango-extras.js; do
             docker cp ".github/fixtures/$script" "$arangovec:/tmp/$script"
             docker exec "$arangovec" arangosh --server.endpoint tcp://127.0.0.1:8529 --server.username root \
               --server.password cowboy-root-fixture --quiet --javascript.execute "/tmp/$script"
