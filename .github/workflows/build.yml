@@ -240,6 +240,13 @@ jobs:
           docker exec -e MYSQL_PWD=cowboy-root-fixture "$MYSQLCONTAINER" mysql -uroot -e 'source /tmp/cowboy-search.sql'
           docker exec -e MYSQL_PWD=cowboy-root-fixture "$MARIACONTAINER" mariadb -uroot -e 'source /tmp/cowboy-search.sql'
           docker exec -e MYSQL_PWD=cowboy-root-fixture "$MARIACONTAINER" mariadb -uroot -e 'source /tmp/cowboy-vectors.sql'
+          docker cp .github/fixtures/mysql-extras.sql "$MYSQLCONTAINER:/tmp/cowboy-extras.sql"
+          docker cp .github/fixtures/mysql-extras.sql "$MARIACONTAINER:/tmp/cowboy-extras.sql"
+          docker cp .github/fixtures/mariadb-extras.sql "$MARIACONTAINER:/tmp/cowboy-mariadb-extras.sql"
+          docker exec -e MYSQL_PWD=cowboy-root-fixture "$MYSQLCONTAINER" mysql -uroot -e 'source /tmp/cowboy-extras.sql'
+          docker exec -e MYSQL_PWD=cowboy-root-fixture "$MARIACONTAINER" mariadb -uroot -e 'source /tmp/cowboy-extras.sql'
+          docker exec -e MYSQL_PWD=cowboy-root-fixture "$MARIACONTAINER" mariadb -uroot -e 'source /tmp/cowboy-mariadb-extras.sql'
+          export DBCOWBOY_TEST_MYSQL_EXTRAS=1
           (
             export DBCOWBOY_TEST_MYSQL_URI="mysql://cowboy_reader:cowboy-mysql-fixture@127.0.0.1:$MYSQLPORT/cowboy_fixture"
             export DBCOWBOY_TEST_MYSQL_DIGEST_URI="mysql://cowboy_digest_reader:cowboy-mysql-fixture@127.0.0.1:$MYSQLPORT/cowboy_fixture"
@@ -621,6 +628,13 @@ jobs:
           docker exec -e MYSQL_PWD=cowboy-root-fixture "$MYSQLCONTAINER" mysql -uroot -e 'source /tmp/cowboy-search.sql'
           docker exec -e MYSQL_PWD=cowboy-root-fixture "$MARIACONTAINER" mariadb -uroot -e 'source /tmp/cowboy-search.sql'
           docker exec -e MYSQL_PWD=cowboy-root-fixture "$MARIACONTAINER" mariadb -uroot -e 'source /tmp/cowboy-vectors.sql'
+          docker cp .github/fixtures/mysql-extras.sql "$MYSQLCONTAINER:/tmp/cowboy-extras.sql"
+          docker cp .github/fixtures/mysql-extras.sql "$MARIACONTAINER:/tmp/cowboy-extras.sql"
+          docker cp .github/fixtures/mariadb-extras.sql "$MARIACONTAINER:/tmp/cowboy-mariadb-extras.sql"
+          docker exec -e MYSQL_PWD=cowboy-root-fixture "$MYSQLCONTAINER" mysql -uroot -e 'source /tmp/cowboy-extras.sql'
+          docker exec -e MYSQL_PWD=cowboy-root-fixture "$MARIACONTAINER" mariadb -uroot -e 'source /tmp/cowboy-extras.sql'
+          docker exec -e MYSQL_PWD=cowboy-root-fixture "$MARIACONTAINER" mariadb -uroot -e 'source /tmp/cowboy-mariadb-extras.sql'
+          export DBCOWBOY_TEST_MYSQL_EXTRAS=1
           (
             export DBCOWBOY_TEST_MYSQL_URI="mysql://cowboy_reader:cowboy-mysql-fixture@127.0.0.1:$MYSQLPORT/cowboy_fixture"
             export DBCOWBOY_TEST_MYSQL_DIGEST_URI="mysql://cowboy_digest_reader:cowboy-mysql-fixture@127.0.0.1:$MYSQLPORT/cowboy_fixture"
