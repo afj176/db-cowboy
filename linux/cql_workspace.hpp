@@ -47,9 +47,14 @@ class CqlWorkspace {
     }
 
     static void wait(CassFuture* future, GCancellable* cancel, bool statement = false) {
-        do {
-            if (cancel && g_cancellable_is_cancelled(cancel)) throw std::runtime_error("CQL request cancelled.");
-        } while (!cass_future_wait_timed(future, 50000));
+        while (!cass_future_wait_timed(future, 50000)) {
+            if (cancel && g_cancellable_is_cancelled(cancel)) {
+                // Freeing a session while its connect or request is still in flight can block for good inside the
+                // driver, so a cancelled read lets the call finish first; the connect and request timeouts bound it.
+                cass_future_wait(future);
+                break;
+            }
+        }
         if (cancel && g_cancellable_is_cancelled(cancel)) throw std::runtime_error("CQL request cancelled.");
         const auto code = cass_future_error_code(future);
         if (statement && (code == CASS_ERROR_SERVER_INVALID_QUERY || code == CASS_ERROR_SERVER_SYNTAX_ERROR || code == CASS_ERROR_SERVER_UNAVAILABLE)) {

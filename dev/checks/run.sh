@@ -15,7 +15,6 @@
 #   --reuse           use servers left by --keep when they were seeded and are still the same containers
 #   --rebuild-images  rebuild the Linux and Swift images even if they exist
 #   --verbose         stream every check's output (it always goes to dev/checks/.out/logs)
-#   --windows-startup-cql   also give the Windows startup check the Cassandra server (it fails today)
 #
 # Windows checks run on this machine with dotnet; the Linux edition is built and checked in the Linux image; the
 # macOS edition's data layer is compiled with Swift for Linux (mac/tests/foundation) and run in the Swift image.
@@ -32,7 +31,7 @@ all_engines=(postgres sqlite mongo redis mysql arango cql)
 all_editions=(windows linux mac)
 engines=()
 editions=()
-startup=1 keep=0 reuse=0 rebuild=0 verbose=0 windows_startup_cql=0
+startup=1 keep=0 reuse=0 rebuild=0 verbose=0
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -43,7 +42,6 @@ while [[ $# -gt 0 ]]; do
         --reuse) reuse=1; shift ;;
         --rebuild-images) rebuild=1; shift ;;
         --verbose|-v) verbose=1; shift ;;
-        --windows-startup-cql) windows_startup_cql=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
@@ -546,7 +544,7 @@ windows_startup() {
     has_engine arango && export DBCOWBOY_STARTUP_ARANGO_URI="$(arango_uri 46529)"
     # CI never gave the Windows startup check a CQL server, and with one it stops at "CQL page starting at sequence 1"
     # on Cassandra and ScyllaDB alike, so it is opt-in until that is fixed.
-    [[ $windows_startup_cql == 1 ]] && has_engine cql && export DBCOWBOY_STARTUP_CQL_URI="$(cql_uri cassandra 46042)"
+    has_engine cql && export DBCOWBOY_STARTUP_CQL_URI="$(cql_uri cassandra 46042)"
     env | grep '^DBCOWBOY_STARTUP_' | sed 's/:[^:@/]*@/:***@/'
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$here/windows-startup.ps1")" \
         -Executable "$(cygpath -w "$work/windows-app/DbCowboy.exe")" -Report "$(cygpath -w "$scratch/startup-report.txt")"

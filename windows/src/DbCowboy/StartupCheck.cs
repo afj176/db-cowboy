@@ -1218,7 +1218,8 @@ public sealed partial class MainWindow
         var previous = RequireControl<Button>(CqlRoute, control => Equals(control.Content, "Previous page"));
         var copy = RequireControl<Button>(CqlRoute, control => Equals(control.Content, "Copy CSV"));
         var export = RequireControl<Button>(CqlRoute, control => Equals(control.Content, "Export visible rows"));
-        var output = RequireControl<ResultGrid>(CqlRoute, _ => true);
+        // The insight panes over the results have grids of their own, so pick the workspace's result grid by its title.
+        var output = RequireControl<ResultGrid>(CqlRoute, control => control.InitialTitle == "CQL workspace");
         void Invoke(Button button) => InvokeStartupButton(button, CqlRoute);
         async Task RequireSequence(string sequence, int count) =>
             await AwaitStartupFixture(() => editor.Input.IsEnabled && copy.IsEnabled && output.Table is { } table && table.Rows.Count == count &&
