@@ -246,43 +246,45 @@ struct MySqlWorkspace: Sendable {
         }
     }
 
+    /// The system-period columns of a versioned table: from information_schema on MariaDB 11.4+, else from SHOW CREATE
+    /// TABLE (ROW_START and ROW_END when the period is implicit). predicate selects the table's rows in information_schema.
+    private static func systemPeriod(_ connection: Connection, table: String, predicate: String) throws -> (start: String, end: String) {
+        var namedPeriod: (String, String)?
+        do {
+            let metadata = try connection.read("""
+                SELECT COLUMN_NAME, IS_SYSTEM_TIME_PERIOD_START, IS_SYSTEM_TIME_PERIOD_END
+                FROM information_schema.columns \(predicate)
+                AND (IS_SYSTEM_TIME_PERIOD_START = 'YES' OR IS_SYSTEM_TIME_PERIOD_END = 'YES')
+                """, limit: 2)
+            let start = metadata.rows.first { $0[1] == "YES" }?.first
+            let end = metadata.rows.first { $0[2] == "YES" }?.first
+            switch (start, end) {
+            case (nil, nil): break
+            case let (.some(start), .some(end)): namedPeriod = (start, end)
+            default: throw Failure("This account cannot read both system-period columns.")
+            }
+        } catch let error as Failure where error.code == 1054 {
+            // MariaDB before 11.4 does not expose the period flags.
+        }
+        if let namedPeriod { return namedPeriod }
+        // The absence of visible flags may mean implicit periods or column-level grants.
+        let definition: QueryResult
+        do { definition = try connection.read("SHOW CREATE TABLE " + table, limit: 1, textLimit: 1024 * 1024) }
+        catch let error as Failure where [1044, 1142, 1143].contains(error.code ?? 0) {
+            throw Failure("This account cannot verify the system-period columns.")
+        }
+        guard let ddl = definition.rows.first?.last, !ddl.hasSuffix("…") else {
+            throw Failure("MariaDB did not return the complete versioned table definition.")
+        }
+        return try legacySystemPeriod(ddl)
+    }
+
     func versionHistory(_ relation: Relation) throws -> History {
         guard relation.hasVersionHistory else { throw Failure("Select a MariaDB system-versioned table.") }
         return try read { connection in
             let table = "\(Self.identifier(endpoint.database)).\(Self.identifier(relation.name))"
             let predicate = "WHERE CAST(TABLE_SCHEMA AS BINARY) = CAST(DATABASE() AS BINARY) AND CAST(TABLE_NAME AS BINARY) = CAST(\(try connection.quote(relation.name)) AS BINARY)"
-            var namedPeriod: (String, String)?
-            do {
-                let metadata = try connection.read("""
-                    SELECT COLUMN_NAME, IS_SYSTEM_TIME_PERIOD_START, IS_SYSTEM_TIME_PERIOD_END
-                    FROM information_schema.columns \(predicate)
-                    AND (IS_SYSTEM_TIME_PERIOD_START = 'YES' OR IS_SYSTEM_TIME_PERIOD_END = 'YES')
-                    """, limit: 2)
-                let start = metadata.rows.first { $0[1] == "YES" }?.first
-                let end = metadata.rows.first { $0[2] == "YES" }?.first
-                switch (start, end) {
-                case (nil, nil): break
-                case let (.some(start), .some(end)): namedPeriod = (start, end)
-                default: throw Failure("This account cannot read both system-period columns.")
-                }
-            } catch let error as Failure where error.code == 1054 {
-                // MariaDB before 11.4 does not expose the period flags.
-            }
-            let period: (start: String, end: String)
-            if let namedPeriod {
-                period = namedPeriod
-            } else {
-                // The absence of visible flags may mean implicit periods or column-level grants.
-                let definition: QueryResult
-                do { definition = try connection.read("SHOW CREATE TABLE " + table, limit: 1, textLimit: 1024 * 1024) }
-                catch let error as Failure where [1044, 1142, 1143].contains(error.code ?? 0) {
-                    throw Failure("This account cannot verify the system-period columns.")
-                }
-                guard let ddl = definition.rows.first?.last, !ddl.hasSuffix("…") else {
-                    throw Failure("MariaDB did not return the complete versioned table definition.")
-                }
-                period = try Self.legacySystemPeriod(ddl)
-            }
+            let period = try Self.systemPeriod(connection, table: table, predicate: predicate)
             let columns = try connection.read("""
                 SELECT COLUMN_NAME FROM information_schema.columns \(predicate)
                 AND EXTRA NOT LIKE '%INVISIBLE%' ORDER BY ORDINAL_POSITION
@@ -591,6 +593,280 @@ struct MySqlWorkspace: Sendable {
             }
         }
         return SearchRead(targets: names, target: chosen ?? "", report: MySqlSearch.report(reading, search: found, note: ""))
+    }
+
+    // MARK: - Extras (README, MySQL and MariaDB extras): histograms, time travel, replication, schema objects and activity.
+    // Every read runs in the read-only transaction; a part the account or server can't provide is noted with what it
+    // needs, and the rest is still read.
+
+    private static func denied(_ error: Failure) -> Bool { [1044, 1142, 1143, 1227].contains(error.code ?? 0) }
+
+    private static func serverVersion(_ connection: Connection) throws -> (String, Bool) {
+        let version = try connection.read("SELECT VERSION()", limit: 1).rows.first?.first ?? ""
+        return (version, version.contains("MariaDB"))
+    }
+
+    /// Column histograms: MySQL 8.0+ from information_schema.COLUMN_STATISTICS, MariaDB from mysql.column_stats, which
+    /// needs SELECT on it. Columns without one are listed with the statement that would build it.
+    func histograms(chosen: String) throws -> MySqlExtras.HistogramReading {
+        try read { connection in
+            var reading = MySqlExtras.HistogramReading()
+            reading.chosen = chosen
+            (reading.version, reading.mariaDb) = try Self.serverVersion(connection)
+            do {
+                if reading.mariaDb {
+                    let share = Double(try connection.read("SELECT @@analyze_sample_percentage", limit: 1).rows.first?.first ?? "")
+                    var sampling = ""
+                    if let share { sampling = share == 0 ? "Chosen by the server (analyze_sample_percentage = 0)" : MySqlExtras.percent(share / 100) + " of rows (analyze_sample_percentage)" }
+                    for row in try connection.read(MySqlExtras.mariaDbHistogramQuery, limit: 1000, textLimit: 4_000_000).rows {
+                        if let histogram = try? MySqlExtras.parseMariaDb(table: row[0], column: row[1], type: row[2], histogram: row[3], min: row[4], max: row[5],
+                                                                         nulls: Double(row[6]) ?? 0, sampling: sampling) {
+                            reading.histograms.append(histogram)
+                        }
+                    }
+                } else if MySqlExtras.versionNumber(reading.version).major < 8 {
+                    reading.note = "Histograms need MySQL 8.0 or later; this server is MySQL \(reading.version)."
+                } else {
+                    for row in try connection.read(MySqlExtras.mySqlHistogramQuery, limit: 1000, textLimit: 4_000_000).rows {
+                        if let histogram = try? MySqlExtras.parseMySql(table: row[0], column: row[1], json: row[2]) { reading.histograms.append(histogram) }
+                    }
+                }
+            } catch let error as Failure where Self.denied(error) {
+                reading.note = reading.mariaDb ? "Reading MariaDB's histograms needs SELECT on mysql.column_stats, which this account doesn't have."
+                    : "This account can't read information_schema.COLUMN_STATISTICS: \(error.errorDescription ?? "")"
+            } catch let error as Failure where [1109, 1146].contains(error.code ?? 0) {
+                reading.note = "This server keeps no column histograms; they need MySQL 8.0 or MariaDB 10.0 or later."
+            }
+            let have = Set(reading.histograms.map { "\($0.table)\u{0}\($0.column)" })
+            for row in try connection.read(MySqlExtras.histogramColumnQuery, limit: 2000).rows
+            where !have.contains("\(row[0])\u{0}\(row[1])") && MySqlExtras.histogrammable(mariaDb: reading.mariaDb, dataType: row[2].lowercased()) {
+                reading.without.append((row[0], row[1], row[2]))
+            }
+            for row in try connection.read(MySqlExtras.tableRowsQuery, limit: 10_000).rows { reading.tableRows[row[0]] = Int64(row[1]) ?? 0 }
+            return reading
+        }
+    }
+
+    /// A system-versioned table as it was at a moment: FOR SYSTEM_TIME AS OF, at a slider position between the earliest
+    /// row_start and now, or at one of the recorded changes (moment, when it is set).
+    func timeTravel(table: String, fraction: Double, moment: String) throws -> MySqlExtras.TimeTravelReading {
+        try read { connection in
+            var reading = MySqlExtras.TimeTravelReading()
+            (reading.version, reading.mariaDb) = try Self.serverVersion(connection)
+            guard reading.mariaDb else {
+                reading.note = "Time travel reads system-versioned tables (WITH SYSTEM VERSIONING), which MariaDB has and MySQL doesn't."
+                return reading
+            }
+            reading.tables = try connection.read("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() " +
+                "AND TABLE_TYPE = 'SYSTEM VERSIONED' ORDER BY TABLE_NAME", limit: 500).rows.map { $0[0] }
+            guard let first = reading.tables.first else {
+                reading.note = "This database has no system-versioned tables. A table keeps its history once it has ADD SYSTEM VERSIONING; DB Cowboy is read-only, so it doesn't add it."
+                return reading
+            }
+            reading.table = reading.tables.contains(table) ? table : first
+            let name = "\(Self.identifier(endpoint.database)).\(Self.identifier(reading.table))"
+            let predicate = "WHERE CAST(TABLE_SCHEMA AS BINARY) = CAST(DATABASE() AS BINARY) AND CAST(TABLE_NAME AS BINARY) = CAST(\(try connection.quote(reading.table)) AS BINARY)"
+            (reading.start, reading.end) = try Self.systemPeriod(connection, table: name, predicate: predicate)
+            let type = try connection.read("SELECT DATA_TYPE FROM information_schema.COLUMNS \(predicate) AND COLUMN_NAME = \(try connection.quote(reading.start))", limit: 1)
+            if (type.rows.first?.first ?? "").lowercased().contains("int") {
+                reading.note = "\(reading.table) records its history by transaction id, not by time, so it has no moments to travel between."
+                return reading
+            }
+            let start = Self.identifier(reading.start), end = Self.identifier(reading.end), format = "'\(MySqlExtras.momentFormat)'"
+            let range = try connection.read("SELECT DATE_FORMAT(MIN(\(start)), \(format)), DATE_FORMAT(NOW(6), \(format)), " +
+                "TIMESTAMPDIFF(MICROSECOND, MIN(\(start)), NOW(6)) FROM \(name) FOR SYSTEM_TIME ALL", limit: 1)
+            guard let bounds = range.rows.first, !range.isNull(row: 0, column: 0) else {
+                reading.note = "\(reading.table) has no rows and no history yet."
+                return reading
+            }
+            reading.earliest = bounds[0]
+            reading.now = bounds[1]
+            reading.span = Int64(bounds[2]) ?? 0
+            let earliest = try connection.quote(reading.earliest)
+            reading.changes = try connection.read("SELECT DATE_FORMAT(m, \(format)), TIMESTAMPDIFF(MICROSECOND, \(earliest), m) FROM (SELECT \(start) AS m FROM \(name) " +
+                "FOR SYSTEM_TIME ALL UNION SELECT \(end) FROM \(name) FOR SYSTEM_TIME ALL) AS changes WHERE m <= NOW(6) ORDER BY m", limit: 1000).rows
+                .map { MySqlExtras.Change(moment: $0[0], offset: Int64($0[1]) ?? 0) }
+            if !moment.isEmpty, MySqlExtras.isMoment(moment) {
+                let literal = try connection.quote(moment)
+                let at = try connection.read("SELECT DATE_FORMAT(\(literal), \(format)), TIMESTAMPDIFF(MICROSECOND, \(earliest), \(literal))", limit: 1).rows[0]
+                reading.moment = at[0]
+                reading.fraction = reading.span > 0 ? min(1, max(0, Double(Int64(at[1]) ?? 0) / Double(reading.span))) : 1
+            } else {
+                let offset = MySqlExtras.offset(fraction, span: reading.span)
+                reading.moment = try connection.read("SELECT DATE_FORMAT(TIMESTAMPADD(MICROSECOND, \(offset), \(earliest)), \(format))", limit: 1).rows[0][0]
+                reading.fraction = reading.span > 0 ? Double(offset) / Double(reading.span) : 1
+            }
+            guard MySqlExtras.isMoment(reading.moment) else { throw Failure("MariaDB returned an unexpected moment.") }
+            let asOf = "\(name) FOR SYSTEM_TIME AS OF TIMESTAMP \(try connection.quote(reading.moment))"
+            reading.count = Int64(try connection.read("SELECT COUNT(*) FROM \(asOf)", limit: 1).rows[0][0]) ?? 0
+            reading.currentCount = Int64(try connection.read("SELECT COUNT(*) FROM \(name)", limit: 1).rows[0][0]) ?? 0
+            let keys = try connection.read("SELECT COLUMN_NAME FROM information_schema.STATISTICS \(predicate) AND INDEX_NAME = 'PRIMARY' ORDER BY SEQ_IN_INDEX", limit: 64)
+                .rows.map { $0[0] }.filter { $0.caseInsensitiveCompare(reading.end) != .orderedSame }
+            let order = keys.isEmpty ? "" : " ORDER BY " + keys.map(Self.identifier).joined(separator: ", ")
+            reading.rows = try connection.read("SELECT * FROM \(asOf)\(order) LIMIT 201", limit: 200)
+            return reading
+        }
+    }
+
+    /// Replication: the channels this server replicates from, the replicas reading from it, its binary log position and,
+    /// on a Galera node, its wsrep status. Each part says which privilege it needs when the account lacks it.
+    func replication() throws -> MySqlExtras.ReplicationReading {
+        try read { connection in
+            var reading = MySqlExtras.ReplicationReading()
+            (reading.version, reading.mariaDb) = try Self.serverVersion(connection)
+            let (major, minor) = MySqlExtras.versionNumber(reading.version)
+            let patch = Int(reading.version.split(whereSeparator: { !$0.isNumber && $0 != "." }).first?.split(separator: ".").dropFirst(2).first ?? "") ?? 0
+            let replicaWords = !reading.mariaDb && (major > 8 || (major == 8 && minor >= 1) || (major == 8 && minor == 0 && patch >= 22))
+            for row in try connection.read("SHOW GLOBAL VARIABLES WHERE Variable_name IN ('server_id','log_bin','read_only','super_read_only','binlog_format'," +
+                "'gtid_mode','gtid_executed','gtid_binlog_pos','gtid_current_pos','gtid_slave_pos','wsrep_on')", limit: 50, textLimit: 1_000_000).rows {
+                reading.variables[row[0]] = row[1]
+            }
+            if let on = reading.variables["wsrep_on"] { reading.wsrep["wsrep_on"] = on }
+            do {
+                let sql = reading.mariaDb ? "SHOW ALL SLAVES STATUS" : replicaWords ? "SHOW REPLICA STATUS" : "SHOW SLAVE STATUS"
+                reading.channels = MySqlExtras.channels(try connection.read(sql, limit: 100, textLimit: 1_000_000))
+            } catch let error as Failure where Self.denied(error) {
+                reading.channelNote = reading.mariaDb
+                    ? "Reading replication channels needs the SLAVE MONITOR privilege (also called REPLICA MONITOR), which this account doesn't have."
+                    : "Reading replication channels needs the REPLICATION CLIENT privilege, which this account doesn't have."
+            }
+            do { reading.replicas = try connection.read(replicaWords ? "SHOW REPLICAS" : "SHOW SLAVE HOSTS", limit: 200) }
+            catch let error as Failure where Self.denied(error) {
+                reading.replicaNote = reading.mariaDb
+                    ? "Listing connected replicas needs the REPLICATION MASTER ADMIN privilege, which this account doesn't have."
+                    : "Listing connected replicas needs the REPLICATION SLAVE privilege, which this account doesn't have."
+            }
+            if reading.get("log_bin") == "1" || reading.get("log_bin") == "ON" {
+                do {
+                    let sql = reading.mariaDb ? "SHOW BINLOG STATUS" : major > 8 || (major == 8 && minor >= 2) ? "SHOW BINARY LOG STATUS" : "SHOW MASTER STATUS"
+                    do { reading.binaryLog = try connection.read(sql, limit: 10, textLimit: 1_000_000) }
+                    catch let error as Failure where error.code == 1064 {
+                        // MariaDB before 10.5.2 knows only SHOW MASTER STATUS.
+                        reading.binaryLog = try connection.read("SHOW MASTER STATUS", limit: 10, textLimit: 1_000_000)
+                    }
+                } catch let error as Failure where Self.denied(error) {
+                    reading.binaryLogNote = reading.mariaDb
+                        ? "Reading the binary log position needs the BINLOG MONITOR privilege, which this account doesn't have."
+                        : "Reading the binary log position needs the REPLICATION CLIENT privilege, which this account doesn't have."
+                }
+            } else {
+                reading.binaryLogNote = "This server doesn't write a binary log (log_bin is off), so no replica can read from it."
+            }
+            if reading.galera {
+                for row in try connection.read("SHOW GLOBAL STATUS LIKE 'wsrep\\_%'", limit: 500).rows { reading.wsrep[row[0]] = row[1] }
+            }
+            return reading
+        }
+    }
+
+    /// Routines with parameters and bodies, triggers, events with their schedule, MariaDB sequences, invisible indexes,
+    /// generated columns and JSON columns in this database, each with its definition.
+    func objects() throws -> MySqlExtras.ObjectReading {
+        try read { connection in
+            var reading = MySqlExtras.ObjectReading()
+            (reading.version, reading.mariaDb) = try Self.serverVersion(connection)
+            func part(_ read: () throws -> Void) -> String {
+                do { try read(); return "" }
+                catch let error as Failure {
+                    let message = error.errorDescription ?? ""
+                    return Self.denied(error) ? "This account can't read it: \(message)" : message
+                } catch { return error.localizedDescription }
+            }
+            reading.routineNote = part {
+                reading.parameters = try connection.read(MySqlExtras.parameterQuery, limit: 5000).rows.map {
+                    MySqlExtras.Parameter(routine: $0[0], position: Int($0[1]) ?? 0, mode: $0[2], name: $0[3], type: $0[4])
+                }
+                var table = Figures.table(["Name", "Kind", "Signature", "Deterministic", "Data access", "Security", "Definer", "Created", "Last altered", "Definition", "Comment"])
+                for row in try connection.read(MySqlExtras.routineQuery, limit: 1000, textLimit: 1_000_000).rows {
+                    let signature = MySqlExtras.signature(row[0], type: row[1], returns: row[2], parameters: reading.parameters.filter { $0.routine == row[0] })
+                    let definition = row[3].isEmpty ? "Hidden: this account can't read the body" : "CREATE \(signature)\n\(row[3])"
+                    MySqlExtras.addRow(&table, [row[0], row[1], signature, row[4] == "YES" ? "Yes" : "No", row[5], row[6], row[7], row[8], row[9], definition, row[10]])
+                }
+                reading.routines = table
+            }
+            reading.triggerNote = part {
+                var table = Figures.table(["Name", "Table", "Fires", "Order", "Definer", "Created", "Definition"])
+                for row in try connection.read(MySqlExtras.triggerQuery, limit: 1000, textLimit: 1_000_000).rows {
+                    let definition = "CREATE TRIGGER \(MySqlExtras.ident(row[0])) \(row[2]) \(row[3]) ON \(MySqlExtras.ident(row[1])) FOR EACH ROW\n\(row[5])"
+                    MySqlExtras.addRow(&table, [row[0], row[1], "\(row[2]) \(row[3])", row[4], row[6], row[7], definition])
+                }
+                reading.triggers = table
+            }
+            reading.eventNote = part {
+                reading.scheduler = try connection.read("SELECT @@event_scheduler", limit: 1).rows.first?.first ?? ""
+                var table = Figures.table(["Name", "Schedule", "Status", "On completion", "Last run", "Definer", "Time zone", "Definition"])
+                for row in try connection.read(MySqlExtras.eventQuery, limit: 1000, textLimit: 1_000_000).rows {
+                    let schedule = MySqlExtras.schedule(type: row[1], at: row[2], value: row[3], field: row[4], starts: row[5], ends: row[6])
+                    let status = row[7] == "ENABLED" ? "ENABLE" : row[7] == "DISABLED" ? "DISABLE" : row[7]
+                    let definition = "CREATE EVENT \(MySqlExtras.ident(row[0])) ON SCHEDULE \(schedule) \(status)\nDO \(row[10])"
+                    MySqlExtras.addRow(&table, [row[0], schedule, row[7], row[8], row[9].isEmpty ? "Never" : row[9], row[11], row[12], definition])
+                }
+                reading.events = table
+            }
+            if reading.mariaDb {
+                reading.sequenceNote = part {
+                    var table = Figures.table(["Name", "Next value not cached", "Minimum", "Maximum", "Increment", "Cache", "Cycles", "Definition"])
+                    for row in try connection.read(MySqlExtras.sequenceListQuery, limit: 200).rows {
+                        let name = "\(Self.identifier(endpoint.database)).\(Self.identifier(row[0]))"
+                        let create = try connection.read("SHOW CREATE SEQUENCE \(name)", limit: 1, textLimit: 1_000_000)
+                        let state = try connection.read("SELECT next_not_cached_value, minimum_value, maximum_value, increment, cache_size, cycle_option FROM \(name)", limit: 1)
+                        let s = state.rows.first ?? Array(repeating: "", count: 6)
+                        MySqlExtras.addRow(&table, [row[0], s[0], s[1], s[2], s[3], s[4], s[5] == "1" ? "Yes" : "No", create.rows.first?[1] ?? ""])
+                    }
+                    reading.sequences = table
+                }
+            }
+            reading.invisibleNote = part {
+                var table = try connection.read(reading.mariaDb ? MySqlExtras.mariaDbInvisibleQuery : MySqlExtras.mySqlInvisibleQuery, limit: 1000)
+                table.columns.append("To use it again")
+                for i in table.rows.indices {
+                    table.rows[i][3] = table.rows[i][3] == "1" ? "Yes" : "No"
+                    let alter = "ALTER TABLE \(MySqlExtras.ident(table.rows[i][0])) ALTER INDEX \(MySqlExtras.ident(table.rows[i][1])) \(reading.mariaDb ? "NOT IGNORED" : "VISIBLE");"
+                    table.rows[i].append(alter)
+                }
+                reading.invisible = table
+            }
+            if reading.mariaDb && reading.invisibleNote.contains("IGNORED") { reading.invisibleNote = "Ignored indexes need MariaDB 10.6 or later." }
+            reading.generatedNote = part { reading.generated = try connection.read(MySqlExtras.generatedQuery, limit: 2000) }
+            reading.jsonNote = part { reading.json = try connection.read(reading.mariaDb ? MySqlExtras.mariaDbJsonQuery : MySqlExtras.mySqlJsonQuery, limit: 2000) }
+            return reading
+        }
+    }
+
+    /// What each connection is running, for how long and in what state: from performance_schema.threads when the account
+    /// may read it, which lists every connection, else from information_schema.PROCESSLIST, which without the PROCESS
+    /// privilege lists only this account's.
+    func activity(hideSleeping: Bool) throws -> MySqlExtras.ActivityReading {
+        try read { connection in
+            var reading = MySqlExtras.ActivityReading()
+            reading.hideSleeping = hideSleeping
+            reading.version = try Self.serverVersion(connection).0
+            reading.selfId = Int64(try connection.read("SELECT CONNECTION_ID()", limit: 1).rows.first?.first ?? "") ?? 0
+            var why = ""
+            var rows: QueryResult?
+            let enabled = try connection.read("SELECT @@performance_schema", limit: 1).rows.first?.first
+            if enabled == "1" || enabled == "ON" {
+                do {
+                    rows = try connection.read(MySqlExtras.threadQuery, limit: 1000)
+                    reading.source = "performance_schema.threads"
+                    reading.note = "Every client connection and server thread, from performance_schema.threads."
+                } catch let error as Failure where Self.denied(error) {
+                    why = "Reading performance_schema.threads needs SELECT on it, so this list comes from information_schema.PROCESSLIST."
+                }
+            } else {
+                why = "performance_schema is off, so this list comes from information_schema.PROCESSLIST."
+            }
+            if rows == nil {
+                rows = try connection.read(MySqlExtras.processListQuery, limit: 1000)
+                reading.source = "information_schema.PROCESSLIST"
+                reading.note = why + " Without the PROCESS privilege it lists only this account's connections."
+            }
+            reading.connections = (rows?.rows ?? []).map { row in
+                MySqlExtras.Connection(id: Int64(row[0]) ?? 0, user: row[1], host: row[2], database: row[3], command: row[4],
+                                       seconds: Int64(row[5]) ?? 0, state: row[6], statement: row[7], kind: row[8])
+            }
+            return reading
+        }
     }
 
     func statementDigests() throws -> QueryResult {
@@ -904,6 +1180,179 @@ struct MySqlWorkspace: Sendable {
         guard MySqlHealth.latestDeadlock("x\n------------------------\nLATEST DETECTED DEADLOCK\n------------------------\n2026-11-30 10:00:00 0x1\n*** (1) TRANSACTION:\n------------\nTRANSACTIONS\n") ==
                 "2026-11-30 10:00:00 0x1\n*** (1) TRANSACTION:", MySqlHealth.latestDeadlock("no deadlock here").isEmpty else {
             throw Failure("The latest deadlock was not cut from InnoDB status.")
+        }
+        try checkExtras(uri, engine: engine, maria: maria)
+    }
+
+    /// Extras (README, MySQL and MariaDB extras): pure checks first, then the cowboy_extras database (mysql-extras.sql,
+    /// and mariadb-extras.sql on MariaDB) when DBCOWBOY_TEST_MYSQL_EXTRAS is 1, then a replica and its source when given.
+    private static func checkExtras(_ uri: String, engine: String, maria: Bool) throws {
+        let environment = ProcessInfo.processInfo.environment
+        let binary = try MySqlExtras.parseMariaDb(table: "t", column: "c", type: "SINGLE_PREC_HB", histogram: "4080C0", min: "0", max: "100", nulls: 0, sampling: "")
+        let doubled = try MySqlExtras.parseMariaDb(table: "t", column: "c", type: "DOUBLE_PREC_HB", histogram: "FF7F", min: "a", max: "z", nulls: 0.5, sampling: "")
+        guard binary.buckets.count == 4, binary.buckets[0].from == "0", binary.buckets[0].share == 0.25, binary.buckets[0].to.hasPrefix("25.09"),
+              binary.buckets[3].to == "100", doubled.buckets.count == 2, doubled.buckets[0].share == 0.25, doubled.buckets[0].to.hasSuffix("of the range") else {
+            throw Failure("MariaDB binary histograms were read wrongly: \(binary.buckets)")
+        }
+        let histogram = try MySqlExtras.parseMySql(table: "t", column: "c", json: #"{"buckets": [[1, 4, 0.25, 4], [5, 9, 0.75, 5], [10, 12, 0.9, 3]], "null-values": 0.1, "last-updated": "2026-01-02 03:04:05.000000", "sampling-rate": 0.5, "histogram-type": "equi-height", "number-of-buckets-specified": 4, "data-type": "int"}"#)
+        let singleton = try MySqlExtras.parseMySql(table: "t", column: "c", json: #"{"buckets": [["base64:type254:ZWFzdA==", 0.5], ["base64:type254:d2VzdA==", 1.0]], "histogram-type": "singleton"}"#)
+        let drawn = MySqlExtras.histogramColumns(histogram.buckets, rows: 100).marks.filter { $0.kind == "Rect" }.count
+        guard histogram.type == "equi-height", histogram.sampling == "50% of rows", histogram.requested == 4, histogram.nulls == 0.1, histogram.buckets.count == 3,
+              abs(histogram.buckets[1].share - 0.5) < 1e-9, histogram.buckets[2] == MySqlExtras.Bucket(from: "10", to: "12", share: histogram.buckets[2].share, distinct: 3),
+              singleton.buckets.map(\.from) == ["east", "west"], drawn == 3,
+              MySqlExtras.createHistogram(mariaDb: false, table: "a`b", column: "c") == "ANALYZE TABLE `a``b` UPDATE HISTOGRAM ON `c` WITH 32 BUCKETS;",
+              MySqlExtras.createHistogram(mariaDb: true, table: "t", column: "c") == "ANALYZE TABLE `t` PERSISTENT FOR COLUMNS (`c`) INDEXES ();",
+              !MySqlExtras.histogrammable(mariaDb: false, dataType: "json"), MySqlExtras.histogrammable(mariaDb: true, dataType: "longtext") else {
+            throw Failure("MySQL histograms were read or drawn wrongly: \(histogram.buckets) \(singleton.buckets)")
+        }
+        var status = Figures.table(["Connection_name", "Master_Host", "Master_Port", "Slave_IO_Running", "Slave_SQL_Running", "Seconds_Behind_Master",
+                                    "Gtid_IO_Pos", "Gtid_Slave_Pos", "Last_IO_Errno", "Last_IO_Error", "Last_SQL_Errno", "Last_SQL_Error", "Slave_SQL_Running_State"])
+        status.rows = [["east", "db1", "3307", "Connecting", "Yes", "NULL", "0-1-5", "0-1-4", "2003", "Can't connect", "0", "", ""]]
+        status.nullColumns = [[5]]
+        let channel = MySqlExtras.channels(status)[0]
+        guard channel == MySqlExtras.Channel(name: "east", source: "db1:3307", io: "Connecting", sql: "Yes", lag: "", gtid: "received 0-1-5 · applied 0-1-4",
+                                             state: "", ioError: "2003: Can't connect", sqlError: ""), !MySqlExtras.healthy(channel) else {
+            throw Failure("Replication channels were read wrongly: \(channel)")
+        }
+        let function = MySqlExtras.signature("f", type: "FUNCTION", returns: "int", parameters: [MySqlExtras.Parameter(routine: "f", position: 1, mode: "IN", name: "a", type: "int")])
+        let procedure = MySqlExtras.signature("p", type: "PROCEDURE", returns: "", parameters: [MySqlExtras.Parameter(routine: "p", position: 2, mode: "OUT", name: "b", type: "int"),
+                                                                                                MySqlExtras.Parameter(routine: "p", position: 1, mode: "IN", name: "a", type: "int")])
+        guard function == "FUNCTION `f`(`a` int) RETURNS int", procedure == "PROCEDURE `p`(IN `a` int, OUT `b` int)",
+              MySqlExtras.schedule(type: "RECURRING", at: "", value: "1", field: "DAY", starts: "2030-01-01 00:00:00", ends: "") == "EVERY 1 DAY STARTS '2030-01-01 00:00:00'",
+              MySqlExtras.schedule(type: "RECURRING", at: "", value: "1 2", field: "DAY_HOUR", starts: "", ends: "2031-01-01 00:00:00") == "EVERY '1 2' DAY_HOUR ENDS '2031-01-01 00:00:00'",
+              MySqlExtras.schedule(type: "ONE TIME", at: "2030-01-01 00:00:00", value: "", field: "", starts: "", ends: "") == "AT '2030-01-01 00:00:00'",
+              MySqlExtras.offset(0.5, span: 1000) == 500, MySqlExtras.offset(2, span: 1000) == 1000, MySqlExtras.offset(.nan, span: 10) == 10,
+              MySqlExtras.isMoment("2024-06-01 00:00:00.000000"), !MySqlExtras.isMoment("2024-06-01' OR 1"),
+              MySqlExtras.percent(1) == "100%", MySqlExtras.percent(0.125) == "12.5%", MySqlExtras.percent(0.0025) == "0.25%" else {
+            throw Failure("Routine signatures, event schedules or the time travel slider were wrong.")
+        }
+        if environment["DBCOWBOY_TEST_MYSQL_EXTRAS"] == "1" {
+            let session = try MySqlWorkspace(address: uri.replacingOccurrences(of: "/cowboy_fixture", with: "/cowboy_extras"))
+            try checkExtrasFixture(session, uri: uri.replacingOccurrences(of: "/cowboy_fixture", with: "/cowboy_extras"), engine: engine, maria: maria)
+            if maria, let limited = environment["DBCOWBOY_TEST_MARIADB_HISTORY_LIMITED_URI"] {
+                let denied = try MySqlWorkspace(address: limited).histograms(chosen: "")
+                guard denied.histograms.isEmpty, denied.note.contains("SELECT on mysql.column_stats") else {
+                    throw Failure("MariaDB histograms without the grant were reported wrongly: \(denied.note)")
+                }
+            }
+        }
+        // Replication on a real replica and on its source (local only: a source and replica container pair, read with an
+        // account that has the monitoring privileges). Each is checked on its own, so each can run where it is reachable.
+        if let replicaUri = environment["DBCOWBOY_TEST_MYSQL_REPLICA_URI"] {
+            let onReplica = try MySqlWorkspace(address: replicaUri).replication()
+            let report = MySqlExtras.replicationReport(onReplica)
+            guard let link = onReplica.channels?.first, onReplica.channels?.count == 1, link.io == "Yes", link.sql == "Yes", link.lag == "0",
+                  link.ioError.isEmpty, link.sqlError.isEmpty, !link.source.isEmpty, link.gtid.contains("applied"),
+                  MySqlExtras.role(onReplica).hasPrefix("Replica of " + link.source),
+                  report.facts.contains(where: { $0.name == "Read only" && $0.value == "Yes" }), report.figure?.marks.contains(where: { $0.role == "teal" }) == true,
+                  report.sections[0].table.rows.count == 1 else {
+                throw Failure("Replication on a real replica was read wrongly: \(MySqlExtras.role(onReplica)) \(onReplica.channelNote)")
+            }
+        }
+        if let sourceUri = environment["DBCOWBOY_TEST_MYSQL_SOURCE_URI"] {
+            let onSource = try MySqlWorkspace(address: sourceUri).replication()
+            let report = MySqlExtras.replicationReport(onSource)
+            guard onSource.channels?.isEmpty == true, onSource.replicas?.rows.count == 1, onSource.binaryLog?.rows.count == 1,
+                  MySqlExtras.role(onSource).contains("Source for 1 replica"), report.sections[1].table.rows.count == 1,
+                  report.figure?.marks.contains(where: { $0.role == "series:0" }) == true else {
+                throw Failure("Replication on a source was read wrongly: \(MySqlExtras.role(onSource)) \(onSource.replicaNote) \(onSource.binaryLogNote)")
+            }
+        }
+    }
+
+    private static func checkExtrasFixture(_ session: MySqlWorkspace, uri: String, engine: String, maria: Bool) throws {
+        // Histograms: equi-height and singleton on MySQL, JSON_HB on MariaDB; every other column says how to build one.
+        let histograms = try session.histograms(chosen: "parcels.zone")
+        guard histograms.note.isEmpty, let weight = histograms.histograms.first(where: { $0.name == "parcels.weight" }),
+              let zone = histograms.histograms.first(where: { $0.name == "parcels.zone" }) else {
+            throw Failure("\(engine) histograms were missing: \(histograms.note)")
+        }
+        let report = MySqlExtras.histogramReport(histograms)
+        let total = weight.buckets.reduce(0) { $0 + $1.share }
+        let typed = maria ? weight.type == "JSON_HB" && weight.sampling.contains("100")
+            : weight.type == "equi-height" && weight.sampling == "100% of rows" && zone.type == "singleton"
+        let create = MySqlExtras.createHistogram(mariaDb: maria, table: "parcels", column: "id")
+        guard weight.buckets.count == 8, weight.buckets.first?.from == "0", weight.buckets.last?.to == "100", abs(total - 1) < 0.02,
+              weight.buckets.allSatisfy({ $0.distinct > 0 }), !weight.updated.isEmpty, zone.buckets.map(\.from) == ["east", "north", "south", "west"],
+              zone.buckets.allSatisfy({ abs($0.share - 0.25) < 1e-6 }), typed,
+              histograms.without.contains(where: { $0.table == "parcels" && $0.column == "id" }), !histograms.without.contains(where: { $0.column == "weight" }),
+              histograms.without.contains(where: { $0.column == "details" }) == maria,
+              report.facts.contains(where: { $0.name == "Column" && $0.value == "parcels.zone" }),
+              report.figure?.marks.filter({ $0.role == "series:0" }).count == 4, report.sections[2].table.rows.contains(where: { $0[3] == create }) else {
+            throw Failure("\(engine) histograms were read wrongly: \(histograms.histograms.map { "\($0.name):\($0.type):\($0.buckets)" })")
+        }
+        // Time travel: MariaDB's prices table at each recorded change; MySQL says it has no system versioning.
+        let travel = try session.timeTravel(table: "", fraction: 1, moment: "")
+        if maria {
+            guard travel.tables == ["prices"], travel.changes.map({ String($0.moment.prefix(10)) }) == ["2024-01-01", "2024-06-01", "2025-01-01"],
+                  travel.changes[0].offset == 0, travel.count == 2, travel.currentCount == 2, travel.moment == travel.now, travel.fraction == 1 else {
+                throw Failure("MariaDB time travel read the range wrongly: \(travel.note) \(travel.changes)")
+            }
+            let middle = try session.timeTravel(table: "prices", fraction: 0, moment: travel.changes[1].moment)
+            let earliest = try session.timeTravel(table: "prices", fraction: 0, moment: "")
+            let halfway = try session.timeTravel(table: "prices", fraction: 0.5, moment: "")
+            let travelReport = MySqlExtras.timeTravelReport(middle)
+            let prices = middle.rows?.rows.map { "\($0[0]):\($0[2])" } ?? []
+            guard middle.count == 3, prices == ["1:5.50", "2:6.00", "3:7.00"],
+                  abs(middle.fraction - Double(travel.changes[1].offset) / Double(middle.span)) < 1e-3,
+                  earliest.moment == earliest.earliest, earliest.count == 2, earliest.rows?.rows.map({ $0[2] }) == ["5.00", "6.00"],
+                  halfway.fraction > 0.49, halfway.fraction < 0.51, halfway.moment > travel.changes[2].moment, halfway.count == 2,
+                  travelReport.figure?.marks.filter({ $0.key.hasPrefix("change:") }).count == 3, travelReport.sections[0].table.rows.count == 3 else {
+                throw Failure("MariaDB time travel showed the wrong rows: \(prices) \(earliest.moment) \(halfway.moment)")
+            }
+        } else if travel.rows != nil || !travel.note.contains("MariaDB") || MySqlExtras.timeTravelReport(travel).figure != nil {
+            throw Failure("MySQL time travel didn't say it needs MariaDB.")
+        }
+        // Replication on a server that isn't a replica, for an account without the monitoring privileges.
+        let replication = try session.replication()
+        let replicationReport = MySqlExtras.replicationReport(replication)
+        guard replication.channels == nil, replication.channelNote.contains(maria ? "SLAVE MONITOR" : "REPLICATION CLIENT"),
+              replication.replicas == nil, replication.replicaNote.contains(maria ? "REPLICATION MASTER ADMIN" : "REPLICATION SLAVE"),
+              replication.binaryLog == nil, replication.binaryLogNote.contains(maria ? "log_bin is off" : "REPLICATION CLIENT"),
+              MySqlExtras.role(replication).hasPrefix(maria ? "Not a source" : "Writes a binary log"), !replication.galera,
+              replicationReport.sections.count == 3, replicationReport.figure != nil, replicationReport.caption.contains("privilege") else {
+            throw Failure("\(engine) replication without privileges was reported wrongly: \(MySqlExtras.role(replication)) / \(replication.channelNote)")
+        }
+        // Schema objects with their definitions.
+        let objects = try session.objects()
+        let objectReport = MySqlExtras.objectReport(objects)
+        func cell(_ table: QueryResult?, _ column: String, _ row: Int = 0) -> String {
+            guard let table, row < table.rows.count, let index = table.columns.firstIndex(of: column) else { return "" }
+            return table.rows[row][index]
+        }
+        let generated = (objects.generated?.rows.indices.map { "\(cell(objects.generated, "Column", $0)):\(cell(objects.generated, "Kind", $0))" }) ?? []
+        let sequences = maria ? objects.sequences?.rows.count == 1 && cell(objects.sequences, "Next value not cached") == "1000" &&
+            cell(objects.sequences, "Increment") == "10" && cell(objects.sequences, "Definition").contains("increment by 10") : objects.sequences == nil
+        guard objects.routines?.rows.count == 2, cell(objects.routines, "Signature").hasPrefix("FUNCTION `is_heavy`(`weight` int"),
+              cell(objects.routines, "Definition").hasSuffix("RETURN weight > 50"),
+              cell(objects.routines, "Signature", 1).hasPrefix("PROCEDURE `parcels_in_zone`(IN `wanted` varchar(10), OUT `total` int"),
+              objects.triggers?.rows.count == 1, cell(objects.triggers, "Definition").contains("BEFORE INSERT ON `parcels` FOR EACH ROW\nSET NEW.weight"),
+              objects.events?.rows.count == 1, cell(objects.events, "Schedule") == "EVERY 1 DAY STARTS '2030-01-01 00:00:00'", cell(objects.events, "Status") == "DISABLED",
+              objects.invisible?.rows.count == 1, cell(objects.invisible, "Index") == "parcels_weight", cell(objects.invisible, "Columns") == "`weight`",
+              cell(objects.invisible, "To use it again").hasSuffix(maria ? "NOT IGNORED;" : "VISIBLE;"),
+              generated == ["label:Virtual", "heavy:Stored"], objects.json?.rows.count == 1, cell(objects.json, "Column") == "details", sequences,
+              objectReport.sections.count == (maria ? 7 : 6), objectReport.figure != nil, !objects.scheduler.isEmpty else {
+            throw Failure("\(engine) schema objects were read wrongly: \(objects.routineNote) \(objects.triggerNote) \(objects.eventNote) \(objects.sequenceNote) \(objects.invisibleNote)")
+        }
+        // Activity: an idle connection sleeps while the view reads; hiding sleeping connections leaves it out.
+        let idle = try MySqlWorkspace(address: uri)
+        var activity = MySqlExtras.ActivityReading()
+        let idleId: Int64 = try idle.read { connection in
+            let id = Int64(try connection.read("SELECT CONNECTION_ID()", limit: 1).rows.first?.first ?? "") ?? 0
+            activity = try session.activity(hideSleeping: false)
+            return id
+        }
+        let sleeper = activity.connections.first { $0.id == idleId }
+        let shownAll = MySqlExtras.activityReport(activity).sections[0].table.rows.count
+        activity.hideSleeping = true
+        let hidden = MySqlExtras.activityReport(activity)
+        guard let sleeper, sleeper.command == "Sleep", sleeper.user == "cowboy_reader", sleeper.database == "cowboy_extras",
+              activity.connections.contains(where: { $0.id == activity.selfId && $0.command == "Query" }),
+              activity.source == (maria ? "information_schema.PROCESSLIST" : "performance_schema.threads"),
+              maria ? activity.note.contains("performance_schema is off") : !activity.note.contains("PROCESSLIST"),
+              !hidden.sections[0].table.rows.contains(where: { $0[4] == "Sleep" }), hidden.sections[0].table.rows.count < shownAll,
+              hidden.facts.contains(where: { $0.name == "Sleeping" && $0.value != "0" }) else {
+            throw Failure("\(engine) activity was read wrongly: \(activity.source) \(activity.note) \(activity.connections.map { "\($0.id):\($0.user):\($0.command)" })")
         }
     }
 }

@@ -250,6 +250,8 @@ struct MySqlView: View {
                                   status = "Statement copied into the editor. Replace each ? with a value before running or explaining it."
                                   return true
                               })
+                // Histograms, time travel, replication, schema objects and activity (README, MySQL and MariaDB extras).
+                MySqlExtrasMenu(session: session)
                 EngineReadOnlyPill(engine: .mysql)
             }
             TrailViewBar {

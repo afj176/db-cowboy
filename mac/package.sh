@@ -37,7 +37,7 @@ swiftc -swift-version 5 -O -parse-as-library \
     "$root/mac/MongoWorkspace.swift" "$root/mac/MongoView.swift" \
     "$root/mac/RedisWorkspace.swift" "$root/mac/RedisNetwork.swift" "$root/mac/RedisView.swift" \
     "$root/mac/SqlResultTable.swift" "$root/mac/SqliteWorkspace.swift" "$root/mac/SqliteView.swift" \
-    "$root/mac/MySqlWorkspace.swift" "$root/mac/MySqlView.swift" \
+    "$root/mac/MySqlWorkspace.swift" "$root/mac/MySqlExtras.swift" "$root/mac/MySqlExtrasView.swift" "$root/mac/MySqlView.swift" \
     "$root/mac/ArangoWorkspace.swift" "$root/mac/ArangoView.swift" \
     "$root/mac/CqlWorkspace.swift" "$root/mac/CqlView.swift" \
     "$root/mac/ExtensionWorkbench.swift" "$root/mac/ExtensionDiagnosticsView.swift" "$root/mac/SshConfiguration.swift" "$root/mac/EngineConnectionModel.swift" "$root/mac/EngineConnections.swift" "$root/mac/EngineChrome.swift" "$root/mac/NewConnection.swift" "$root/mac/DBCowboy.swift" \
