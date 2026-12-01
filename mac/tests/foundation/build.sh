@@ -54,7 +54,7 @@ case "$engine" in
         cp "$driver/libcassandra_static.a" "$out/cql-lib/libcassandra.a"
         flags+=(-I "$mac/CCql" -Xcc -I"$driver/_deps/cql_driver-src/include" -L "$out/cql-lib"
                 -lcassandra -luv -lssl -lcrypto -lz -lstdc++)
-        add Figures CqlModel CqlSearch SearchHits ServerOverview CqlWorkspace CqlCluster CqlSchema CqlCells ;;
+        add Figures CqlModel CqlSearch SearchHits ServerOverview CqlWorkspace CqlCluster CqlSchema CqlCells EngineChanges CqlEdits CqlEditChecks ;;
     *)
         echo "Unknown harness: $engine" >&2
         exit 2 ;;

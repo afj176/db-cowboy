@@ -36,6 +36,8 @@ struct CqlWorkspace: Sendable {
     let engine: String
     /// The consistency level for reads of table data (rows, queries, traces, write times); see CqlCells.levels.
     var readConsistency = "LOCAL_ONE"
+    /// Each table's columns, kinds and types as row edits last read them, shared by every copy of this workspace.
+    let shapes = CqlShapeCache()
 
     var identity: String { "\(host.contains(":") ? "[\(host)]" : host):\(port)/\(keyspace)" }
 
@@ -967,7 +969,7 @@ struct CqlWorkspace: Sendable {
         return try connect { session in
             switch mode {
             case .rows:
-                return try Self.execute(session, "SELECT * FROM \(identifier(keyspace)).\(identifier(source))", token: token, consistency: Self.consistency(readConsistency))
+                return try browse(session, source, token: token)
             case .columns:
                 return try Self.execute(session, "SELECT column_name, kind, position, type, clustering_order FROM system_schema.columns WHERE keyspace_name = ? AND table_name = ?",
                                         bindings: [keyspace, source], token: token)
@@ -1073,6 +1075,8 @@ struct CqlWorkspace: Sendable {
             throw Failure("The CQL trace report was wrong.")
         }
         try checkExtrasOffline(composite)
+        // Reviewed row edits: types, literals and statements (README, Cassandra and ScyllaDB row edits).
+        try CqlEditChecks.offline()
         guard let address = ProcessInfo.processInfo.environment["DBCOWBOY_TEST_CQL_URI"] else {
             print("CQL read-only statement guard passed.")
             return
@@ -1126,6 +1130,308 @@ struct CqlWorkspace: Sendable {
         guard !liveTrace.events.isEmpty, liveTrace.durationMicros > 0, CqlTrace.report(liveTrace).figure != nil else { throw Failure("The CQL trace was empty.") }
         try checkSearch(session, address)
         try checkExtras(session, address)
-        print("\(session.engine) table discovery, key metadata, paging, typed values, data model, tracing, search, cluster, hot spots, node health, table options, schema objects, write times and read consistency passed.")
+        // DBCOWBOY_TEST_EDITS=1: reviewed row edits on cowboy_edits (cql-edits.cql) as cowboy_writer, and refused as the reader.
+        let edits = ProcessInfo.processInfo.environment["DBCOWBOY_TEST_EDITS"] == "1" ? ", " + (try CqlEditChecks.live(address)) : ""
+        print("\(session.engine) table discovery, key metadata, paging, typed values, data model, tracing, search, cluster, hot spots, node health, table options, schema objects, write times, read consistency\(edits) passed.")
+    }
+}
+
+/// Each table's columns, kinds and types as row edits last read them, shared by every copy of a CqlWorkspace.
+final class CqlShapeCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var shapes: [String: CqlEdits.Shape] = [:]
+
+    func set(_ shape: CqlEdits.Shape) {
+        lock.lock()
+        defer { lock.unlock() }
+        shapes[shape.table] = shape
+    }
+
+    func get(_ table: String) -> CqlEdits.Shape? {
+        lock.lock()
+        defer { lock.unlock() }
+        return shapes[table]
+    }
+}
+
+// MARK: Reviewed row edits (README, Cassandra and ScyllaDB row edits)
+
+/// Browsing stays read-only; only apply writes, one change at a time, each as a lightweight transaction, stopping at the
+/// first conflict or error. Values are exact CQL literals (CqlEdits.swift): originals are read with toJson(), typed values
+/// are checked against the column's type.
+extension CqlWorkspace {
+    /// The strings of a list<text> cell, as system_schema.types keeps field names and types.
+    private static func strings(_ row: OpaquePointer?, _ column: String) -> [String] {
+        guard let value = cass_row_get_column_by_name(row, column), cass_value_is_null(value) == cass_false,
+              let items = cass_iterator_from_collection(value) else { return [] }
+        defer { cass_iterator_free(items) }
+        var out: [String] = []
+        while cass_iterator_next(items) == cass_true {
+            var chars: UnsafePointer<CChar>?
+            var length = 0
+            if cass_value_get_string(cass_iterator_get_value(items), &chars, &length) == CASS_OK, let chars {
+                out.append(String(decoding: UnsafeRawBufferPointer(start: chars, count: length), as: UTF8.self))
+            }
+        }
+        return out
+    }
+
+    /// A table's columns in SELECT *'s order with their kinds and types, and the keyspace's types; nil when it has none.
+    private func editShape(_ session: OpaquePointer, _ table: String) throws -> CqlEdits.Shape? {
+        var raw: [(name: String, kind: String, position: Int, type: String)] = []
+        try Self.eachRow(session, "SELECT column_name, kind, position, type FROM system_schema.columns WHERE keyspace_name = ? AND table_name = ?",
+                         bindings: [keyspace, table]) { row in
+            raw.append((name: Self.cell(row, "column_name"), kind: Self.cell(row, "kind"), position: Int(Self.cell(row, "position")) ?? -1,
+                        type: Self.cell(row, "type")))
+        }
+        guard !raw.isEmpty else { return nil }
+        var types: CqlEdits.UserTypes = [:]
+        try Self.eachRow(session, "SELECT type_name, field_names, field_types FROM system_schema.types WHERE keyspace_name = ?", bindings: [keyspace]) { row in
+            let names = Self.strings(row, "field_names")
+            let fieldTypes = Self.strings(row, "field_types")
+            var fields: [CqlEdits.Field] = []
+            for (name, type) in zip(names, fieldTypes) {
+                guard let parsed = try? CqlEdits.parseType(type) else { return }
+                fields.append(CqlEdits.Field(name: name, type: parsed))
+            }
+            types[Self.cell(row, "type_name")] = fields
+        }
+        guard let columns = try? CqlEdits.Shape.ordered(raw) else { return nil }
+        return CqlEdits.Shape(table: table, columns: columns, types: types)
+    }
+
+    /// A browsed page with each row's primary key, read exactly with toJson() after the table's own columns (in
+    /// SELECT *'s order) and kept in rowKeys as literals ("null" for none) instead of the grid.
+    fileprivate func browse(_ session: OpaquePointer, _ table: String, token: Data?) throws -> Page {
+        let level = Self.consistency(readConsistency)
+        guard let shape = try editShape(session, table) else {
+            return try Self.execute(session, "SELECT * FROM \(identifier(keyspace)).\(identifier(table))", token: token, consistency: level)
+        }
+        let key = shape.primaryKey
+        let select = (shape.columns.map { identifier($0.name) } + key.map { "toJson(\(identifier($0.name)))" }).joined(separator: ", ")
+        var page = try Self.execute(session, "SELECT \(select) FROM \(identifier(keyspace)).\(identifier(table))", token: token, consistency: level)
+        let shown = shape.columns.count
+        page.rows.columns = Array(page.rows.columns.prefix(shown))
+        var keys: [[String]] = []
+        for index in page.rows.rows.indices {
+            let row = page.rows.rows[index]
+            var literals: [String] = []
+            for (offset, column) in key.enumerated() {
+                let json: String? = page.rows.isNull(row: index, column: shown + offset) ? nil : row[shown + offset]
+                literals.append((try? CqlEdits.fromJson(json, column.type, shape.types)) ?? "")
+            }
+            keys.append(literals)
+            page.rows.rows[index] = Array(row.prefix(shown))
+            if index < page.rows.nullColumns.count { page.rows.nullColumns[index] = page.rows.nullColumns[index].filter { $0 < shown } }
+        }
+        page.rows.rowKeys = keys
+        return page
+    }
+
+    private func inspect(_ session: OpaquePointer, _ name: String) throws -> (table: EngineChanges.Table, shape: CqlEdits.Shape?) {
+        guard let shape = try editShape(session, name) else {
+            let reason = "\(name) is no longer in \(keyspace), or its column types can't be read. Refresh the schema."
+            return (EngineChanges.Table(name: name, columns: [], key: [], keyLabel: "", readOnly: reason, keyNote: nil), nil)
+        }
+        let columns = shape.columns.map { EngineChanges.Column(name: $0.name, type: $0.typeName, nullable: !$0.isKey, hasDefault: false) }
+        let key = shape.primaryKey.map(\.name)
+        var reason: String?
+        if keyspace.hasPrefix("system") {
+            reason = "\(keyspace) is a system keyspace, so its tables are read-only here."
+        } else if shape.columns.contains(where: { $0.type.name == "counter" }) {
+            reason = "\(name) is a counter table. Counters can't be edited this way: they only change by increments (UPDATE … SET c = c + 1), which can't be shown as before → after or checked for conflicts."
+        } else {
+            for column in shape.columns {
+                let why = CqlEdits.unsupported(column.type, shape.types)
+                if !why.isEmpty {
+                    reason = "\(name)'s column \(column.name) uses \(why), so the table is read-only here."
+                    break
+                }
+            }
+        }
+        shapes.set(shape)
+        let table = EngineChanges.Table(name: name, columns: columns, key: key, keyLabel: "The primary key (\(key.joined(separator: ", ")))",
+                                        readOnly: reason, keyNote: nil)
+        return (table, shape)
+    }
+
+    /// What row edits may do to a table: its columns and primary key, or why it is read-only.
+    func editTable(_ name: String) throws -> EngineChanges.Table {
+        try connect { session in try inspect(session, name).table }
+    }
+
+    /// The row with this key (literals, from a browsed page's rowKeys) as it is now: every column as its edited form,
+    /// text columns as their text and the rest as literals, all kept as text cells; the key as literal text cells.
+    func originalRow(_ table: EngineChanges.Table, key: [String]) throws -> (fields: [EngineChanges.Field], key: [EngineChanges.Cell]) {
+        try connect { session in
+            guard let shape = try editShape(session, table.name) else { throw Failure("\(table.name) is no longer in \(keyspace).") }
+            let primary = shape.primaryKey
+            guard key.count == primary.count, primary.map(\.name) == table.key else { throw Failure("Read the table again before staging a change to this row.") }
+            var conditions: [String] = []
+            for (column, literal) in zip(primary, key) {
+                if literal == "null" {
+                    throw Failure("This row has no clustering value: it holds only its partition's static columns, so it can't be staged as a row.")
+                }
+                guard let checked = try? CqlEdits.normalize(literal, column.type, shape.types) else {
+                    throw Failure("Read the table again before staging a change to this row.")
+                }
+                conditions.append(identifier(column.name) + " = " + checked)
+            }
+            let select = shape.columns.map { "toJson(\(identifier($0.name)))" }.joined(separator: ", ")
+            let found = try Self.execute(session, "SELECT \(select) FROM \(identifier(keyspace)).\(identifier(table.name)) WHERE \(conditions.joined(separator: " AND "))",
+                                         consistency: Self.consistency(readConsistency))
+            guard let row = found.rows.rows.first else { throw Failure("This row is no longer in the table. Read the table again.") }
+            var fields: [EngineChanges.Field] = []
+            for (index, column) in shape.columns.enumerated() {
+                let json: String? = found.rows.isNull(row: 0, column: index) ? nil : row[index]
+                do {
+                    let edited = CqlEdits.editForm(try CqlEdits.fromJson(json, column.type, shape.types), column.type)
+                    fields.append(EngineChanges.Field(name: column.name, value: edited.map { EngineChanges.Cell.text($0) } ?? EngineChanges.Cell.null))
+                } catch {
+                    throw Failure("\(column.name)'s value couldn't be read back exactly (\(error.localizedDescription)), so this row can't be staged.")
+                }
+            }
+            shapes.set(shape)
+            return (fields, key.map { EngineChanges.Cell.text($0) })
+        }
+    }
+
+    private func knownShape(_ table: String) throws -> CqlEdits.Shape {
+        guard let shape = shapes.get(table) else { throw Failure("Turn row edits on for \(table) again to see its statements.") }
+        return shape
+    }
+
+    /// The statement a change runs, exactly as apply runs it.
+    func statements(_ change: EngineChanges.Change, table: EngineChanges.Table) throws -> [EngineChanges.Statement] {
+        [EngineChanges.Statement(sql: try CqlEdits.statement(keyspace, try knownShape(table.name), change), parameters: [])]
+    }
+
+    /// Why a change can't be staged as a whole (an insert without its whole key, or a value that doesn't fit), or nil.
+    func checkChange(_ change: EngineChanges.Change, table: EngineChanges.Table) -> String? {
+        do { _ = try statements(change, table: table) } catch { return error.localizedDescription }
+        return nil
+    }
+
+    /// Before → after as the statement writes it, for the review.
+    func reviewValues(_ change: EngineChanges.Change, table: EngineChanges.Table) -> String {
+        guard let shape = shapes.get(table.name) else { return change.reviewValues }
+        return CqlEdits.reviewValues(engine, shape, change)
+    }
+
+    /// The original row as literals, for the review.
+    func reviewOriginal(_ change: EngineChanges.Change, table: EngineChanges.Table) -> String {
+        guard let shape = shapes.get(table.name) else { return change.reviewOriginal }
+        return CqlEdits.reviewOriginal(shape, change)
+    }
+
+    /// Writes the changes in order, each one lightweight transaction at the read consistency with SERIAL (or LOCAL_SERIAL
+    /// for a LOCAL_ level) for its condition. The first conflict or error stops the batch; the outcome says how many were
+    /// written. A statement already sent is never abandoned: cancelling stops before the next one.
+    func apply(_ changes: [EngineChanges.Change]) -> CqlEdits.Outcome {
+        guard !changes.isEmpty else { return CqlEdits.Outcome(applied: 0, failure: nil) }
+        guard changes.count <= EngineChanges.Session.limit else {
+            return CqlEdits.Outcome(applied: 0, failure: "Apply at most 1,000 changes in one batch. Nothing was written.")
+        }
+        var applied = 0
+        let total = changes.count
+        do {
+            return try connect { session in
+                // The tables as they are now: one whose columns, kinds or types changed since staging stops the batch first.
+                var now: [String: CqlEdits.Shape] = [:]
+                for change in changes where now[change.table] == nil {
+                    let before = shapes.get(change.table)
+                    let (table, shape) = try inspect(session, change.table)
+                    guard table.readOnly == nil, let shape else {
+                        return CqlEdits.Outcome(applied: 0, failure: (table.readOnly ?? "") + " Nothing was written.")
+                    }
+                    let same = before.map { old in
+                        old.columns.map { [$0.name, $0.kind, $0.typeName] } == shape.columns.map { [$0.name, $0.kind, $0.typeName] }
+                    } ?? false
+                    guard same else {
+                        return CqlEdits.Outcome(applied: 0, failure: "\(change.table) changed after the batch was staged. Discard the staged changes and read the table again. Nothing was written.")
+                    }
+                    now[change.table] = shape
+                }
+                var statements: [String] = []
+                for change in changes {
+                    do { statements.append(try CqlEdits.statement(keyspace, now[change.table]!, change)) } catch {
+                        return CqlEdits.Outcome(applied: 0, failure: error.localizedDescription + " Nothing was written.")
+                    }
+                }
+                let serial = readConsistency.hasPrefix("LOCAL_") ? CASS_CONSISTENCY_LOCAL_SERIAL : CASS_CONSISTENCY_SERIAL
+                for (index, change) in changes.enumerated() {
+                    let shape = now[change.table]!
+                    if Task.isCancelled { return CqlEdits.Outcome(applied: applied, failure: CqlEdits.stopped(applied, total)) }
+                    if let failure = try Self.write(session, statements[index], level: Self.consistency(readConsistency), serial: serial,
+                                                     shape: shape, change: change, index: index, total: total, levelName: readConsistency, engine: engine) {
+                        return CqlEdits.Outcome(applied: applied, failure: failure)
+                    }
+                    applied += 1
+                }
+                return CqlEdits.Outcome(applied: applied, failure: nil)
+            }
+        } catch {
+            if Task.isCancelled || error is CancellationError { return CqlEdits.Outcome(applied: applied, failure: CqlEdits.stopped(applied, total)) }
+            var what = error.localizedDescription
+            while what.hasSuffix(".") { what.removeLast() }
+            return CqlEdits.Outcome(applied: applied, failure: what + ". " + CqlEdits.written(applied) + " " + CqlEdits.kept(applied, total))
+        }
+    }
+
+    /// Runs one change's statement and waits for it to finish; returns why it stopped the batch, or nil when it was applied.
+    private static func write(_ session: OpaquePointer, _ source: String, level: CassConsistency, serial: CassConsistency, shape: CqlEdits.Shape,
+                              change: EngineChanges.Change, index: Int, total: Int, levelName: String, engine: String) throws -> String? {
+        guard let statement = cass_statement_new_n(source, source.utf8.count, 0) else { throw Failure("Unable to initialize the CQL statement.") }
+        defer { cass_statement_free(statement) }
+        try require(cass_statement_set_consistency(statement, level))
+        try require(cass_statement_set_serial_consistency(statement, serial))
+        if let policy = cass_retry_policy_fallthrough_new() {
+            defer { cass_retry_policy_free(policy) }
+            try require(cass_statement_set_retry_policy(statement, policy))
+        }
+        guard let pending = cass_session_execute(session, statement) else { throw Failure("Unable to execute CQL.") }
+        defer { cass_future_free(pending) }
+        // Never abandoned once sent: the request timeout bounds the wait.
+        cass_future_wait(pending)
+        let code = cass_future_error_code(pending)
+        if code != CASS_OK {
+            var message: UnsafePointer<CChar>?
+            var length = 0
+            cass_future_error_message(pending, &message, &length)
+            var detail = string(message, length)
+            while detail.hasSuffix(".") { detail.removeLast() }
+            if code == CASS_ERROR_SERVER_UNAUTHORIZED { return CqlEdits.denied(shape, change, index, total, detail) }
+            if code == CASS_ERROR_SERVER_WRITE_TIMEOUT || code == CASS_ERROR_SERVER_READ_TIMEOUT || code == CASS_ERROR_LIB_REQUEST_TIMED_OUT {
+                return CqlEdits.failed(shape, change, index, total,
+                                       "timed out waiting for the replicas, so it may or may not have been written: read the table before you apply it again (if it was written, its condition will refuse it)")
+            }
+            if code == CASS_ERROR_SERVER_UNAVAILABLE {
+                return CqlEdits.failed(shape, change, index, total, "was not written: not enough replicas are up for \(levelName); choose a lower read consistency")
+            }
+            return CqlEdits.failed(shape, change, index, total, "was refused by \(engine): \(detail)")
+        }
+        guard let result = cass_future_get_result(pending) else { return nil }
+        defer { cass_result_free(result) }
+        guard let row = cass_result_first_row(result) else { return nil }
+        var names: [String] = []
+        var appliedColumn: Int?
+        for column in 0..<cass_result_column_count(result) {
+            var name: UnsafePointer<CChar>?
+            var size = 0
+            cass_result_column_name(result, column, &name, &size)
+            names.append(string(name, size))
+            if names.last == "[applied]" { appliedColumn = column }
+        }
+        guard let appliedColumn else { return nil }
+        var ok = cass_true
+        cass_value_get_bool(cass_row_get_column(row, appliedColumn), &ok)
+        if ok == cass_true { return nil }
+        // What the checked columns hold now, as the server returned them with the refusal.
+        var current: [String] = []
+        for (column, name) in names.enumerated() where column != appliedColumn {
+            guard let known = shape.find(name), !known.isKey else { continue }
+            current.append(name + " = " + display(cass_row_get_column(row, column)))
+        }
+        return CqlEdits.conflict(shape, change, index, total, now: current.joined(separator: ", "))
     }
 }
