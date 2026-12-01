@@ -1,4 +1,156 @@
 // `dbcowboy --check-mysql`. Included inside main.cpp's anonymous namespace.
+// Reviewed row edits on MySQL and MariaDB (README, MySQL and MariaDB row edits), against .github/fixtures/mysql-edits.sql:
+// database cowboy_edits, written by cowboy_writer and read by cowboy_reader. Part of `dbcowboy --check-mysql` when
+// DBCOWBOY_TEST_EDITS=1. The rows it touches are reset through the writer first, so it can run again on the same server.
+std::string checkMySqlEdits(const std::string& readerAddress) {
+    using EngineChanges::Cell;
+    using EngineChanges::Change;
+    using EngineChanges::Kind;
+    auto require = [](bool value, const std::string& error) { if (!value) throw std::runtime_error("MySQL row edits: " + error); };
+    // The writer and the reader on cowboy_edits, from the reader's fixture address.
+    const auto address = [&](const char* user, const char* password) {
+        std::unique_ptr<GUri, decltype(&g_uri_unref)> parsed(g_uri_parse(readerAddress.c_str(), G_URI_FLAGS_HAS_PASSWORD, nullptr), g_uri_unref);
+        require(parsed != nullptr, "the fixture address could not be read.");
+        std::unique_ptr<char, decltype(&g_free)> joined(g_uri_join_with_user(G_URI_FLAGS_HAS_PASSWORD, g_uri_get_scheme(parsed.get()),
+            user ? user : g_uri_get_user(parsed.get()), password ? password : g_uri_get_password(parsed.get()), nullptr,
+            g_uri_get_host(parsed.get()), g_uri_get_port(parsed.get()), "/cowboy_edits", g_uri_get_query(parsed.get()), nullptr), g_free);
+        return std::string(joined.get());
+    };
+    const auto writerAddress = address("cowboy_writer", "cowboy-mysql-writer");
+    const MySqlWorkspace writer(writerAddress), reader(address(nullptr, nullptr));
+    // A plain client connection as the writer, as another program would have: resets the rows and changes them behind
+    // the staged batch.
+    std::unique_ptr<GUri, decltype(&g_uri_unref)> target(g_uri_parse(writerAddress.c_str(), G_URI_FLAGS_HAS_PASSWORD, nullptr), g_uri_unref);
+    std::unique_ptr<MYSQL, decltype(&mysql_close)> plain(mysql_init(nullptr), mysql_close);
+    const unsigned protocol = MYSQL_PROTOCOL_TCP, disabled = SSL_MODE_DISABLED;
+    mysql_options(plain.get(), MYSQL_OPT_PROTOCOL, &protocol);
+    mysql_options(plain.get(), MYSQL_OPT_SSL_MODE, &disabled);
+    const bool publicKey = true;
+    mysql_options(plain.get(), MYSQL_OPT_GET_SERVER_PUBLIC_KEY, &publicKey);
+    mysql_options(plain.get(), MYSQL_SET_CHARSET_NAME, "utf8mb4");
+    require(mysql_real_connect(plain.get(), g_uri_get_host(target.get()), "cowboy_writer", "cowboy-mysql-writer", "cowboy_edits",
+        static_cast<unsigned>(g_uri_get_port(target.get())), nullptr, 0) != nullptr, std::string("the writer could not connect: ") + mysql_error(plain.get()));
+    const auto run = [&](const std::string& sql) {
+        if (mysql_real_query(plain.get(), sql.data(), sql.size()) != 0)
+            throw std::runtime_error("MySQL row edits fixture: " + std::string(mysql_error(plain.get())) + " in " + sql);
+    };
+    const auto value = [&](const std::string& sql) {
+        run(sql);
+        std::unique_ptr<MYSQL_RES, decltype(&mysql_free_result)> result(mysql_store_result(plain.get()), mysql_free_result);
+        auto row = result ? mysql_fetch_row(result.get()) : nullptr;
+        if (!row) return std::string("none");
+        const auto lengths = mysql_fetch_lengths(result.get());
+        return row[0] ? std::string(row[0], lengths[0]) : std::string("NULL");
+    };
+    for (const auto* statement : {
+            "DELETE FROM parcels",
+            "INSERT INTO parcels (id,label,weight,price,shipped_at,meta,tag,note) VALUES "
+            "(1,'Saddle',2.5,19.99,'2024-03-01 10:15:30.125','{\"color\": \"brown\", \"sizes\": [1, 2]}',X'00FF10',NULL),"
+            "(2,'Lasso',0.1,5.00,'2024-03-02 08:00:00.000','{\"length\": 12}',X'CAFE','coiled'),(3,'Spurs',NULL,NULL,NULL,NULL,NULL,DEFAULT)",
+            "DELETE FROM routes", "INSERT INTO routes VALUES (1,1,'North'),(1,2,'North east'),(2,1,'South')",
+            "DELETE FROM badges", "INSERT INTO badges VALUES ('B-1','Ada'),('B-2',NULL)",
+            "DELETE FROM loose_notes", "INSERT INTO loose_notes VALUES ('first'),('second')"})
+        run(statement);
+
+    // What can be staged, and why not.
+    const auto parcels = writer.describe("parcels", nullptr), routes = writer.describe("routes", nullptr);
+    const auto badges = writer.describe("badges", nullptr), loose = writer.describe("loose_notes", nullptr);
+    const auto archive = writer.describe("archive_log", nullptr), labels = writer.describe("parcel_labels", nullptr);
+    require(parcels.keyed() && parcels.key == std::vector<std::string>{"id"} && parcels.keyDescription == "PRIMARY KEY (id)" &&
+        parcels.column("id")->autoIncrement && parcels.column("tag")->binary && parcels.column("label_upper")->generated &&
+        parcels.column("label_length")->generated && !parcels.column("label")->nullable && parcels.column("note")->hasDefault,
+        "parcels was described wrongly.");
+    const auto assignable = parcels.assignable(Kind::insert);
+    require(assignable.size() == 8 && std::ranges::none_of(assignable, &EngineChanges::Column::generated) && parcels.assignable(Kind::update).size() == 7,
+        "generated or key columns were offered for assignment.");
+    require(routes.keyed() && routes.key == std::vector<std::string>{"zone", "code"}, "the composite key was missed.");
+    require(badges.keyed() && badges.key == std::vector<std::string>{"code"} && badges.keyDescription == "UNIQUE NOT NULL key badge_code (code)",
+        "the UNIQUE NOT NULL key wasn't used without a primary key.");
+    require(loose.insertable() && !loose.keyed() && loose.noKey.find("PRIMARY KEY") != std::string::npos, "a table without a key wasn't limited to inserts.");
+    require(!archive.insertable() && archive.readOnly.find("MyISAM") != std::string::npos, "the MyISAM table wasn't refused: " + archive.readOnly);
+    require(labels.readOnly == EngineChanges::viewReason(), "the view wasn't refused.");
+
+    // Browsed rows carry their key; staging re-reads the row in the exact form.
+    const auto relation = [](const char* name) { return MySqlWorkspace::Relation{name, "BASE TABLE", "InnoDB"}; };
+    const auto parcelRows = reader.browse(relation("parcels"), 0, nullptr), routeRows = reader.browse(relation("routes"), 0, nullptr);
+    require(parcelRows.columns.size() == 10 && parcelRows.snapshots.size() == 3 && Cell::decode(parcelRows.snapshots[0]) == std::vector{Cell::text("1")} &&
+        routeRows.snapshots.size() == 3 && Cell::decode(routeRows.snapshots[1]) == std::vector{Cell::text("1"), Cell::text("2")},
+        "browsed rows didn't carry their keys.");
+    require(reader.browse(relation("loose_notes"), 0, nullptr).snapshots.empty(), "rows without a key carried one.");
+    auto saddle = reader.capture("parcels", Kind::update, {Cell::text("1")}, nullptr);
+    auto lasso = reader.capture("parcels", Kind::update, {Cell::text("2")}, nullptr);
+    require(*saddle.originalValue("weight") == Cell::text("2.5") && *saddle.originalValue("tag") == Cell::text("00FF10") &&
+        *saddle.originalValue("shipped_at") == Cell::text("2024-03-01 10:15:30.125") && saddle.originalValue("note")->type == Cell::Type::null &&
+        saddle.originalValue("meta")->bytes.find("brown") != std::string::npos, "the original row wasn't captured in the exact form.");
+
+    // A batch across tables: inserts, updates and deletes in one transaction, then read back.
+    saddle.values = {{"note", "oiled"}};
+    lasso.values = {{"weight", "0.2"}, {"tag", "beef01"}};
+    Change rope{Kind::insert, "parcels", {{"label", "Rope"}, {"weight", "1.25"}, {"price", "3.50"}, {"meta", R"({"k": 1})"}, {"tag", "BEEF"}}, {}, {}};
+    auto northEast = writer.capture("routes", Kind::remove, {Cell::text("1"), Cell::text("2")}, nullptr);
+    auto south = writer.capture("routes", Kind::update, {Cell::text("2"), Cell::text("1")}, nullptr);
+    south.values = {{"name", "Southbound"}};
+    auto grace = writer.capture("badges", Kind::update, {Cell::text("B-2")}, nullptr);
+    grace.values = {{"holder", "Grace"}};
+    Change looseInsert{Kind::insert, "loose_notes", {{"body", "third"}}, {}, {}};
+    const auto preview = writer.statements(parcels, saddle);
+    std::string expectedSql = "UPDATE `cowboy_edits`.`parcels` SET `note` = ? WHERE `id` = ?";
+    for (const char* name : {"label", "weight", "price", "shipped_at", "meta", "tag", "note", "label_upper", "label_length"})
+        expectedSql += std::string(" AND ") + (std::string_view(name) == "tag" ? "HEX(`tag`)" :
+            "CAST(`" + std::string(name) + "` AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_bin") + " <=> ?";
+    require(preview.size() == 1 && preview[0].sql == expectedSql &&
+        preview[0].parameters.size() == 11 && preview[0].parameters[0] == "'oiled'" && preview[0].parameters[1] == "'1'" &&
+        preview[0].parameters[7] == "'00FF10'" && preview[0].parameters[8] == "NULL",
+        "the reviewed statement or its parameters were wrong: " + (preview.empty() ? std::string() : preview[0].text()));
+    writer.apply({rope, saddle, lasso, northEast, south, grace, looseInsert}, nullptr);
+    require(value("SELECT CONCAT_WS('|', label_upper, note, HEX(tag), CAST(weight AS CHAR), price) FROM parcels WHERE label = 'Rope'") == "ROPE|none|BEEF|1.25|3.50" &&
+        value("SELECT note FROM parcels WHERE id = 1") == "oiled" && value("SELECT CONCAT(CAST(weight AS CHAR), '|', HEX(tag)) FROM parcels WHERE id = 2") == "0.2|BEEF01" &&
+        value("SELECT COUNT(*) FROM routes") == "2" && value("SELECT name FROM routes WHERE zone = 2 AND code = 1") == "Southbound" &&
+        value("SELECT holder FROM badges WHERE code = 'B-2'") == "Grace" && value("SELECT COUNT(*) FROM loose_notes") == "3",
+        "the applied batch didn't read back.");
+
+    // Setting a value it already has still matches its one row (found rows, not changed rows).
+    auto spurs = writer.capture("parcels", Kind::update, {Cell::text("3")}, nullptr);
+    spurs.values = {{"label", "Spurs"}};
+    writer.apply({spurs}, nullptr);
+
+    // A row changed by another session between staging and apply: the whole batch rolls back.
+    auto north = writer.capture("routes", Kind::remove, {Cell::text("1"), Cell::text("1")}, nullptr);
+    auto again = writer.capture("parcels", Kind::update, {Cell::text("1")}, nullptr);
+    again.values = {{"note", "conflict"}};
+    run("UPDATE parcels SET note = 'changed elsewhere' WHERE id = 1");
+    std::string conflict;
+    try { writer.apply({north, again}, nullptr); }
+    catch (const std::runtime_error& error) { conflict = error.what(); }
+    require(conflict.find("a row may have changed; the entire batch was rolled back") != std::string::npos, "a conflicting batch wasn't refused: " + conflict);
+    require(value("SELECT COUNT(*) FROM routes WHERE zone = 1 AND code = 1") == "1" && value("SELECT note FROM parcels WHERE id = 1") == "changed elsewhere",
+        "a rolled-back batch left a change behind.");
+
+    // The reader can stage, but its apply is refused for permission, and nothing is written.
+    std::string permission;
+    try { reader.apply({Change{Kind::insert, "parcels", {{"label", "Reader"}}, {}, {}}}, nullptr); }
+    catch (const std::runtime_error& error) { permission = error.what(); }
+    require(permission.find("can't write to the table") != std::string::npos && value("SELECT COUNT(*) FROM parcels WHERE label = 'Reader'") == "0",
+        "a reader's apply wasn't refused for permission: " + permission);
+
+    // Refusals: a generated column, a view, a MyISAM table, an update without a key, a bad hex value.
+    const auto refused = [&](const std::function<void()>& attempt, const char* expected) {
+        try { attempt(); }
+        catch (const std::runtime_error& error) { return std::string_view(error.what()).find(expected) != std::string_view::npos; }
+        return false;
+    };
+    require(refused([&] { writer.statements(parcels, Change{Kind::insert, "parcels", {{"label", "X"}, {"label_upper", "X"}}, {}, {}}); }, "generated column") &&
+        refused([&] { writer.apply({Change{Kind::insert, "parcels", {{"label", "X"}, {"label_length", "1"}}, {}, {}}}, nullptr); }, "generated column") &&
+        refused([&] { writer.apply({Change{Kind::insert, "parcel_labels", {{"label", "X"}}, {}, {}}}, nullptr); }, "Views are read-only") &&
+        refused([&] { writer.apply({Change{Kind::insert, "archive_log", {{"id", "2"}}, {}, {}}}, nullptr); }, "MyISAM") &&
+        refused([&] { writer.capture("loose_notes", Kind::update, {Cell::text("first")}, nullptr); }, "PRIMARY KEY") &&
+        refused([&] { writer.statements(parcels, Change{Kind::insert, "parcels", {{"label", "X"}, {"tag", "not hex"}}, {}, {}}); }, "hex digits"),
+        "a refused change was accepted.");
+    require(value("SELECT COUNT(*) FROM parcels WHERE label = 'X'") == "0" && value("SELECT COUNT(*) FROM archive_log") == "1",
+        "a refused change was written.");
+    return ", reviewed row edits";
+}
+
 int runMySqlCheck() {
         try {
             const auto address = g_getenv("DBCOWBOY_TEST_MYSQL_URI");
@@ -414,6 +566,7 @@ int runMySqlCheck() {
                     ("Replication on a source was read wrongly: " + MySqlExtras::role(onSource) + " " + onSource.replicaNote + " " + onSource.binaryLogNote).c_str());
                 extras += ", replication on a source";
             }
+            if (g_strcmp0(g_getenv("DBCOWBOY_TEST_EDITS"), "1") == 0) extras += checkMySqlEdits(address);
             std::cout << expected << " schema browsing, paging, generated columns, read-only SQL, query plans, server status, health, plugins, search" << extras << " passed.\n";
             return 0;
         } catch (const std::exception& error) {

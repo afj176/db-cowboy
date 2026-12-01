@@ -965,6 +965,7 @@ public sealed partial class MainWindow
         InvokeStartupButton(next, SqliteRoute);
         await AwaitStartupFixture(() => previous.IsEnabled && !next.IsEnabled &&
             output.Table is { Rows.Count: 21 } last && Equals(last.Rows[0][0], "101") && Equals(last.Rows[20][0], "121"), "SQLite final page");
+        await VerifyEngineRowEditsToggle(SqliteRoute, "ship\"ments", () => sqliteOperation is null, notice);
         var result = output.Table;
         var previousNotice = notice.Text;
         runSqliteQuery?.Invoke();
@@ -1029,6 +1030,27 @@ public sealed partial class MainWindow
             output.Table?.Rows.Count == 0, "SQLite close cleared the workspace");
     }
 
+    /// <summary>
+    /// Reviewed row edits in an engine workspace, read-only: off when the table opened, turned on it checks what can
+    /// be edited and enables staging, and off again it stages nothing. Nothing is staged or applied.
+    /// </summary>
+    async Task VerifyEngineRowEditsToggle(string route, string table, Func<bool> idle, TextBlock notice)
+    {
+        var toggle = RequireControl<CheckBox>(route, control => Equals(control.Content, "Enable row edits"), "Enable row edits");
+        var insert = RequireControl<Button>(route, control => Equals(control.Content, "Insert row"), "Insert row");
+        if (toggle.IsChecked != false || !toggle.IsEnabled || StagingShown(insert) || EngineChangesPending)
+            throw new InvalidOperationException($"{route} row edits were not off and read-only when {table} opened.");
+        toggle.IsChecked = true;
+        await AwaitStartupFixture(() => idle() && StagingShown(insert) && insert.IsEnabled &&
+            notice.Text.StartsWith($"Row edits on for {table}", StringComparison.Ordinal), $"{route} row edits toggle");
+        toggle.IsChecked = false;
+        if (StagingShown(insert) || EngineChangesPending)
+            throw new InvalidOperationException($"{route} row edits did not turn off.");
+    }
+
+    /// <summary>Whether the staging buttons' row is shown (it is collapsed while row edits are off).</summary>
+    static bool StagingShown(Button insert) => insert.Parent is FrameworkElement row && row.Visibility == Visibility.Visible;
+
     async Task<bool> VerifyMySqlWorkspace(string fixture)
     {
         if (!Uri.TryCreate(fixture, UriKind.Absolute, out var address) || !address.IsLoopback ||
@@ -1060,6 +1082,7 @@ public sealed partial class MainWindow
         if (!data.StartsWith("\"id\",\"note\",\"packet\",\"note_copy\"" + Environment.NewLine + "\"101\",", StringComparison.Ordinal) ||
             !data.Contains(Environment.NewLine + "\"121\",", StringComparison.Ordinal))
             throw new InvalidOperationException("MySQL Copy CSV did not project the visible second page in order.");
+        await VerifyEngineRowEditsToggle(MySqlRoute, "shipments", () => mySqlOperation is null, notice);
         var run = RequireControl<Button>(MySqlRoute, control => Equals(control.Content, "Run"));
         editor.Text = "UPDATE shipments SET note = 'blocked'";
         await AwaitStartupFixture(() => run.IsEnabled, "MySQL query control after editing SQL");

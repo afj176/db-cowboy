@@ -40,6 +40,8 @@
 #include <numeric>
 #include <ranges>
 #include <set>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <thread>
 #include <array>
 

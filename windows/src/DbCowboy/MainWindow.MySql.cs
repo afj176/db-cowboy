@@ -68,6 +68,9 @@ public sealed partial class MainWindow
         Func<Grid>? pluginsOver = null;
         Action? hideHealth = null;
         MySqlExtraPanes? extraPanes = null;
+        // Reviewed row edits (README, MySQL and MariaDB): the browsed rows' keys, read beside the grid.
+        EngineEditBar? edits = null;
+        IReadOnlyDictionary<DataRow, object?[]>? rowKeys = null;
 
         void ShowResult(DataTable table)
         {
@@ -82,6 +85,7 @@ public sealed partial class MainWindow
             comparison.Show(new DataTable());
             planView.Visibility = Visibility.Collapsed;
             chartHost.Visibility = Visibility.Visible;
+            rowKeys = null;
             output.Show(table);
         }
 
@@ -124,6 +128,7 @@ public sealed partial class MainWindow
             header.Set(mySqlSession?.Identity ?? "", relation?.Name ?? (connected ? mySqlEngine : "MySQL · MariaDB"),
                 relation is null ? null : relation.Kind.Contains("VIEW", StringComparison.OrdinalIgnoreCase) ? "View" : "Table",
                 relation is null ? (connected ? notice.Text : "Not connected") : heading.Text.Replace(relation.Name + " · ", ""));
+            edits?.Refresh();
             RefreshShell();
         }
 
@@ -145,10 +150,10 @@ public sealed partial class MainWindow
             RefreshShell();
         }
 
-        async Task Work(string message, Func<CancellationToken, Task> operation)
+        async Task Work(string message, Func<CancellationToken, Task> operation, int seconds = 20)
         {
             if (mySqlOperation is not null) return;
-            using var token = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            using var token = new CancellationTokenSource(TimeSpan.FromSeconds(seconds));
             mySqlOperation = token;
             notice.Text = message;
             Controls();
@@ -174,6 +179,7 @@ public sealed partial class MainWindow
             var result = showStructure ? await session.Structure(relation, token) : await session.Browse(relation, target, token);
             token.ThrowIfCancellationRequested();
             ShowResult(result.Table);
+            rowKeys = showStructure ? null : result.Keys;
             page = target;
             paging = !showStructure;
             more = result.More;
@@ -312,7 +318,7 @@ public sealed partial class MainWindow
         runSearch.Click += async (_, _) => await RunSearch(true);
         searchText.KeyDown += async (_, e) => { if (e.Key == Windows.System.VirtualKey.Enter) { e.Handled = true; await RunSearch(true); } };
         // Histograms, time travel, replication, schema objects and activity (README, MySQL and MariaDB extras).
-        extraPanes = BuildMySqlExtras(search.Over(), () => mySqlSession, () => mySqlOperation is not null, Work, notice);
+        extraPanes = BuildMySqlExtras(search.Over(), () => mySqlSession, () => mySqlOperation is not null, (message, operation) => Work(message, operation), notice);
         pluginsOver = () => extraPanes.Over;
         health.RefreshRequested += async () => await ReadHealth();
         health.Figure.Picked += key =>
@@ -365,7 +371,12 @@ public sealed partial class MainWindow
             return mySqlSession is not null && !ReferenceEquals(before, mySqlSession);
         }, MySqlWorkspace.SplitPassword, () => mySqlSession?.Identity);
         connect.Click += async (_, _) => await ConnectMySql();
-        Task ConnectMySql() => Work("Opening connection…", async token =>
+        async Task ConnectMySql()
+        {
+            if (edits is not null && await edits.BlocksSwitch()) return;
+            await OpenMySql();
+        }
+        Task OpenMySql() => Work("Opening connection…", async token =>
         {
             var full = endpoint.Password.Trim();
             var session = new MySqlWorkspace(full);
@@ -377,11 +388,14 @@ public sealed partial class MainWindow
             editor.Connect(session.Identity);
             schema.SelectedIndex = -1;
             saved.Connected(full);
+            edits?.Reset();
             ShowSchema(catalog);
         });
-        disconnect.Click += (_, _) =>
+        disconnect.Click += async (_, _) =>
         {
+            if (edits is not null && await edits.BlocksSwitch()) return;
             mySqlSession = null;
+            edits?.Reset();
             server.Hide();
             health.Hide();
             hidePlugins?.Invoke();
@@ -412,6 +426,7 @@ public sealed partial class MainWindow
         {
             Controls();
             if (changingRelations || mySqlOperation is not null || schema.SelectedItem is null) return;
+            edits?.Reset();
             paging = false;
             heading.Text = "Results";
             ShowResult(new DataTable());
@@ -432,6 +447,18 @@ public sealed partial class MainWindow
         export.Click += (_, _) => Export(output.VisibleTable);
         runMySqlQuery = async () => { if (run.IsEnabled) await Query(false); };
 
+        edits = BuildEngineEdits("MySQL or MariaDB", new EngineEditHost(
+            () => mySqlSession,
+            () => paging && mySqlSession is not null && schema.SelectedItem is MySqlWorkspace.Relation { HasTableMetadata: true } shown ? shown.Name : null,
+            output,
+            row => rowKeys is not null && rowKeys.TryGetValue(row, out var key) ? key : null,
+            () => mySqlOperation is not null,
+            (message, seconds, operation) => Work(message, operation, seconds),
+            text => notice.Text = text,
+            () => ReadTable(page, false),
+            () => activeEngineConnections.TryGetValue("mysql", out var active) && active.Production,
+            Controls));
+
         // ---- Sidebar, tabs and inspector ----
         engineExplorers[MySqlRoute] = EngineExplorer(null, Row(refresh), SidebarGroup("Tables and views", first: true), SidebarList(schema));
         engineObjects[MySqlRoute] = (() => (schema.SelectedItem as MySqlWorkspace.Relation)?.Name, name =>
@@ -449,7 +476,7 @@ public sealed partial class MainWindow
         var modeRow = CommandRow([views], [chartToggle, previous, next, copyCsv, export]);
         var queryCard = Surface(Stack(editor.Editor, CommandRow([run, plan, digests, server.Open, health.Open, pluginsOpen!, searchOpen!, .. extraPanes!.Opens, cancel], [editor.Library])), 14);
         heading.Visibility = Visibility.Collapsed;
-        var layout = EnginePage(strip, header.Root, modeRow, queryCard, notice, pluginsOver!());
+        var layout = EnginePage(strip, header.Root, modeRow, edits.View, queryCard, notice, pluginsOver!());
         Controls();
         return layout;
     }

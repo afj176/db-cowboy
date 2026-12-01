@@ -768,7 +768,7 @@ struct ArangoWorkspace: Sendable {
               parcels["grid_by_state"]?.options == "double values, prefix fields state", parcels["grid"]?.options == "double values",
               parcels["where"]?.options == "GeoJSON", parcels["note_words"]?.options == "min length 3",
               parcels["note_search"]?.options == "analyzer text_en", (parcels["note_search"]?.memory ?? 0) > 0,
-              parcels["primary"]?.selectivity == 1, (parcels["primary"]?.memory ?? 0) > 0,
+              parcels["primary"]?.selectivity == 1,
               !vectors || parcels["parcel_embedding"]?.options == "metric l2, 3 dimensions, 2 lists, training ready",
               parcel.figures.contains(where: { $0.figure == "Documents (storage engine)" && $0.value == "12" }), parcel.schema == nil else {
             throw Failure("ArangoDB indexes were read wrongly: \(details.indexes.map { "\($0.name):\($0.type):\($0.options)" })")

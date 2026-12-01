@@ -265,6 +265,10 @@ inline GtkWidget* relationalGrid(const Result& result, ResultGridOptions* option
     gtk_widget_set_sensitive(copy, false);
     auto model = new Model{result, *options, items, selection, GTK_LABEL(summary), copy};
     g_object_set_data_full(G_OBJECT(root), "relational-grid", model, +[](gpointer data) { delete static_cast<Model*>(data); });
+    // The checked rows, as indexes into result.rows, for relationalGridSelection (staged row edits).
+    g_object_set_data_full(G_OBJECT(root), "relational-grid-selection", new std::function<std::vector<size_t>()>([model] {
+        return model->selectedRows();
+    }), +[](gpointer data) { delete static_cast<std::function<std::vector<size_t>()>*>(data); });
     auto searchBar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     for (auto item : {search, summary, copy, reset}) gtk_box_append(GTK_BOX(searchBar), item);
     const auto selectionChanged = +[](GtkSelectionModel*, guint, guint, gpointer data) {
@@ -372,4 +376,23 @@ inline GtkWidget* relationalGrid(const Result& result, ResultGridOptions* option
     controls->showFilter();
     model->refresh();
     return root;
+}
+
+// The rows checked in a grid made by relationalGrid with options, as indexes into its result's rows.
+inline std::vector<size_t> relationalGridSelection(GtkWidget* grid) {
+    if (!grid) return {};
+    const auto selected = static_cast<std::function<std::vector<size_t>()>*>(g_object_get_data(G_OBJECT(grid), "relational-grid-selection"));
+    return selected ? (*selected)() : std::vector<size_t>{};
+}
+
+// Checks or clears one row (by its position in the grid) in a grid made by relationalGrid with options.
+inline bool relationalGridSelect(GtkWidget* grid, guint position, bool selected) {
+    auto model = grid ? static_cast<void*>(g_object_get_data(G_OBJECT(grid), "relational-grid")) : nullptr;
+    if (!model) return false;
+    GtkWidget* view = nullptr;
+    for (auto child = gtk_widget_get_last_child(grid); child && !view; child = gtk_widget_get_prev_sibling(child))
+        if (GTK_IS_SCROLLED_WINDOW(child)) view = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(child));
+    if (!view || !GTK_IS_COLUMN_VIEW(view)) return false;
+    auto selection = gtk_column_view_get_model(GTK_COLUMN_VIEW(view));
+    return selected ? gtk_selection_model_select_item(selection, position, false) : gtk_selection_model_unselect_item(selection, position);
 }

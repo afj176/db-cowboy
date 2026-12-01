@@ -11,6 +11,7 @@
 #include "sqlite_workspace.hpp"
 #include "sqlite_recent.hpp"
 #include "relational_grid.hpp"
+#include "engine_changes_view.hpp"
 #include "sql_language.hpp"
 
 #include <gtk/gtk.h>
@@ -37,6 +38,8 @@ class SqliteView : public EnginePage {
     ResultGridOptions gridOptions;
     unsigned page = 0;
     bool paging = false, replacing = false;
+    // Reviewed row edits (README, SQLite row edits): off until turned on for the open table.
+    std::unique_ptr<StagedRowEdits> edits;
 
     static GtkWidget* label(const std::string& text) {
         auto widget = gtk_label_new(text.c_str());
@@ -89,6 +92,29 @@ class SqliteView : public EnginePage {
         for (auto button : {exportCsv, exportJson}) gtk_widget_set_sensitive(button, idle && !output.columns.empty());
         gtk_widget_set_sensitive(chart, idle && !output.rows.empty());
         gtk_widget_set_visible(cancel, !idle);
+        if (edits) edits->refresh();
+    }
+
+    // The engine for staged row edits, bound to the file open now.
+    std::optional<StagedRowEdits::Engine> editEngine() const {
+        if (!session) return std::nullopt;
+        StagedRowEdits::Engine engine;
+        engine.name = "SQLite";
+        engine.castNote = "SQLite stores each value with its column's type affinity; SQL NULL stays NULL.";
+        engine.describe = [current = session](const std::string& name, GCancellable* cancel) { return current->describe(name, cancel); };
+        engine.capture = [current = session](const std::string& name, EngineChanges::Kind kind, const std::vector<EngineChanges::Cell>& key,
+                                             GCancellable* cancel) { return current->capture(name, kind, key, cancel); };
+        engine.statements = [](const EngineChanges::Table& table, const EngineChanges::Change& change) {
+            return SqliteWorkspace::statements(table, change);
+        };
+        engine.apply = [current = session](const std::vector<EngineChanges::Change>& batch, GCancellable* cancel) { current->apply(batch, cancel); };
+        return engine;
+    }
+
+    bool productionConnection() const {
+        if (!saved || !connectionLibrary() || saved->activeConnection().empty()) return false;
+        const auto item = connectionLibrary()->find(saved->activeConnection());
+        return item && item->production;
     }
 
     void work(const char* message, std::function<void(GCancellable*)> background, std::function<void()> show) {
@@ -164,6 +190,7 @@ class SqliteView : public EnginePage {
             file->overview = file->workspace->discover(cancel);
         }, [this, file, path] {
             session = std::move(file->workspace);
+            if (edits) edits->connectionChanged();
             gtk_list_box_unselect_all(GTK_LIST_BOX(relationList));
             gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), "", 0);
             if (queries) queries->connect(path);
@@ -516,21 +543,21 @@ public:
 
 private:
 
-    void read(unsigned target, bool showStructure) {
+    void read(unsigned target, bool showStructure, std::string after = {}) {
         if (!session || !selected()) return;
         const auto relation = *selected();
         auto data = std::make_shared<Result>();
         work(showStructure ? "Reading columns…" : "Reading rows…",
             [current = session, relation, target, showStructure, data](GCancellable* cancel) {
                 *data = showStructure ? current->structure(relation, cancel) : current->browse(relation, target, cancel);
-            }, [this, data, relation, target, showStructure] {
+            }, [this, data, relation, target, showStructure, after] {
                 page = target;
                 paging = !showStructure;
                 const auto description = showStructure ? relation.name + " · Columns" :
                     relation.name + " · Page " + std::to_string(page + 1);
                 showRows(std::move(*data), description);
-                set(status, std::to_string(output.rows.size()) + (showStructure ? " columns" : " rows") +
-                    (output.truncated ? " · More rows available" : ""));
+                set(status, after.empty() ? std::to_string(output.rows.size()) + (showStructure ? " columns" : " rows") +
+                    (output.truncated ? " · More rows available" : "") : after);
             });
     }
 
@@ -695,6 +722,11 @@ public:
         gtk_list_box_select_row(list, gtk_list_box_get_row_at_index(list, table - relations.begin()));
         if (!wait() || !paging || page != 0 || output.rows.size() != 100 || !output.isNull(0, 1) ||
             enabled(previous) || !enabled(next)) return false;
+        // Row edits: off on the open table, on and off again without staging anything (README, SQLite row edits).
+        if (!edits->verifyToggle(wait, "ship\"ments", [this] { return std::string(gtk_label_get_text(GTK_LABEL(status))); })) {
+            g_printerr("SQLite row edit toggle regression.\n");
+            return false;
+        }
         const auto resultView = [&] {
             auto content = gtk_widget_get_first_child(grid);
             auto scroll = gtk_widget_get_last_child(content);
@@ -800,6 +832,7 @@ public:
         gtk_widget_add_css_class(choose, "suggested-action");
         close = button(connection, "Close file", G_CALLBACK(+[](SqliteView* view) {
             view->session.reset();
+            if (view->edits) view->edits->connectionChanged();
             view->replacing = true;
             while (auto child = gtk_widget_get_first_child(view->relationList))
                 gtk_list_box_remove(GTK_LIST_BOX(view->relationList), child);
@@ -958,6 +991,31 @@ public:
         gtk_widget_add_css_class(chart, "tool");
         for (auto tool : {previous, next, exportCsv, exportJson}) gtk_widget_add_css_class(tool, "tool");
         gtk_box_append(GTK_BOX(root), execution);
+        StagedRowEdits::Host editHost;
+        editHost.window = window;
+        editHost.work = [this](const char* caption, std::function<void(GCancellable*)> background, std::function<void()> done) {
+            work(caption, std::move(background), std::move(done));
+        };
+        editHost.idle = [this] { return !operation && session != nullptr; };
+        editHost.say = [this](const std::string& message) { set(status, message); };
+        editHost.engine = [this] { return editEngine(); };
+        editHost.connection = [this] { return session ? "SQLite · " + session->file() : std::string(); };
+        editHost.production = [this] { return productionConnection(); };
+        editHost.showingRows = [this] { return paging && selected() != nullptr; };
+        editHost.rows = [this]() -> const Result& { return output; };
+        editHost.grid = [this] { return gtk_widget_get_first_child(grid); };
+        editHost.reload = [this](const std::string& message) {
+            // After the apply's operation has finished: read the page again, then say what was committed.
+            struct Reload { SqliteView* view; std::string message; };
+            g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, +[](gpointer data) -> gboolean {
+                auto reload = static_cast<Reload*>(data);
+                if (reload->view->operation) return G_SOURCE_CONTINUE;
+                if (reload->view->paging) reload->view->read(reload->view->page, false, reload->message);
+                return G_SOURCE_REMOVE;
+            }, new Reload{this, message}, +[](gpointer data) { delete static_cast<Reload*>(data); });
+        };
+        edits = std::make_unique<StagedRowEdits>(std::move(editHost));
+        gtk_box_append(GTK_BOX(root), edits->widget());
         grid = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
         gtk_widget_set_vexpand(grid, true);
         gtk_box_append(GTK_BOX(grid), relationalGrid(output, &gridOptions));
@@ -966,6 +1024,9 @@ public:
             auto view = static_cast<SqliteView*>(data);
             if (!view->replacing && !view->operation) {
                 view->paging = false;
+                const auto index = row ? gtk_list_box_row_get_index(row) : -1;
+                view->edits->tableOpened(index >= 0 && static_cast<size_t>(index) < view->relations.size() ?
+                    std::optional(view->relations[index].name) : std::nullopt);
                 view->showRows({}, "Results");
                 view->controls();
                 if (row) view->read(0, false);

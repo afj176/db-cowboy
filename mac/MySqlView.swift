@@ -23,10 +23,18 @@ struct MySqlView: View {
     @Binding private var heading: String
     @Binding private var status: String
     @Binding private var operation: Task<Void, Never>?
+    /// Staged row edits (README, Row edits): the toggle and batch, and the open table's columns and key.
+    @Binding private var edits: EngineChanges.Session
+    @Binding private var editTable: EngineChanges.Table?
+    @State private var selectedRows: Set<Int> = []
+    @State private var editorRequest: EngineRowEditorRequest?
+    @State private var reviewing = false
     /// The drawn plan and the result it was read from; another result hides it.
     @State private var plan: (result: UUID, steps: [PlanStep])?
 
     struct WorkspaceState {
+        var edits = EngineChanges.Session()
+        var editTable: EngineChanges.Table?
         var session: MySqlWorkspace?
         var overview: MySqlWorkspace.Overview?
         var selected: String?
@@ -59,6 +67,8 @@ struct MySqlView: View {
         _heading = state.heading
         _status = state.status
         _operation = state.operation
+        _edits = state.edits
+        _editTable = state.editTable
     }
 
     var body: some View {
@@ -74,6 +84,10 @@ struct MySqlView: View {
             if session != nil, let relation { inspector(relation) }
         }
         .frame(minWidth: 830, minHeight: 600)
+            .sheet(item: $editorRequest) { request in
+                EngineRowEditor(request: request, engine: productName, stage: stageEdit)
+            }
+            .sheet(isPresented: $reviewing) { reviewSheet }
             .onDisappear { operation?.cancel() }
             .task { @MainActor in
                 if let startup { await startup.run { try await verifyStartup(startup) } }
@@ -206,6 +220,9 @@ struct MySqlView: View {
     private func selectRelation(_ value: String?, session: MySqlWorkspace) {
         guard operation == nil, selected != value else { return }
         selected = value
+        // Row edits are off whenever a table opens; a batch staged on another table stays for review.
+        edits.enabled = false
+        editTable = nil
         clearResult()
         if let item = overview?.relations.first(where: { $0.id == value }) {
             readTable(session, target: 0, structure: false, selectedRelation: item)
@@ -252,7 +269,7 @@ struct MySqlView: View {
                               })
                 // Histograms, time travel, replication, schema objects and activity (README, MySQL and MariaDB extras).
                 MySqlExtrasMenu(session: session)
-                EngineReadOnlyPill(engine: .mysql)
+                EngineReadOnlyPill(engine: .mysql, rowEdits: edits.enabled)
             }
             TrailViewBar {
                 if relation != nil {
@@ -288,10 +305,11 @@ struct MySqlView: View {
                                        catalog: (overview?.relations ?? []).map { .init(label: $0.name, insertion: $0.name, kind: $0.kind == "VIEW" ? "View" : "Table") })
                     }
                     TrailCaps(heading)
+                    if currentView == .rows || !edits.isEmpty { editsBar(session) }
                     if let plan, plan.result == output.presentationID {
                         PlanStepsView(steps: plan.steps, summary: PlanSteps.summary(plan.steps)).frame(minHeight: 260)
                     } else {
-                        SqlResultTable(output: output, options: $gridOptions)
+                        SqlResultTable(output: output, options: $gridOptions, selection: $selectedRows)
                             .frame(minHeight: 260)
                             .padding(8)
                             .trailPanel()
@@ -346,6 +364,8 @@ struct MySqlView: View {
             return (session, try session.discover())
         }) { result in
             session = result.0
+            edits.reset()
+            editTable = nil
             EngineConnectionLibrary.shared.recordConnected(.mysql, address: address)
             endpoint = ""
             editingConnection = false
@@ -362,6 +382,8 @@ struct MySqlView: View {
     private func showSchema(_ schema: MySqlWorkspace.Overview) {
         overview = schema
         if relation == nil { selected = nil }
+        editTable = nil
+        edits.enabled = false
         clearResult()
         status = "\(schema.relations.count) tables and views · \(schema.version)"
     }
@@ -412,7 +434,8 @@ struct MySqlView: View {
 
         selectRelation("shipments", session: session)
         await operation?.value
-        guard heading == "shipments · Page 1", output.rows.count == 100, !canGoPrevious, canGoNext else {
+        guard heading == "shipments · Page 1", output.rows.count == 100, !canGoPrevious, canGoNext,
+              !edits.enabled, !canInsertRow, output.rowKeys.count == 100, output.rowKeys.first == ["1"] else {
             throw EngineStartupProbe.Failure("The first shipments page did not offer correct paging controls.")
         }
         readTable(session, target: page + 1, structure: false)
@@ -545,8 +568,145 @@ struct MySqlView: View {
         }
     }
 
+    // MARK: Row edits (README, Row edits)
+
+    /// The open table's columns and key, once read for row edits.
+    private var currentEditTable: EngineChanges.Table? {
+        guard let editTable, editTable.name == relation?.name else { return nil }
+        return editTable
+    }
+
+    private var pageHasKeys: Bool { currentView == .rows && !output.rows.isEmpty && output.rowKeys.count == output.rows.count }
+    private var canInsertRow: Bool { edits.enabled && currentView == .rows && currentEditTable?.canInsert == true }
+    private var canEditRow: Bool { edits.enabled && currentEditTable?.canChangeRows == true && pageHasKeys && selectedRows.count == 1 }
+    private var canDeleteRows: Bool { edits.enabled && currentEditTable?.canChangeRows == true && pageHasKeys && !selectedRows.isEmpty }
+
+    /// Why a staging button is off, in plain words.
+    private var editNote: String? {
+        guard edits.enabled else { return currentView == .rows ? "Turn on Enable row edits to stage inserts, edits and deletes." : nil }
+        guard currentView == .rows else { return "Open the table's rows to stage more changes." }
+        guard let table = currentEditTable else { return "Reading the table's columns and key…" }
+        if let reason = table.readOnly { return reason }
+        if let reason = table.keyNote { return reason }
+        if !output.rows.isEmpty && !pageHasKeys { return "This page was read without row keys. Reload it to edit or delete rows." }
+        if selectedRows.isEmpty { return "Select a row to edit it, or rows to delete them. \(table.keyLabel) finds each row." }
+        if selectedRows.count > 1 { return "Select one row to edit it." }
+        return nil
+    }
+
+    private func editsBar(_ session: MySqlWorkspace) -> some View {
+        EngineChangesBar(enabled: Binding(get: { edits.enabled }, set: { setRowEdits($0, session: session) }),
+                         summary: edits.summary, note: editNote, pending: edits.changes.count,
+                         canInsert: canInsertRow, canEdit: canEditRow, canDelete: canDeleteRows, busy: operation != nil,
+                         insert: beginInsert, edit: { beginEdit(session) }, delete: { beginDelete(session) },
+                         discard: {
+                             edits.discard()
+                             status = "Changes discarded"
+                         },
+                         review: { reviewing = true })
+    }
+
+    private func setRowEdits(_ on: Bool, session: MySqlWorkspace) {
+        edits.enabled = on
+        guard on, let relation else { return }
+        if let table = currentEditTable {
+            status = EngineChanges.enabledStatus(table)
+            return
+        }
+        work("Reading the table's columns and key…", operation: { try session.editTable(relation) }) { table in
+            editTable = table
+            status = EngineChanges.enabledStatus(table)
+        }
+    }
+
+    private func beginInsert() {
+        guard canInsertRow, let table = currentEditTable else { return }
+        editorRequest = EngineRowEditorRequest(table: table, kind: .insert)
+    }
+
+    private func beginEdit(_ session: MySqlWorkspace) {
+        guard canEditRow, let table = currentEditTable, let row = selectedRows.first, output.rowKeys.indices.contains(row) else { return }
+        let key = output.rowKeys[row]
+        work("Reading the row…", operation: { try session.originalRow(table, key: key) }) { found in
+            if edits.isPending(table: table.name, key: found.key) {
+                status = "This row already has a pending change."
+                return
+            }
+            editorRequest = EngineRowEditorRequest(table: table, kind: .update, original: found.fields, key: found.key)
+            status = "Review the column values before staging."
+        }
+    }
+
+    private func beginDelete(_ session: MySqlWorkspace) {
+        guard canDeleteRows, let table = currentEditTable else { return }
+        let keys = selectedRows.sorted().filter { output.rowKeys.indices.contains($0) }.map { output.rowKeys[$0] }
+        work("Reading the rows…", operation: { try keys.map { try session.originalRow(table, key: $0) } }) { rows in
+            var staged = 0, skipped = 0
+            var problem: String?
+            for row in rows {
+                if edits.isPending(table: table.name, key: row.key) {
+                    skipped += 1
+                    continue
+                }
+                do {
+                    try edits.stage(EngineChanges.Change(table: table.name, kind: .delete, original: row.fields, key: row.key), in: table)
+                    staged += 1
+                } catch {
+                    problem = error.localizedDescription
+                    break
+                }
+            }
+            selectedRows = []
+            let skippedNote = skipped == 0 ? "" : " · \(skipped) already had pending changes"
+            status = problem ?? ((staged == 1 ? "One deletion staged for review" : "\(staged) deletions staged for review") + skippedNote)
+        }
+    }
+
+    private func stageEdit(_ change: EngineChanges.Change) -> String? {
+        guard let table = currentEditTable, table.name == change.table else { return "The table changed. Close this and open it again." }
+        do { try edits.stage(change, in: table) } catch { return error.localizedDescription }
+        status = "Changes staged locally · review and apply to commit"
+        return nil
+    }
+
+    @ViewBuilder private var reviewSheet: some View {
+        if let session {
+            EngineChangeReview(session: $edits, connection: session.identity, production: EngineConnectionLibrary.shared.isProduction(.mysql),
+                               engine: productName, statements: { try session.statements($0, table: $1) },
+                               apply: { applyEdits(session) })
+        }
+    }
+
+    /// Applies the batch in one transaction, then clears it and rereads the page; on failure the batch stays staged.
+    private func applyEdits(_ session: MySqlWorkspace) {
+        let batch = edits
+        if let note = batch.applyNote {
+            status = note
+            return
+        }
+        let relation = currentView == .rows ? self.relation : nil
+        let target = page
+        work("Applying \(batch.changes.count) changes…", operation: { () -> (Int, QueryResult?) in
+            let count = try session.apply(batch)
+            guard let relation else { return (count, nil) }
+            return (count, try? session.browse(relation, page: target))
+        }) { result in
+            edits.discard()
+            selectedRows = []
+            let committed = EngineChanges.Session.committed(result.0)
+            if let relation, let reloaded = result.1 {
+                historySnapshot = nil
+                output = reloaded
+                paging = true
+                heading = "\(relation.name) · Page \(target + 1)"
+            }
+            status = relation != nil && result.1 == nil ? committed + ". Reload the table to see the changes." : committed
+        }
+    }
+
     private func clearResult() {
         historySnapshot = nil
+        selectedRows = []
         comparisonOptions = ResultGridOptions()
         page = 0
         paging = false
@@ -556,6 +716,8 @@ struct MySqlView: View {
 
     private func disconnect() {
         session = nil
+        edits.reset()
+        editTable = nil
         endpoint = ""
         editingConnection = false
         overview = nil

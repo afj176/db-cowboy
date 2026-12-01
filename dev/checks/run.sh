@@ -328,12 +328,13 @@ seed_mysql() {
     set -e
     my() { dc exec -T -e MYSQL_PWD=cowboy-root-fixture mysql mysql -uroot -e "source /fixtures/$1"; }
     maria() { dc exec -T -e MYSQL_PWD=cowboy-root-fixture "$1" mariadb -uroot -e "source /fixtures/$2"; }
-    for fixture in mysql.sql mysql-digests.sql mysql-search.sql mysql-extras.sql; do my "$fixture"; done
-    for fixture in mysql.sql mariadb-history.sql mysql-search.sql mariadb-vectors.sql mysql-extras.sql mariadb-extras.sql; do
+    for fixture in mysql.sql mysql-digests.sql mysql-search.sql mysql-extras.sql mysql-edits.sql; do my "$fixture"; done
+    for fixture in mysql.sql mariadb-history.sql mysql-search.sql mariadb-vectors.sql mysql-extras.sql mariadb-extras.sql \
+            mysql-edits.sql; do
         maria mariadb "$fixture"
     done
     # MariaDB 11.4 as on the Mac: no vectors fixture.
-    for fixture in mysql.sql mysql-search.sql mysql-extras.sql mariadb-history.sql mariadb-extras.sql; do
+    for fixture in mysql.sql mysql-search.sql mysql-extras.sql mariadb-history.sql mariadb-extras.sql mysql-edits.sql; do
         maria mariadb114 "$fixture"
     done
 }
@@ -438,9 +439,11 @@ checks_postgres() {
         envrun DBCOWBOY_TEST_URL="$pg_trust_url" DBCOWBOY_TEST_VECTOR=1 DBCOWBOY_TEST_INSIGHTS=1 mac run postgres
 }
 checks_sqlite() {
-    has_edition windows && step "Windows: SQLite (DbCowboy.SqliteChecks)" win DbCowboy.SqliteChecks
-    has_edition linux && step "Linux: --check-sqlite" linux sqlite
-    has_edition mac && step "macOS: SQLite harness" mac run sqlite
+    # DBCOWBOY_TEST_EDITS=1: every edition also checks reviewed row edits on SQLite files it builds itself.
+    local edits=(envrun DBCOWBOY_TEST_EDITS=1)
+    has_edition windows && step "Windows: SQLite (DbCowboy.SqliteChecks)" "${edits[@]}" win DbCowboy.SqliteChecks
+    has_edition linux && step "Linux: --check-sqlite" "${edits[@]}" linux sqlite
+    has_edition mac && step "macOS: SQLite harness" "${edits[@]}" mac run sqlite
 }
 checks_mongo() {
     has_edition windows && step "Windows: MongoDB (DbCowboy.MongoChecks)" \
@@ -457,19 +460,25 @@ checks_redis() {
     has_edition mac && step "macOS: Redis and Redis Cluster harness" "${both[@]}" mac run redis
 }
 checks_mysql() {
-    local mysql=(envrun DBCOWBOY_TEST_MYSQL_EXTRAS=1 DBCOWBOY_TEST_MYSQL_URI="$mysql_uri" DBCOWBOY_TEST_MYSQL_DIGEST_URI="$mysql_digest_uri")
-    maria() { echo envrun DBCOWBOY_TEST_MYSQL_EXTRAS=1 DBCOWBOY_TEST_MYSQL_URI="$(maria_uri "$1")" DBCOWBOY_TEST_MYSQL_DIGEST_DISABLED=1 \
-        DBCOWBOY_TEST_MARIADB_HISTORY=1 DBCOWBOY_TEST_MARIADB_HISTORY_LIMITED_URI="$(maria_limited_uri "$1")"; }
+    # DBCOWBOY_TEST_EDITS=1: reviewed row edits on cowboy_edits (mysql-edits.sql); the checks derive the writer's
+    # address from the reader's (user cowboy_writer, password cowboy-mysql-writer, database cowboy_edits).
+    local mysql=(envrun DBCOWBOY_TEST_EDITS=1 DBCOWBOY_TEST_MYSQL_EXTRAS=1 DBCOWBOY_TEST_MYSQL_URI="$mysql_uri"
+        DBCOWBOY_TEST_MYSQL_DIGEST_URI="$mysql_digest_uri")
+    maria() { echo envrun DBCOWBOY_TEST_EDITS=1 DBCOWBOY_TEST_MYSQL_EXTRAS=1 DBCOWBOY_TEST_MYSQL_URI="$(maria_uri "$1")" \
+        DBCOWBOY_TEST_MYSQL_DIGEST_DISABLED=1 DBCOWBOY_TEST_MARIADB_HISTORY=1 \
+        DBCOWBOY_TEST_MARIADB_HISTORY_LIMITED_URI="$(maria_limited_uri "$1")"; }
     local maria118 maria114
     read -ra maria118 <<< "$(maria 46307)"
     read -ra maria114 <<< "$(maria 46308)"
     if has_edition windows; then
         step "Windows: MySQL 8.4 (DbCowboy.MySqlChecks)" "${mysql[@]}" win DbCowboy.MySqlChecks
         step "Windows: MariaDB 11.8 (DbCowboy.MySqlChecks)" "${maria118[@]}" win DbCowboy.MySqlChecks
+        step "Windows: MariaDB 11.4 (DbCowboy.MySqlChecks)" "${maria114[@]}" win DbCowboy.MySqlChecks
     fi
     if has_edition linux; then
         step "Linux: --check-mysql on MySQL 8.4" "${mysql[@]}" linux check --check-mysql
         step "Linux: --check-mysql on MariaDB 11.8" "${maria118[@]}" linux check --check-mysql
+        step "Linux: --check-mysql on MariaDB 11.4" "${maria114[@]}" linux check --check-mysql
     fi
     if has_edition mac; then
         step "macOS: MySQL 8.4 harness" "${mysql[@]}" mac run mysql

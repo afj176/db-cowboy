@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs inside the Linux check image (dev/checks/linux.Dockerfile) with host networking, the repository at /src, the
 # build directory at /build and the runner's scratch directory at /work. run.sh passes the fixture URIs as variables.
+# DBCOWBOY_TEST_EDITS=1 (the MySQL, MariaDB and SQLite reviewed row edit checks) arrives with them from run.sh.
 #
 #   linux.sh build                  configure and build the Linux edition into /build
 #   linux.sh cql-driver             build only the Cassandra driver (for the macOS CQL harness)

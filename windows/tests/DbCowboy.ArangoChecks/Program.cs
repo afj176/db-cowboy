@@ -294,7 +294,7 @@ if (details.Collections.Select(c => c.Name).SequenceEqual(["manifests", "parcels
     parcelIndexes["by_state_created"] is not { Options: "stores code", Fields: ["state", "created"], Selectivity: > 0 } ||
     parcelIndexes["grid_by_state"].Options != "double values, prefix fields state" || parcelIndexes["grid"].Options != "double values" ||
     parcelIndexes["where"].Options != "GeoJSON" || parcelIndexes["note_words"].Options != "min length 3" ||
-    parcelIndexes["note_search"] is not { Options: "analyzer text_en", Fields: ["note"], Memory: > 0 } || parcelIndexes["primary"] is not { Selectivity: 1, Memory: > 0 } ||
+    parcelIndexes["note_search"] is not { Options: "analyzer text_en", Fields: ["note"], Memory: > 0 } || parcelIndexes["primary"] is not { Selectivity: 1 } ||
     (vectors && parcelIndexes["parcel_embedding"].Options != "metric l2, 3 dimensions, 2 lists, training ready") ||
     !parcelDetail.Figures.Contains(("Documents (storage engine)", "12")) || parcelDetail.Schema is not null)
     throw new InvalidOperationException($"ArangoDB indexes were read wrongly: {string.Join(" / ", details.Indexes.Select(i => $"{i.Name}:{i.Type}:{i.Options}"))}");

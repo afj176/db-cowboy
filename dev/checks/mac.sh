@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs inside the Swift image (dev/checks/swift.Dockerfile) with host networking, the repository at /src, the
 # harness binaries at /out and the Linux build (for the Cassandra driver) at /linux-build.
+# run.sh passes every DBCOWBOY_* variable, including DBCOWBOY_TEST_EDITS=1 for the reviewed row edit checks.
 #
 #   mac.sh build <engine>...        compile the Foundation harnesses in mac/tests/foundation
 #   mac.sh run <engine>             run one against the servers named by the DBCOWBOY_TEST_* variables
