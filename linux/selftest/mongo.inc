@@ -178,6 +178,170 @@ int runMongoCheck() {
                 }
                 std::cout << "MongoDB Atlas Search and Vector Search checks passed.\n";
             }
+            // Extras (README, MongoDB views): change events, the validation form, GridFS detection and the time series chart
+            // from fixed input, then time series, validation, GridFS, index health and change streams on cowboy_extras.
+            auto parsed = [](const char* json) {
+                std::unique_ptr<bson_t, decltype(&bson_destroy)> document(bson_new_from_json(reinterpret_cast<const uint8_t*>(json), -1, nullptr), bson_destroy);
+                if (!document) throw std::logic_error(std::string("Bad check JSON: ") + json);
+                return MongoValue::document(document.get());
+            };
+            const auto updateEvent = MongoChanges::read(parsed(R"({"operationType":"update","documentKey":{"_id":"c1"},"wallTime":{"$date":"2025-01-01T00:00:05Z"},"updateDescription":{"updatedFields":{"qty":2,"status":"packed"},"removedFields":["note"]}})"));
+            const auto insertEvent = MongoChanges::read(parsed(R"({"operationType":"insert","documentKey":{"_id":{"$oid":"64f000000000000000000009"}},"fullDocument":{"_id":{"$oid":"64f000000000000000000009"},"qty":1,"note":"x"}})"));
+            require(updateEvent.operation == "update" && updateEvent.key == "c1" && updateEvent.changed == "qty, status; removed note" &&
+                updateEvent.time && MongoText::time(*updateEvent.time) == "2025-01-01 00:00:05Z" && insertEvent.operation == "insert" &&
+                insertEvent.key == "64f000000000000000000009" && insertEvent.changed == "qty, note" && !insertEvent.time,
+                "MongoDB change events were read wrongly: " + updateEvent.changed + " / " + insertEvent.changed);
+            std::vector<MongoChanges::Event> keptEvents;
+            std::vector<MongoChanges::Event> many;
+            for (int i = 0; i < 250; ++i) many.push_back({"insert", std::to_string(i), std::nullopt, ""});
+            MongoChanges::keep(keptEvents, many);
+            const auto keptReport = MongoChanges::report("dispatch", keptEvents, "Watching", std::nullopt, "");
+            require(keptEvents.size() == MongoChanges::kept && keptEvents.front().key == "249" && keptEvents.back().key == "50" &&
+                std::ranges::any_of(keptReport.facts, [](const auto& f) { return f.name == "Events shown" && f.value.find("newest 200") != std::string::npos; }),
+                "The MongoDB change stream must keep the newest 200 events, newest first.");
+            const auto standaloneReport = MongoChanges::report("dispatch", {}, "Needs a replica set", std::nullopt, MongoChanges::needsReplicaSet);
+            require(!standaloneReport.figure && standaloneReport.caption == MongoChanges::needsReplicaSet && MongoChanges::standalone(40573, ""),
+                "A standalone server's change stream report must say what it needs.");
+            const auto form = MongoValidation::fields(parsed(R"({"bsonType":"object","required":["a"],"properties":{"a":{"bsonType":["int","long"],"minimum":1,"description":"Count"},"b":{"enum":["x",2]},"c":{"bsonType":"object","additionalProperties":false,"properties":{"d":{"bsonType":"string","pattern":"^z"}}},"e":{"bsonType":"array","items":{"bsonType":"object","required":["f"],"properties":{"f":{"type":"number","exclusiveMaximum":true,"maximum":9.5}}}}}})"));
+            std::vector<std::string> formFields;
+            for (const auto& rule : form) formFields.push_back(rule.field);
+            require(formFields == std::vector<std::string>{"a", "b", "c", "c.d", "e", "e[]", "e[].f"} && form[0].required && form[0].type == "int, long" &&
+                form[0].rules == "minimum 1" && form[0].description == "Count" && form[1].type == "enum" && form[1].rules == "one of x, 2" &&
+                form[2].rules == "no other fields" && form[3].rules == "pattern ^z" && form[6].required && form[6].type == "number" &&
+                form[6].rules == "maximum 9.5 · exclusiveMaximum true", "The MongoDB validation form was wrong: " + form[6].rules);
+            const auto operatorsOnly = MongoValidation::report({"c", parsed(R"({"qty":{"$gte":0}})"), "", ""});
+            require(std::ranges::any_of(operatorsOnly.facts, [](const auto& f) { return f.name == "Rules from" && f.value == "Query operators"; }) &&
+                std::ranges::any_of(operatorsOnly.sections, [](const auto& s) { return s.title == "Query operators" && s.table.rows.size() == 1; }) &&
+                operatorsOnly.sections.back().title == "Raw" &&
+                std::ranges::any_of(MongoValidation::report({"c", std::nullopt, "", ""}).facts, [](const auto& f) { return f.name == "Validator" && f.value == "None"; }),
+                "A MongoDB validator without $jsonSchema, or no validator, was described wrongly.");
+            require(MongoGridFs::buckets(std::vector<std::string>{"fs.files", "fs.chunks", "lonely.files", "docs.chunks"}) == std::vector<std::string>{"fs"} &&
+                MongoGridFs::kind(std::string_view("\x89PNG\r\n\x1a\n\0", 9), false) == "png" && MongoGridFs::kind("\xFF\xD8\xFF\xE0", false) == "jpeg" &&
+                MongoGridFs::kind("GIF89a..", false) == "gif" && MongoGridFs::kind(std::string_view("RIFF\0\0\0\0WEBPVP8 ", 16), false) == "webp" &&
+                MongoGridFs::kind("plain text", false) == "text" && MongoGridFs::kind(std::string_view("a\0b", 3), false) == "binary" &&
+                MongoGridFs::kind("a\xC3", true) == "text" && MongoGridFs::kind("a\xC3", false) == "binary",
+                "GridFS bucket or preview detection failed.");
+            std::vector<MongoTimeSeries::Point> chartPoints;
+            for (int i = 0; i < 4; ++i)
+                for (const char* s : {"a", "b"})
+                    chartPoints.push_back({1735689600000LL + i * 300000LL, s, {{"v", i + (std::string(s) == "b" ? 10.0 : 0.0)}}});
+            const auto chart = MongoTimeSeries::chart(chartPoints, "v");
+            auto marksWhere = [&](auto test) { return std::ranges::count_if(chart.marks, test); };
+            require(marksWhere([](const auto& m) { return m.kind == "Dot"; }) == 8 &&
+                marksWhere([](const auto& m) { return m.kind == "Line" && m.role.starts_with("series:"); }) == 6 &&
+                marksWhere([](const auto& m) { return m.tip == "b · 2025-01-01 00:15:00Z · v 13"; }) == 1 &&
+                marksWhere([](const auto& m) { return m.text == "00:15"; }) == 1 && marksWhere([](const auto& m) { return m.text == "13"; }) == 1 &&
+                MongoText::duration(86400) == "1 day" && MongoText::duration(90) == "90 seconds" && MongoText::number(12.50) == "12.5",
+                "The MongoDB time series chart was drawn wrongly.");
+            MongoWorkspace extras(address, "cowboy_extras");
+            const auto series = MongoTimeSeries::load(extras, "readings", "temp");
+            const auto seriesReport = MongoTimeSeries::report(series);
+            std::set<std::string> seriesNames;
+            for (const auto& point : series.points) seriesNames.insert(point.series);
+            auto measures = series.measures;
+            std::ranges::sort(measures);
+            require(series.current && series.current->timeField == "ts" && series.current->metaField == "sensor" && series.current->granularity == "minutes" &&
+                series.current->bucketMaxSpanSeconds == 86400 && series.points.size() == 36 && measures == std::vector<std::string>{"humidity", "temp"} &&
+                series.measure == "temp" && seriesNames == std::set<std::string>{"east", "north", "south"} && series.points.front().time < series.points.back().time &&
+                seriesReport.figure && std::ranges::count_if(seriesReport.figure->marks, [](const auto& m) { return m.kind == "Dot"; }) == 36 &&
+                std::ranges::any_of(seriesReport.figure->marks, [](const auto& m) { return m.tip == "north · 2025-01-01 00:55:00Z · temp 25.5"; }) &&
+                std::ranges::any_of(seriesReport.facts, [](const auto& f) { return f.name == "Bucket span" && f.value == "1 day"; }) &&
+                seriesReport.sections.at(0).table.rows.size() == 36, "The MongoDB time series reading was wrong.");
+            const auto humidity = MongoTimeSeries::load(extras, "readings", "humidity");
+            const auto notSeries = MongoTimeSeries::load(extras, "crates", "");
+            require(humidity.measure == "humidity" && !notSeries.current && notSeries.all.size() == 1 && notSeries.all.front().name == "readings" &&
+                !MongoTimeSeries::report(notSeries).figure && MongoTimeSeries::load(mongo, "shipments", "").all.empty(), "MongoDB time series detection failed.");
+            const auto rules = MongoValidation::load(extras, "crates");
+            const auto rulesReport = MongoValidation::report(rules);
+            std::vector<std::string> ruleRows;
+            for (const auto& row : rulesReport.sections.at(0).table.rows) ruleRows.push_back(row[0] + "|" + row[1] + "|" + row[2] + "|" + row[3] + "|" + row[4]);
+            require(rules.level == "strict" && rules.action == "error" && ruleRows == std::vector<std::string>{
+                    "sku|Yes|string|pattern ^CR-[0-9]{4}$|Crate code", "weight|Yes|double, int|minimum 0 · maximum 500|", "status||enum|one of packed, shipped, returned|",
+                    "dims||object||", "dims.w|Yes|int|minimum 1|", "dims.h||int||", "tags||array|maxItems 5|", "tags[]||string|minLength 2|"} &&
+                std::ranges::any_of(rulesReport.facts, [](const auto& f) { return f.name == "Required fields" && f.value == "sku, weight"; }) &&
+                rulesReport.sections.back().table.rows.size() > 10 &&
+                std::ranges::any_of(MongoValidation::report(MongoValidation::load(mongo, "shipments")).facts, [](const auto& f) { return f.name == "Validation action" && f.value == "warn"; }) &&
+                !MongoValidation::load(mongo, "archive").validator, "The MongoDB validation form was wrong: " + (ruleRows.empty() ? "" : ruleRows[1]));
+            require(MongoGridFs::buckets(extras) == std::vector<std::string>{"manifests"} && MongoGridFs::buckets(mongo).empty(), "GridFS buckets were found wrongly.");
+            const auto files = MongoGridFs::files(extras, "manifests");
+            std::vector<std::string> fileNames;
+            for (const auto& file : files) fileNames.push_back(file.name);
+            require(fileNames == std::vector<std::string>{"long.log", "blob.bin", "pixel.png", "notes.txt"} && files[3].contentType == "text/plain" &&
+                files[3].chunkSize == 32 && files[3].chunks() == 3 && files[2].contentType == "image/png" && files[0].length == 70000,
+                "GridFS files were listed wrongly.");
+            const auto notes = MongoGridFs::preview(extras, "manifests", files[3]);
+            const auto pixel = MongoGridFs::preview(extras, "manifests", files[2]);
+            const auto blob = MongoGridFs::preview(extras, "manifests", files[1]);
+            const auto log = MongoGridFs::preview(extras, "manifests", files[0]);
+            const auto notesReport = MongoGridFs::report("manifests", MongoGridFs::buckets(extras), files, &files[3], &notes);
+            const auto blobReport = MongoGridFs::report("manifests", MongoGridFs::buckets(extras), files, &files[1], &blob);
+            require(notes.kind == "text" && !notes.truncated && notes.bytes.starts_with("Crate manifest\nCR-0001") && static_cast<long long>(notes.bytes.size()) == files[3].length &&
+                pixel.kind == "png" && !pixel.truncated && static_cast<long long>(pixel.bytes.size()) == files[2].length && blob.kind == "binary" && blob.bytes.size() == 16 &&
+                log.kind == "text" && log.truncated && log.bytes.size() == MongoGridFs::textBytes &&
+                notesReport.sections.at(0).title == "Preview" && notesReport.sections.at(0).table.rows.size() == 5 &&
+                std::ranges::any_of(notesReport.figure->marks, [](const auto& m) { return m.key == "3"; }) &&
+                blobReport.sections.at(0).table.rows.at(0).at(1) == "00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f",
+                "GridFS previews were wrong: " + notes.kind + " " + pixel.kind + " " + blob.kind + " " + log.kind);
+            // Index health: the read below uses by_city; nothing uses by_zip. The main fixture's reader lacks indexStats.
+            (void)extras.read("stops", R"({"city":"Leeds"})", false);
+            const auto health = MongoIndexHealth::load(extras, "stops");
+            const auto healthReport = MongoIndexHealth::report(health);
+            auto indexNamed = [&](const char* name) -> const MongoIndexHealth::Index& {
+                const auto found = std::ranges::find(health.indexes, std::string(name), &MongoIndexHealth::Index::name);
+                if (found == health.indexes.end()) throw std::runtime_error(std::string("Index health missed ") + name + ".");
+                return *found;
+            };
+            require(health.usageNote.empty() && health.sizeNote.empty() && health.totalSize.value_or(0) > 0 && health.indexes.size() == 3 &&
+                indexNamed("by_city").uses.value_or(0) >= 1 && indexNamed("by_zip").uses == 0 && indexNamed("by_zip").size.value_or(0) > 0 &&
+                indexNamed("by_zip").since && indexNamed("by_city").keys == R"({ "city" : 1 })" &&
+                std::ranges::any_of(healthReport.facts, [](const auto& f) { return f.name == "Unused" && f.value == "by_zip"; }) &&
+                std::ranges::any_of(healthReport.figure->marks, [](const auto& m) { return m.role == "warn" && m.key == "by_zip"; }),
+                "MongoDB index health was wrong: " + indexNamed("by_city").keys);
+            const auto limited = MongoIndexHealth::load(mongo, "shipments");
+            const auto limitedReport = MongoIndexHealth::report(limited);
+            require(limited.usageNote == MongoIndexHealth::usageNeedsPrivilege && std::ranges::all_of(limited.indexes, [](const auto& i) { return i.size.value_or(0) > 0; }) &&
+                std::ranges::any_of(limitedReport.facts, [](const auto& f) { return f.name == "Index usage"; }) &&
+                std::ranges::none_of(limitedReport.facts, [](const auto& f) { return f.name == "Unused"; }),
+                "MongoDB index health must say what index usage needs when the account can't read it.");
+            // Change streams: a standalone server says it needs a replica set.
+            const auto standaloneNote = MongoChanges::note(extras);
+            if (!standaloneNote.empty()) {
+                try { MongoChanges::Stream refused(address, "cowboy_extras", "dispatch"); throw std::logic_error("A standalone MongoDB server opened a change stream."); }
+                catch (const std::invalid_argument& error) { require(error.what() == MongoChanges::needsReplicaSet, std::string("The change stream refusal was unclear: ") + error.what()); }
+            }
+            std::cout << "MongoDB time series, validation form, GridFS and index health checks passed" << (standaloneNote.empty() ? "." : " (change streams need a replica set here).") << "\n";
+            // On a replica set (Atlas local), the check writes through its own client and the view sees each change.
+            if (const auto replicaUri = g_getenv("DBCOWBOY_MONGO_SEARCH_URI"); replicaUri && *replicaUri) {
+                MongoWorkspace watching(replicaUri, "cowboy_extras");
+                require(MongoChanges::note(watching).empty(), "A replica set member must offer change streams.");
+                MongoChanges::Stream stream(replicaUri, "cowboy_extras", "dispatch");
+                std::string writerUri(replicaUri);
+                if (const auto scheme = writerUri.find("//"), at = writerUri.find('@'); scheme != std::string::npos && at != std::string::npos && at > scheme)
+                    writerUri.erase(scheme + 2, at - scheme - 1);
+                std::unique_ptr<mongoc_client_t, decltype(&mongoc_client_destroy)> writer(mongoc_client_new(writerUri.c_str()), mongoc_client_destroy);
+                require(writer != nullptr, "The change stream check could not connect its writer.");
+                std::unique_ptr<mongoc_collection_t, decltype(&mongoc_collection_destroy)> dispatch(mongoc_client_get_collection(writer.get(), "cowboy_extras", "dispatch"), mongoc_collection_destroy);
+                const auto id = "check-" + std::to_string(g_get_real_time());
+                auto bsonOf = [](const std::string& json) {
+                    return std::unique_ptr<bson_t, decltype(&bson_destroy)>(bson_new_from_json(reinterpret_cast<const uint8_t*>(json.c_str()), -1, nullptr), bson_destroy);
+                };
+                const auto selector = bsonOf("{\"_id\": \"" + id + "\"}");
+                bson_error_t writeError{};
+                require(mongoc_collection_insert_one(dispatch.get(), bsonOf("{\"_id\": \"" + id + "\", \"qty\": 1, \"note\": \"x\"}").get(), nullptr, nullptr, &writeError) &&
+                    mongoc_collection_update_one(dispatch.get(), selector.get(), bsonOf(R"({"$set": {"qty": 2, "status": "packed"}, "$unset": {"note": ""}})").get(), nullptr, nullptr, &writeError) &&
+                    mongoc_collection_delete_one(dispatch.get(), selector.get(), nullptr, nullptr, &writeError),
+                    std::string("The change stream check could not write: ") + writeError.message);
+                std::vector<MongoChanges::Event> seen;
+                auto mine = [&] { std::vector<MongoChanges::Event> found; for (const auto& e : seen) if (e.key == id) found.push_back(e); return found; };
+                for (int attempt = 0; attempt < 15 && mine().size() < 3; ++attempt) MongoChanges::keep(seen, stream.next());
+                const auto events = mine();
+                require(events.size() == 3 && events[0].operation == "delete" && events[1].operation == "update" && events[2].operation == "insert" &&
+                    events[1].changed == "qty, status; removed note" && events[2].changed == "qty, note" &&
+                    std::ranges::all_of(events, [](const auto& e) { return e.time.has_value(); }) &&
+                    MongoChanges::report("dispatch", seen, "Watching", std::nullopt, "").sections.at(0).table.rows.size() == seen.size(),
+                    "The MongoDB change stream was wrong.");
+                std::cout << "MongoDB change stream checks passed.\n";
+            }
             std::cout << "MongoDB discovery, BSON inspection, filtering, aggregation, indexes, validation, server status, schema sampling and search passed.\n";
             return 0;
         } catch (const std::exception& error) {

@@ -79,7 +79,7 @@ struct MongoWorkspace: Sendable {
     ]
 
     let database: String
-    private let address: String
+    let address: String
 
     init(address: String, database: String) throws {
         self.address = address
@@ -92,7 +92,7 @@ struct MongoWorkspace: Sendable {
         self.database = name
     }
 
-    private static func parseURI(_ address: String) throws -> OpaquePointer {
+    static func parseURI(_ address: String) throws -> OpaquePointer {
         _ = driver
         guard !address.contains("\0"), address.hasPrefix("mongodb://") || address.hasPrefix("mongodb+srv://")
         else { throw Failure("Enter a mongodb:// or mongodb+srv:// connection URI.") }
@@ -106,7 +106,7 @@ struct MongoWorkspace: Sendable {
         return uri
     }
 
-    private func withClient<T>(_ run: (OpaquePointer) throws -> T) throws -> T {
+    func withClient<T>(_ run: (OpaquePointer) throws -> T) throws -> T {
         try Task.checkCancellation()
         let uri = try Self.parseURI(address)
         defer { mongoc_uri_destroy(uri) }
@@ -119,7 +119,7 @@ struct MongoWorkspace: Sendable {
     }
 
     /// Runs an admin command; returns its reply, or nil with the server's error code when it was refused.
-    private static func admin(_ client: OpaquePointer, _ json: String) -> (reply: [String: Any]?, code: Int, message: String) {
+    static func admin(_ client: OpaquePointer, _ json: String) -> (reply: [String: Any]?, code: Int, message: String) {
         var error: UnsafeMutablePointer<CChar>?
         guard let text = cowboy_admin_command(client, json, &error) else {
             let detail = error.map { String(cString: $0) } ?? ""
@@ -299,7 +299,7 @@ struct MongoWorkspace: Sendable {
         }
     }
 
-    private func requireCollection(_ collection: String, _ message: String) throws {
+    func requireCollection(_ collection: String, _ message: String) throws {
         guard !collection.isEmpty, !collection.contains("\0"), try collections().contains(where: { $0.name == collection && !$0.isView }) else {
             throw Failure(message)
         }
@@ -485,7 +485,7 @@ struct MongoWorkspace: Sendable {
         try validate(validation)
     }
 
-    private static func consume(_ buffer: UnsafeMutablePointer<CChar>?) -> String? {
+    static func consume(_ buffer: UnsafeMutablePointer<CChar>?) -> String? {
         guard let buffer else { return nil }
         defer { bson_free(buffer) }
         return String(cString: buffer)
@@ -666,6 +666,10 @@ struct MongoWorkspace: Sendable {
             throw Failure("A MongoDB server without search was reported wrongly: \(noSearch.note)")
         }
         if (try? session.searchIndexes(collection: "shipment_summary")) != nil { throw Failure("A view listed search indexes.") }
+        // Extras (README, MongoDB views): time series, validation form, GridFS, index health and change streams, on the
+        // cowboy_extras fixture database, after the pure checks in MongoExtrasChecks.
+        try MongoExtrasChecks.pure()
+        try MongoExtrasChecks.live(session, uri: uri)
         // With a search-capable server (MongoDB Atlas local: mongod and mongot), the fixture's cargo collection is searched for real.
         if let searchUri = ProcessInfo.processInfo.environment["DBCOWBOY_MONGO_SEARCH_URI"], !searchUri.isEmpty {
             let searching = try MongoWorkspace(address: searchUri, database: "cowboy_search")

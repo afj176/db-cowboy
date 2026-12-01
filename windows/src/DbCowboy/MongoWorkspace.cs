@@ -5,7 +5,7 @@ using MongoDB.Driver;
 
 namespace DbCowboy;
 
-internal sealed class MongoWorkspace : IDisposable
+internal sealed partial class MongoWorkspace : IDisposable
 {
     const int DocumentLimit = 50;
     const int PreviewBytes = 12 * 1024 * 1024;

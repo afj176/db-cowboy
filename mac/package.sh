@@ -34,7 +34,7 @@ swiftc -swift-version 5 -O -parse-as-library \
     "$root/mac/ResultChartModel.swift" "$root/mac/ResultChart.swift" "$root/mac/ResultChartSVG.swift" "$root/mac/RelationshipDiagram.swift" \
     "$root/mac/CellJSONPreview.swift" \
     "$root/mac/VectorLens.swift" "$root/mac/VectorLab.swift" "$root/mac/ExtensionInsight.swift" "$root/mac/ExtensionGuide.swift" \
-    "$root/mac/MongoWorkspace.swift" "$root/mac/MongoView.swift" \
+    "$root/mac/MongoWorkspace.swift" "$root/mac/MongoView.swift" "$root/mac/MongoExtras.swift" "$root/mac/MongoExtrasChecks.swift" "$root/mac/MongoExtrasView.swift" \
     "$root/mac/RedisWorkspace.swift" "$root/mac/RedisNetwork.swift" "$root/mac/RedisView.swift" \
     "$root/mac/SqlResultTable.swift" "$root/mac/SqliteWorkspace.swift" "$root/mac/SqliteView.swift" \
     "$root/mac/MySqlWorkspace.swift" "$root/mac/MySqlView.swift" \
