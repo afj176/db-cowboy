@@ -1114,6 +1114,8 @@ struct RedisWorkspace: Sendable {
         try await checkInspectionChanges()
         try await checkTopology()
         try checkExtrasOffline()
+        // Reviewed edits: the staging rules, summary, commands and digest, without a server (RedisEditsChecks.swift).
+        try checkEditsOffline()
         if let cluster = ProcessInfo.processInfo.environment["DBCOWBOY_TEST_REDIS_CLUSTER_URI"] {
             try await checkCluster(RedisWorkspace(address: cluster, makeTransport: makeTransport), address: cluster, makeTransport: makeTransport)
         }
@@ -1222,5 +1224,9 @@ struct RedisWorkspace: Sendable {
         }
         let status = try await session.serverStatus()
         try await checkExtras(session, hasSearch: modules.modules.contains(where: { $0.name == "search" }), status: status, makeTransport: makeTransport)
+        // Reviewed edits (DBCOWBOY_TEST_EDITS=1): the writer derived from the reader, on database 3 and the cluster node.
+        if ProcessInfo.processInfo.environment["DBCOWBOY_TEST_EDITS"] == "1" {
+            try await checkEdits(reader: uri, cluster: ProcessInfo.processInfo.environment["DBCOWBOY_TEST_REDIS_CLUSTER_URI"], makeTransport: makeTransport)
+        }
     }
 }

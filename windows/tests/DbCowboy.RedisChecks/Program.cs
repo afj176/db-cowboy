@@ -170,6 +170,8 @@ foreach (var (full, saved, secret) in new[]
 Require(RedisWorkspace.Parse(RedisWorkspace.SplitPassword("redis://:secret@127.0.0.1/1").Address).Password is null,
     "A saved Redis address without a user must parse with no password.");
 
+// Reviewed edits: the staging rules, summary and commands, without a server.
+RedisEditChecks.Model();
 var clusterFixture = Environment.GetEnvironmentVariable("DBCOWBOY_TEST_REDIS_CLUSTER_URI");
 if (clusterFixture is not null) await CheckCluster(clusterFixture);
 if (fixture is null)
@@ -434,7 +436,15 @@ Require(!listener.Feed.Listening && heard.Count == 2 && heard.Any(m => m is { Ch
     heard.Any(m => m is { Channel: "cowboy:alerts:north", Pattern: "cowboy:alerts:*" } && m.Payload == "\"cold\\u0000chain\"") &&
     feedReport.Sections[0].Table.Rows.Count == 2 && feedReport.Facts.Any(f => f.Name == "Messages received" && f.Value == "2"),
     $"Redis Pub/Sub messages didn't arrive: {string.Join(", ", heard.Select(m => $"{m.Channel}={m.Payload}"))}");
-Console.WriteLine("Redis endpoint, bounded SCAN, field filtering, binary preview, TTL, data type, server status, memory, module, search, slow log, latency, stream, key shape, console, cluster, live server and Pub/Sub checks passed.");
+// Reviewed edits (DBCOWBOY_TEST_EDITS=1): the writer derived from the reader, on database 3 and the cluster node.
+var edits = Environment.GetEnvironmentVariable("DBCOWBOY_TEST_EDITS") == "1";
+if (edits)
+{
+    using var editLimit = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+    await RedisEditChecks.Run(fixture, clusterFixture, editLimit.Token);
+}
+Console.WriteLine("Redis endpoint, bounded SCAN, field filtering, binary preview, TTL, data type, server status, memory, module, search, slow log, latency, stream, key shape, console, cluster, live server and Pub/Sub checks passed." +
+    (edits ? " Reviewed edits passed." : ""));
 
 static class CheckExtensions
 {

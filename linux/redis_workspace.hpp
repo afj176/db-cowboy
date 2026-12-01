@@ -33,6 +33,8 @@
 #include <vector>
 
 class RedisWorkspace {
+    // Reviewed edits (redis_edits.hpp) stage and apply on connections of their own.
+    friend struct RedisEditsAccess;
 public:
     struct KeyPage {
         std::vector<std::string> keys;

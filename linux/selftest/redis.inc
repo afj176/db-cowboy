@@ -1,9 +1,13 @@
 // `dbcowboy --check-redis`. Included inside main.cpp's anonymous namespace.
+#include "redis_edits.inc"
+
 int runRedisCheck() {
         try {
             const auto address = g_getenv("DBCOWBOY_TEST_REDIS_URI");
             const auto clusterAddress = g_getenv("DBCOWBOY_TEST_REDIS_CLUSTER_URI");
             auto require = [](bool condition, const std::string& error) { if (!condition) throw std::runtime_error(error); };
+            // Reviewed edits: the staging rules, summary and commands, without a server.
+            RedisEditChecks::model();
             // Slow log and latency, streams, Pub/Sub, key shape, console, cluster and live server: the pure parts.
             using Words = std::vector<std::string>;
             require(RedisConsole::tokenize(R"(GET "a b" 'c d' "x\"y" "\x41\n" plain)") == Words{"GET", "a b", "c d", "x\"y", "A\n", "plain"} &&
@@ -488,7 +492,11 @@ int runRedisCheck() {
                     std::ranges::any_of(feedReport.facts, [](const auto& f) { return f.name == "Messages received" && f.value == "2"; }),
                     "Redis Pub/Sub messages didn't arrive.");
             }
-            std::cout << "Redis endpoint, bounded SCAN, field filtering, binary preview, TTL, data type, server status, memory, module, search, slow log, latency, stream, key shape, console, cluster, live server and Pub/Sub checks passed.\n";
+            // Reviewed edits (DBCOWBOY_TEST_EDITS=1): the writer derived from the reader, on database 3 and the cluster node.
+            const bool edits = g_strcmp0(g_getenv("DBCOWBOY_TEST_EDITS"), "1") == 0;
+            if (edits) RedisEditChecks::run(address, clusterAddress);
+            std::cout << "Redis endpoint, bounded SCAN, field filtering, binary preview, TTL, data type, server status, memory, module, search, slow log, latency, stream, key shape, console, cluster, live server and Pub/Sub checks passed." <<
+                (edits ? " Reviewed edits passed." : "") << '\n';
             return 0;
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';

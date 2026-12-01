@@ -459,7 +459,9 @@ checks_mongo() {
         envrun DBCOWBOY_TEST_EDITS=1 DBCOWBOY_TEST_MONGO_URI="$mongo_uri" DBCOWBOY_MONGO_SEARCH_URI="$atlas_uri" mac run mongo
 }
 checks_redis() {
-    local both=(envrun DBCOWBOY_TEST_REDIS_URI="$redis_uri" DBCOWBOY_TEST_REDIS_CLUSTER_URI="$cluster_uri")
+    # DBCOWBOY_TEST_EDITS=1: reviewed edits on the edits:* keys (redis.sh); the checks derive the writer's address from
+    # the reader's (user cowboy_writer, password cowboy-redis-writer) on database 3 and on the cluster node.
+    local both=(envrun DBCOWBOY_TEST_EDITS=1 DBCOWBOY_TEST_REDIS_URI="$redis_uri" DBCOWBOY_TEST_REDIS_CLUSTER_URI="$cluster_uri")
     has_edition windows && step "Windows: Redis and Redis Cluster (DbCowboy.RedisChecks)" "${both[@]}" win DbCowboy.RedisChecks
     has_edition linux && step "Linux: --check-redis" "${both[@]}" linux check --check-redis
     has_edition mac && step "macOS: Redis and Redis Cluster harness" "${both[@]}" mac run redis

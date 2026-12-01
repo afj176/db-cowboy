@@ -641,16 +641,29 @@ struct EngineReadOnlyPill: View {
     let engine: EngineKind
     /// nil for an engine without row edits; else whether "Enable row edits" is on for the open table.
     var rowEdits: Bool? = nil
+    /// nil for an engine without typed key edits; else whether "Enable edits" is on for the selected Redis key.
+    var keyEdits: Bool? = nil
     @ObservedObject private var library = EngineConnectionLibrary.shared
     @Environment(\.trail) private var theme
 
+    private var rowText: String {
+        rowEdits == true ? "Inserts, edits and deletes for this table are staged locally and written only after you review and apply them, in one transaction. The query editor stays read-only."
+            : rowEdits == false ? "This \(engine.title) connection is read-only. Turn on Enable row edits above a table's rows to stage changes for review; the query editor stays read-only."
+            : "This edition opens \(engine.title) connections read-only. You can browse, filter and inspect; nothing here changes data on the server."
+    }
+
+    private var keyText: String {
+        keyEdits == true ? "Typed edits to this key are staged locally and written only after you review the exact commands and apply them, in one MULTI … EXEC transaction. The console stays read-only."
+            : "This \(engine.title) connection is read-only. Turn on Enable edits above a key's entries to stage typed edits for review; the console stays read-only."
+    }
+
+    private var heading: String { keyEdits == true ? "Edits on" : rowEdits == true ? "Row edits on" : "Read-only" }
+
     var body: some View {
-        TrailReadOnlyPill(editing: rowEdits == true, editable: rowEdits != nil) {
+        TrailReadOnlyPill(editing: rowEdits == true || keyEdits == true, editable: rowEdits != nil || keyEdits != nil) {
             VStack(alignment: .leading, spacing: 10) {
-                Text(rowEdits == true ? "Row edits on" : "Read-only").font(.trail(15, .bold)).foregroundStyle(theme.ink)
-                Text(rowEdits == true ? "Inserts, edits and deletes for this table are staged locally and written only after you review and apply them, in one transaction. The query editor stays read-only."
-                     : rowEdits == false ? "This \(engine.title) connection is read-only. Turn on Enable row edits above a table's rows to stage changes for review; the query editor stays read-only."
-                     : "This edition opens \(engine.title) connections read-only. You can browse, filter and inspect; nothing here changes data on the server.")
+                Text(heading).font(.trail(15, .bold)).foregroundStyle(theme.ink)
+                Text(keyEdits == nil ? rowText : keyText)
                     .font(.trail(13)).foregroundStyle(theme.ink2).fixedSize(horizontal: false, vertical: true)
                 if library.isProduction(engine) { TrailProductionNote(text: "This is a production connection.") }
             }
