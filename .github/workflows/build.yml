@@ -409,8 +409,11 @@ jobs:
             sleep 1
           done
           sh .github/fixtures/redis.sh
+          # Homebrew's newer Redis refuses an unauthenticated cluster bus unless told otherwise; this node only listens
+          # on 127.0.0.1 and has no peers.
           redis-server --bind 127.0.0.1 --port 37001 --cluster-enabled yes --cluster-config-file "$fixture_dir/nodes-37001.conf" \
             --cluster-announce-ip 127.0.0.1 --dir "$fixture_dir" --daemonize yes --save "" --appendonly no \
+            --cluster-bus-port-protected-mode no \
             --requirepass cowboy-redis-fixture-root --logfile "$fixture_dir/cluster.log" --pidfile "$fixture_dir/cluster.pid"
           for attempt in {1..25}; do
             if [[ "$(redis-cli -h 127.0.0.1 -p 37001 ping 2>/dev/null)" == PONG ]]; then break; fi
