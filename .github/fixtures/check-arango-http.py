@@ -167,6 +167,129 @@ SEARCH_REQUESTS = [
 ]
 
 
+# Indexes, figures, schema rules and query tracking (arango-extras.js): its own database with one index of each kind on
+# parcels and a JSON Schema rule on manifests. The packaged check has no vector index. A sleeping read runs on a second
+# connection while the check reads the running list, then finds it in the slow list.
+EXTRAS = "/_db/cowboy_extras/_api"
+
+
+def extras(request):
+    return (request[0], request[1].replace(PREFIX, EXTRAS), *request[2:])
+
+
+def figures(name, count, size, indexes, schema=None):
+    engine = [{"type": kind, "id": number, "count": entries} for kind, number, entries in indexes]
+    return {"error": False, "code": 200, "figures": {
+        "indexes": {"count": len(indexes), "size": size}, "documentsSize": count * 870, "cacheInUse": False, "cacheSize": 0, "cacheUsage": 0,
+        "engine": {"documents": count, "indexes": engine}},
+        "writeConcern": 1, "waitForSync": False, "statusString": "loaded", "id": "3020", "schema": schema, "name": name, "type": 2,
+        "status": 3, "count": count, "cacheEnabled": False, "isSystem": False, "keyOptions": {"allowUserKeys": True, "type": "traditional"},
+        "computedValues": None}
+
+
+def cache(memory):
+    return {"memory": memory, "cacheInUse": False, "cacheSize": 0, "cacheUsage": 0}
+
+
+MANIFEST_SCHEMA = {"message": "A manifest needs a code like M1 and a weight of at least 0.", "level": "moderate", "type": "json",
+                   "rule": {"type": "object", "properties": {"code": {"type": "string", "pattern": "^M[0-9]+$"},
+                                                             "weight": {"type": "number", "minimum": 0},
+                                                             "tags": {"type": "array", "items": {"type": "string"}}},
+                            "required": ["code"], "additionalProperties": False}}
+PARCEL_INDEXES = [
+    {"fields": ["_key"], "figures": cache(960), "id": "parcels/0", "name": "primary", "selectivityEstimate": 1, "sparse": False,
+     "type": "primary", "unique": True},
+    {"cacheEnabled": False, "deduplicate": True, "estimates": True, "fields": ["state", "created"], "figures": cache(740),
+     "id": "parcels/16650", "name": "by_state_created", "selectivityEstimate": 1, "sparse": False, "storedValues": ["code"],
+     "type": "persistent", "unique": False},
+    {"cacheEnabled": False, "deduplicate": True, "estimates": True, "fields": ["code"], "figures": cache(481), "id": "parcels/16654",
+     "name": "by_code", "selectivityEstimate": 1, "sparse": True, "type": "persistent", "unique": True},
+    {"estimates": False, "expireAfter": 3600, "fields": ["expiresAt"], "figures": cache(407), "id": "parcels/16658", "name": "expiry",
+     "sparse": True, "type": "ttl", "unique": False},
+    {"bestIndexedLevel": 17, "fields": ["location"], "figures": cache(696), "geoJson": True, "id": "parcels/16662",
+     "legacyPolygons": False, "maxNumCoverCells": 8, "name": "where", "sparse": True, "type": "geo", "unique": False,
+     "worstIndexedLevel": 4},
+    {"fields": ["note"], "figures": cache(1344), "id": "parcels/16666", "minLength": 3, "name": "note_words", "sparse": True,
+     "type": "fulltext", "unique": False},
+    {"estimates": False, "fieldValueTypes": "double", "fields": ["x", "y"], "figures": cache(540), "id": "parcels/16670",
+     "name": "grid", "sparse": False, "type": "mdi", "unique": False},
+    {"estimates": True, "fieldValueTypes": "double", "fields": ["x", "y"], "figures": cache(648), "id": "parcels/16674",
+     "name": "grid_by_state", "prefixFields": ["state"], "selectivityEstimate": 0.16666666666666666, "sparse": False,
+     "type": "mdi-prefixed", "unique": False},
+    {"analyzer": "text_en", "features": ["frequency", "position", "norm"], "fields": [{"name": "note"}],
+     "figures": {"numDocs": 12, "numPrimaryDocs": 12, "numLiveDocs": 12, "numSegments": 1, "numFiles": 7, "indexSize": 1171},
+     "id": "parcels/16678", "includeAllFields": False, "name": "note_search", "primarySort": {"fields": [], "compression": "lz4"},
+     "sparse": True, "storedValues": [], "type": "inverted", "unique": False},
+]
+SLEEPY = "FOR p IN parcels FILTER p.state == @state LIMIT 1 RETURN SLEEP(1.5)"
+TRACKING = {"error": False, "code": 200, "enabled": True, "trackSlowQueries": True, "trackBindVars": True, "maxSlowQueries": 64,
+            "slowQueryThreshold": 1, "slowStreamingQueryThreshold": 10, "maxQueryStringLength": 4096}
+
+
+def sleeper(state, seconds):
+    entry = {"id": "16504", "database": "cowboy_extras", "user": "cowboy_reader", "query": SLEEPY, "bindVars": {"state": "held"},
+             "started": "2026-12-01T01:00:02Z", "runTime": seconds, "peakMemoryUsage": 0, "state": state, "stream": False,
+             "modificationQuery": False, "warnings": 0}
+    if state == "finished":
+        entry["exitCode"] = 0
+    return entry
+
+
+EXTRAS_REQUESTS = [
+    ("GET", f"{EXTRAS}/collection?excludeSystem=true", None, 200,
+     {"result": [{"name": "parcels", "type": 2}, {"name": "manifests", "type": 2}]}),
+    ("GET", f"{EXTRAS}/collection/manifests/figures?details=true", None, 200,
+     figures("manifests", 2, 68, [("primary", 0, 2)], MANIFEST_SCHEMA)),
+    ("GET", f"{EXTRAS}/index?collection=manifests&withStats=true", None, 200,
+     {"error": False, "code": 200, "indexes": [{"fields": ["_key"], "figures": cache(390), "id": "manifests/0", "name": "primary",
+                                                "selectivityEstimate": 1, "sparse": False, "type": "primary", "unique": True}]}),
+    ("GET", f"{EXTRAS}/collection/parcels/figures?details=true", None, 200,
+     figures("parcels", 12, 6950, [("primary", 0, 12), ("rocksdb-persistent", 16650, 12), ("rocksdb-persistent", 16654, 12),
+                                   ("rocksdb-ttl", 16658, 12), ("geo", 16662, 12), ("fulltext", 16666, 42), ("mdi", 16670, 12),
+                                   ("mdi-prefixed", 16674, 12), ("inverted", 16678, 12)])),
+    ("GET", f"{EXTRAS}/index?collection=parcels&withStats=true", None, 200, {"error": False, "code": 200, "indexes": PARCEL_INDEXES}),
+    extras(parse(SLEEPY, ["parcels"], ["state"])),
+    extras(cursor(SLEEPY, {"state": "held"}, [None])),
+    ("GET", f"{EXTRAS}/query/properties", None, 200, TRACKING),
+    ("GET", f"{EXTRAS}/query/current", None, 200, [sleeper("executing", 0.31)]),
+    ("GET", f"{EXTRAS}/query/slow", None, 200, []),
+    ("GET", f"{EXTRAS}/query/properties", None, 200, TRACKING),
+    ("GET", f"{EXTRAS}/query/current", None, 200, []),
+    ("GET", f"{EXTRAS}/query/slow", None, 200, [sleeper("finished", 1.5023)]),
+]
+
+# Profile: the read-only check, then the cursor with profile 2; the answer is ArangoDB 3.12's, trimmed to what's read.
+PROFILED = "FOR s IN shipments FILTER s.state == @state RETURN s._key"
+PROFILE_BODY = {"query": PROFILED, "bindVars": {"state": "received"}, "batchSize": 101, "ttl": 10, "memoryLimit": 64 * 1024 * 1024,
+                "options": {"maxRuntime": 12, "profile": 2}}
+PROFILE_ANSWER = {
+    "result": ["001"], "hasMore": False, "cached": False, "error": False, "code": 201,
+    "extra": {
+        "warnings": [],
+        "stats": {"writesExecuted": 0, "writesIgnored": 0, "documentLookups": 0, "seeks": 0, "scannedFull": 53, "scannedIndex": 0,
+                  "cursorsCreated": 0, "cursorsRearmed": 0, "cacheHits": 0, "cacheMisses": 0, "filtered": 52, "httpRequests": 0,
+                  "executionTime": 0.0003094450003118254, "peakMemoryUsage": 32768, "intermediateCommits": 0,
+                  "nodes": [{"id": 1, "calls": 1, "parallel": 0, "items": 1, "filtered": 0, "runtime": 3.244e-06, "fetching": 8.4e-07},
+                            {"id": 2, "calls": 1, "parallel": 0, "items": 1, "filtered": 52, "runtime": 5.6913e-05, "fetching": 4.809e-06},
+                            {"id": 6, "calls": 1, "parallel": 0, "items": 1, "filtered": 0, "runtime": 6.0594e-05, "fetching": 5.8192e-05}]},
+        "plan": {"nodes": [{"type": "SingletonNode", "dependencies": [], "id": 1, "estimatedCost": 1, "estimatedNrItems": 1},
+                           {"type": "EnumerateCollectionNode", "dependencies": [1], "id": 2, "estimatedCost": 68.25, "estimatedNrItems": 53,
+                            "random": False, "producesResult": True, "collection": "shipments"},
+                           {"type": "ReturnNode", "dependencies": [2], "id": 6, "estimatedCost": 121.25, "estimatedNrItems": 53}],
+                 "rules": ["move-calculations-up", "move-filters-up", "move-calculations-up-2", "move-filters-up-2",
+                           "move-filters-into-enumerate", "reduce-extraction-to-projection", "optimize-projections",
+                           "remove-unnecessary-calculations-4", "async-prefetch"],
+                 "estimatedCost": 121.25, "estimatedNrItems": 53},
+        "profile": {"initializing": 7.89e-07, "parsing": 4.4366e-05, "optimizing ast": 4.144e-06, "loading collections": 1.7546e-05,
+                    "instantiating plan": 1.4467e-05, "optimizing plan": 0.000116772, "instantiating executors": 3.0056e-05,
+                    "executing": 0.000114187, "finalizing": 1.419e-05}}}
+PROFILE_REQUESTS = [
+    parse(PROFILED, ["shipments"], ["state"]),
+    ("POST", f"{PREFIX}/cursor", PROFILE_BODY, 201, PROFILE_ANSWER),
+    parse("FOR s IN shipments REMOVE s IN shipments", ["shipments"], [], write="remove"),
+]
+
+
 def requests(mode):
     catalogue = [
         ("GET", f"{PREFIX}/collection?excludeSystem=true", None, 200, COLLECTIONS),
@@ -231,7 +354,7 @@ def requests(mode):
         parse(PATH, [], ["start", "target", "graph"]),
         cursor(PATH, {"start": "shipments/001", "target": "warehouses/western", "graph": "registry"},
                [{"start": SHIPMENT_VERTEX, "hops": [{"v": SHIPMENT_VERTEX, "e": None}, {"v": WAREHOUSE_VERTEX, "e": AUDIT_EDGE}]}]),
-    ] + SEARCH_REQUESTS
+    ] + SEARCH_REQUESTS + EXTRAS_REQUESTS + PROFILE_REQUESTS
 
 
 def run(mode, executable):

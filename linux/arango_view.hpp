@@ -827,7 +827,7 @@ public:
                 });
         }), this);
         // Collections: every index, the collection figures and schema rules (README, ArangoDB collections).
-        auto collectionsButton = gtk_button_new_with_label("Indexes and schemas");
+        auto collectionsButton = gtk_button_new_with_label("Collection details");
         gtk_widget_add_css_class(collectionsButton, "flat");
         gtk_widget_set_tooltip_text(collectionsButton, "Indexes of every type with their options and memory, document counts and sizes, and JSON Schema rules");
         gtk_box_append(GTK_BOX(explorer), collectionsButton);

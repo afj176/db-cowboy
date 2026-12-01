@@ -29,6 +29,7 @@ struct ArangoView: View {
         var parameters = ""
         var result: ArangoWorkspace.AqlResult?
         var plan: ArangoWorkspace.AqlPlan?
+        var profile: ArangoQueries.Profile?
         var selected: Int?
         var summary = "Run a query to see its results here. ArangoDB checks each query, and one that would change data is refused."
         var recent: [EngineQuery] = []
@@ -184,6 +185,13 @@ struct ArangoView: View {
                 ]) {
                     Button("Copy JSON", action: copyRow).disabled(aqlRow == nil)
                 }
+            } else if let profile = aql.profile {
+                EngineInspector(engine: .arango, "Profile", title: "Profiled plan", facts: [
+                    EngineFact("Steps", profile.steps.count.formatted()),
+                    EngineFact("Run time", String(format: "%.2f ms", profile.seconds * 1000)),
+                    EngineFact("Rows", profile.rows.formatted() + (profile.more ? " · more available" : "")),
+                    EngineFact("Documents scanned", (profile.scannedFull + profile.scannedIndex).formatted())
+                ])
             } else if let plan = aql.plan {
                 EngineInspector(engine: .arango, "Plan", title: "Execution plan", facts: [
                     EngineFact("Steps", plan.steps.count.formatted()),
@@ -232,10 +240,15 @@ struct ArangoView: View {
                         .disabled(aql.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     Button("Explain") { runAql(session, explain: true) }
                         .disabled(aql.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button("Profile") { profileAql(session) }
+                        .help("Run the query with profiling and show each plan step's own time and row counts")
+                        .disabled(aql.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     Spacer()
                 }
                 Text(aql.summary).font(.trail(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                if let plan = aql.plan {
+                if let profile = aql.profile {
+                    profileView(profile)
+                } else if let plan = aql.plan {
                     planView(plan)
                 } else if let result = aql.result {
                     HSplitView {
@@ -315,12 +328,61 @@ struct ArangoView: View {
         .trailPanel()
     }
 
+    /// A profiled run (README, ArangoDB queries): each plan step with its own time, rows out against the estimate, and calls.
+    private func profileView(_ profile: ArangoQueries.Profile) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                TrailCaps("Profiled plan · steps in the order the server ran them").padding(.bottom, 6)
+                ForEach(profile.steps) { profiled in
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(profiled.step.label).font(.trail(13.5, .semibold))
+                                .foregroundStyle(profiled.step.fullScan ? theme.accent : Color.primary)
+                            if !profiled.step.detail.isEmpty { Text(profiled.step.detail).font(.trail(12)).foregroundStyle(.secondary) }
+                            Text(ArangoQueries.stepNote(profiled)).font(.trail(12)).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text(profiled.calls == 0 ? "" : "\(profiled.items.formatted()) out").font(.trail(12.5)).foregroundStyle(.secondary)
+                            .frame(width: 100, alignment: .trailing)
+                        Text(String(format: "%.0f%%", profiled.share * 100)).font(.trail(12.5)).foregroundStyle(.secondary)
+                            .frame(width: 60, alignment: .trailing)
+                    }
+                    .padding(.vertical, 8).padding(.leading, 12 + CGFloat(profiled.step.depth) * 20).padding(.trailing, 12)
+                    .accessibilityElement(children: .combine)
+                    Divider()
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    TrailCaps("Summary")
+                    ForEach(ArangoQueries.summary(profile).filter { !$0.isEmpty }, id: \.self) { Text($0) }
+                }
+                .font(.trail(12.5)).foregroundStyle(.secondary).padding(.top, 14)
+            }
+            .padding(12)
+        }
+        .trailPanel()
+    }
+
+    private func profileAql(_ session: ArangoWorkspace) {
+        let text = aql.text
+        let parameters = aql.parameters
+        work("Profiling the AQL query…", request: { try await session.profileAql(text, parameters: parameters) }) { profile in
+            aql.profile = profile
+            aql.plan = nil
+            aql.result = nil
+            let slowest = profile.steps.max(by: { $0.seconds < $1.seconds })
+            aql.summary = "Profiled in \(String(format: "%.2f", profile.seconds * 1000)) ms · \(profile.rows) rows" + (profile.more ? " and more" : "") +
+                (slowest.map { $0.seconds > 0 ? " · most time in \($0.step.label.lowercased()) (\(String(format: "%.0f", $0.share * 100))%)" : "" } ?? "")
+            status = "Profile ready."
+        }
+    }
+
     private func runAql(_ session: ArangoWorkspace, explain: Bool) {
         let text = aql.text
         let parameters = aql.parameters
         let started = Date()
         if explain {
             work("Explaining the AQL query…", request: { try await session.explainAql(text, parameters: parameters) }) { plan in
+                aql.profile = nil
                 aql.plan = plan
                 aql.result = nil
                 aql.summary = "Plan with \(plan.steps.count) steps · estimated cost \(String(format: "%.1f", plan.cost))" +
@@ -332,6 +394,7 @@ struct ArangoView: View {
         work("Running the AQL query…", request: { try await session.runAql(text, parameters: parameters) }) { result in
             aql.result = result
             aql.plan = nil
+            aql.profile = nil
             aql.selected = result.rows.first?.id
             let scanned = result.scannedFull + result.scannedIndex
             aql.summary = (result.rows.isEmpty ? "No results" : "\(result.rows.count) results") +
@@ -367,6 +430,14 @@ struct ArangoView: View {
                              help: "ArangoSearch and search-alias views ranked by BM25, vector indexes by their metric, and how an analyzer splits text",
                              pickerLabel: "View, vector index or analyzer", prompt: "parcel shipment   or   [0.1, 0.2, 0.3]",
                              load: { [session] target, text in try await session.search(target: target, text: text) })
+                InsightButton(label: "Collections", systemImage: "list.bullet.indent",
+                              help: "Indexes of every type with their options and memory, document counts and sizes, and JSON Schema rules",
+                              title: "Show every collection's indexes, figures and schema rules", subtitle: "Indexes, figures and schema rules",
+                              load: { [session] in ArangoCollections.report(try await session.collectionDetails()) })
+                InsightButton(label: "Queries", systemImage: "clock",
+                              help: "AQL queries running now and recent slow ones with their bind variables, and the query tracking settings",
+                              title: "Show running and slow AQL queries", subtitle: "Running and slow AQL queries",
+                              load: { [session] in ArangoQueries.report(try await session.queries()) })
                 EngineServerButton(title: "ArangoDB", load: { [session] in try await session.serverStatus() })
                 EngineReadOnlyPill(engine: .arango)
             }
