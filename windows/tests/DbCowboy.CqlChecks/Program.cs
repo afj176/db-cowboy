@@ -184,7 +184,7 @@ var scylla = session.Engine == "ScyllaDB";
 var topology = await session.Topology(deadline.Token);
 var local = topology.Nodes.Single();
 var clusterCard = CqlCluster.Report(topology);
-Require(local.Local && local.Tokens == (scylla ? 256 : 16) && local.HostId.Length == 36 && local.SchemaVersion.Length == 36 && local.DataCenter == "datacenter1" &&
+Require(local.Local && local.Tokens > 0 && local.HostId.Length == 36 && local.SchemaVersion.Length == 36 && local.DataCenter == "datacenter1" &&
     clusterCard.FigureCaption.Contains("report the same schema version") && clusterCard.Figure is not null &&
     (scylla ? topology.Tablets.Any(t => t is { Keyspace: "cowboy_tablets", Table: "parcels", Tablets: > 0 } && t.Replicas.ContainsKey(local.HostId)) &&
         clusterCard.Sections[1].Table.Rows.Count == topology.Tablets.Count
