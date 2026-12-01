@@ -639,14 +639,18 @@ struct TrailReadOnlyPill<Panel: View>: View {
 /// The Read-only pill of an engine edition that only reads.
 struct EngineReadOnlyPill: View {
     let engine: EngineKind
+    /// nil for an engine without row edits; else whether "Enable row edits" is on for the open table.
+    var rowEdits: Bool? = nil
     @ObservedObject private var library = EngineConnectionLibrary.shared
     @Environment(\.trail) private var theme
 
     var body: some View {
-        TrailReadOnlyPill(editing: false, editable: false) {
+        TrailReadOnlyPill(editing: rowEdits == true, editable: rowEdits != nil) {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Read-only").font(.trail(15, .bold)).foregroundStyle(theme.ink)
-                Text("This edition opens \(engine.title) connections read-only. You can browse, filter and inspect; nothing here changes data on the server.")
+                Text(rowEdits == true ? "Row edits on" : "Read-only").font(.trail(15, .bold)).foregroundStyle(theme.ink)
+                Text(rowEdits == true ? "Inserts, edits and deletes for this table are staged locally and written only after you review and apply them, in one transaction. The query editor stays read-only."
+                     : rowEdits == false ? "This \(engine.title) connection is read-only. Turn on Enable row edits above a table's rows to stage changes for review; the query editor stays read-only."
+                     : "This edition opens \(engine.title) connections read-only. You can browse, filter and inspect; nothing here changes data on the server.")
                     .font(.trail(13)).foregroundStyle(theme.ink2).fixedSize(horizontal: false, vertical: true)
                 if library.isProduction(engine) { TrailProductionNote(text: "This is a production connection.") }
             }

@@ -15,11 +15,19 @@ struct SqliteView: View {
     @Binding private var page: Int
     @Binding private var paging: Bool
     @Binding private var operation: Task<Void, Never>?
+    /// Staged row edits (README, Row edits): the toggle and batch, and the open table's columns and key.
+    @Binding private var edits: EngineChanges.Session
+    @Binding private var editTable: EngineChanges.Table?
+    @State private var selectedRows: Set<Int> = []
+    @State private var editorRequest: EngineRowEditorRequest?
+    @State private var reviewing = false
     /// The drawn plan and the result it was read from; another result hides it.
     @State private var plan: (result: UUID, steps: [PlanStep])?
     private let startup: EngineStartupProbe?
 
     struct WorkspaceState {
+        var edits = EngineChanges.Session()
+        var editTable: EngineChanges.Table?
         var session: SqliteWorkspace?
         var overview: SqliteWorkspace.Overview?
         var selected: String?
@@ -47,6 +55,8 @@ struct SqliteView: View {
         _page = state.page
         _paging = state.paging
         _operation = state.operation
+        _edits = state.edits
+        _editTable = state.editTable
     }
 
     var body: some View {
@@ -73,6 +83,10 @@ struct SqliteView: View {
             if session != nil, let relation { inspector(relation) }
         }
         .frame(minWidth: 840, minHeight: 600)
+            .sheet(item: $editorRequest) { request in
+                EngineRowEditor(request: request, engine: "SQLite", stage: stageEdit)
+            }
+            .sheet(isPresented: $reviewing) { reviewSheet }
             .onDisappear { operation?.cancel() }
             // A file dropped on the window waits here until no read is running, then opens.
             .onReceive(EngineConnectionLibrary.shared.$droppedSqliteFile) { path in
@@ -246,6 +260,9 @@ struct SqliteView: View {
     private func select(_ id: String?, in session: SqliteWorkspace) {
         guard id != selected, operation == nil else { return }
         selected = id
+        // Row edits are off whenever a table opens; a batch staged on another table stays for review.
+        edits.enabled = false
+        editTable = nil
         resetOutput()
         if let object = overview?.objects.first(where: { $0.id == id }) {
             browse(session, target: 0, object: object)
@@ -268,7 +285,7 @@ struct SqliteView: View {
             TrailObjectHeader(path: relation == nil ? "SQLite" : session.file.lastPathComponent,
                               title: relation?.name ?? session.file.lastPathComponent, type: headerBadge,
                               meta: relation == nil ? nil : "\(output.rows.count)\(output.truncated ? "+" : "") rows in this read") {
-                EngineReadOnlyPill(engine: .sqlite)
+                EngineReadOnlyPill(engine: .sqlite, rowEdits: edits.enabled)
             }
             TrailViewBar {
                 if relation != nil {
@@ -302,10 +319,11 @@ struct SqliteView: View {
                                    catalog: (overview?.objects ?? []).map { .init(label: $0.name, insertion: $0.name, kind: $0.kind == "view" ? "View" : "Table") })
                 }
                 TrailCaps(heading)
+                if currentView == .rows || !edits.isEmpty { editsBar(session) }
                 if let plan, plan.result == output.presentationID {
                     PlanStepsView(steps: plan.steps, summary: PlanSteps.summary(plan.steps))
                 } else {
-                    SqlResultTable(output: output, options: $gridOptions)
+                    SqlResultTable(output: output, options: $gridOptions, selection: $selectedRows)
                         .padding(8)
                         .trailPanel()
                 }
@@ -330,6 +348,8 @@ struct SqliteView: View {
             return (next, try next.discover())
         }) {
             session = $0.0
+            edits.reset()
+            editTable = nil
             EngineConnectionLibrary.shared.recordConnected(.sqlite, address: file.path)
             EngineConnectionLibrary.shared.rememberSqliteFile(file.path, bytes: Int64($0.1.bytes))
             selected = nil
@@ -345,6 +365,8 @@ struct SqliteView: View {
     private func showSchema(_ schema: SqliteWorkspace.Overview) {
         overview = schema
         if relation == nil { selected = nil }
+        editTable = nil
+        edits.enabled = false
         resetOutput()
         status = "\(schema.objects.count) tables and views · \(schema.bytes.formatted()) bytes"
     }
@@ -428,7 +450,139 @@ struct SqliteView: View {
         } catch { status = error.localizedDescription }
     }
 
+    // MARK: Row edits (README, Row edits)
+
+    /// The open table's columns and key, once read for row edits.
+    private var currentEditTable: EngineChanges.Table? {
+        guard let editTable, editTable.name == relation?.name else { return nil }
+        return editTable
+    }
+
+    private var pageHasKeys: Bool { currentView == .rows && !output.rows.isEmpty && output.rowKeys.count == output.rows.count }
+    private var canInsertRow: Bool { edits.enabled && currentView == .rows && currentEditTable?.canInsert == true }
+    private var canEditRow: Bool { edits.enabled && currentEditTable?.canChangeRows == true && pageHasKeys && selectedRows.count == 1 }
+    private var canDeleteRows: Bool { edits.enabled && currentEditTable?.canChangeRows == true && pageHasKeys && !selectedRows.isEmpty }
+
+    /// Why a staging button is off, in plain words.
+    private var editNote: String? {
+        guard edits.enabled else { return currentView == .rows ? "Turn on Enable row edits to stage inserts, edits and deletes." : nil }
+        guard currentView == .rows else { return "Open the table's rows to stage more changes." }
+        guard let table = currentEditTable else { return "Reading the table's columns and key…" }
+        if let reason = table.readOnly { return reason }
+        if let reason = table.keyNote { return reason }
+        if !output.rows.isEmpty && !pageHasKeys { return "This page was read without row keys. Reload it to edit or delete rows." }
+        if selectedRows.isEmpty { return "Select a row to edit it, or rows to delete them. \(table.keyLabel) finds each row." }
+        if selectedRows.count > 1 { return "Select one row to edit it." }
+        return nil
+    }
+
+    private func editsBar(_ session: SqliteWorkspace) -> some View {
+        EngineChangesBar(enabled: Binding(get: { edits.enabled }, set: { setRowEdits($0, session: session) }),
+                         summary: edits.summary, note: editNote, pending: edits.changes.count,
+                         canInsert: canInsertRow, canEdit: canEditRow, canDelete: canDeleteRows, busy: operation != nil,
+                         insert: beginInsert, edit: { beginEdit(session) }, delete: { beginDelete(session) },
+                         discard: {
+                             edits.discard()
+                             status = "Changes discarded"
+                         },
+                         review: { reviewing = true })
+    }
+
+    private func setRowEdits(_ on: Bool, session: SqliteWorkspace) {
+        edits.enabled = on
+        guard on, let relation, currentEditTable == nil else { return }
+        run("Reading the table's columns and key…", work: { try session.editTable(relation) }) { table in
+            editTable = table
+            status = table.readOnly ?? table.keyNote ?? "Row edits are on. Changes stay local until you review and apply them."
+        }
+    }
+
+    private func beginInsert() {
+        guard canInsertRow, let table = currentEditTable else { return }
+        editorRequest = EngineRowEditorRequest(table: table, kind: .insert)
+    }
+
+    private func beginEdit(_ session: SqliteWorkspace) {
+        guard canEditRow, let table = currentEditTable, let row = selectedRows.first, output.rowKeys.indices.contains(row) else { return }
+        let key = output.rowKeys[row]
+        run("Reading the row…", work: { try session.originalRow(table, key: key) }) { found in
+            if edits.isPending(table: table.name, key: found.key) {
+                status = "This row already has a pending change."
+                return
+            }
+            editorRequest = EngineRowEditorRequest(table: table, kind: .update, original: found.fields, key: found.key)
+            status = "Review the column values before staging."
+        }
+    }
+
+    private func beginDelete(_ session: SqliteWorkspace) {
+        guard canDeleteRows, let table = currentEditTable else { return }
+        let keys = selectedRows.sorted().filter { output.rowKeys.indices.contains($0) }.map { output.rowKeys[$0] }
+        run("Reading the rows…", work: { try keys.map { try session.originalRow(table, key: $0) } }) { rows in
+            var staged = 0, skipped = 0
+            var problem: String?
+            for row in rows {
+                if edits.isPending(table: table.name, key: row.key) {
+                    skipped += 1
+                    continue
+                }
+                do {
+                    try edits.stage(EngineChanges.Change(table: table.name, kind: .delete, original: row.fields, key: row.key), in: table)
+                    staged += 1
+                } catch {
+                    problem = error.localizedDescription
+                    break
+                }
+            }
+            selectedRows = []
+            let skippedNote = skipped == 0 ? "" : " · \(skipped) already had pending changes"
+            status = problem ?? ((staged == 1 ? "One deletion staged for review" : "\(staged) deletions staged for review") + skippedNote)
+        }
+    }
+
+    private func stageEdit(_ change: EngineChanges.Change) -> String? {
+        guard let table = currentEditTable, table.name == change.table else { return "The table changed. Close this and open it again." }
+        do { try edits.stage(change, in: table) } catch { return error.localizedDescription }
+        status = "Changes staged locally · review and apply to commit"
+        return nil
+    }
+
+    @ViewBuilder private var reviewSheet: some View {
+        if let session {
+            EngineChangeReview(session: $edits, connection: session.file.path, production: EngineConnectionLibrary.shared.isProduction(.sqlite),
+                               engine: "SQLite", statements: { try SqliteWorkspace.statements($0, table: $1) },
+                               apply: { applyEdits(session) })
+        }
+    }
+
+    /// Applies the batch in one transaction, then clears it and rereads the page; on failure the batch stays staged.
+    private func applyEdits(_ session: SqliteWorkspace) {
+        let batch = edits
+        if let note = batch.applyNote {
+            status = note
+            return
+        }
+        let relation = currentView == .rows ? self.relation : nil
+        let target = page
+        run("Applying \(batch.changes.count) changes…", work: { () -> (Int, QueryResult?) in
+            let count = try session.apply(batch)
+            guard let relation else { return (count, nil) }
+            return (count, try? session.browse(relation, page: target))
+        }) { result in
+            edits.discard()
+            selectedRows = []
+            let committed = EngineChanges.Session.committed(result.0)
+            if let relation, let reloaded = result.1 {
+                output = reloaded
+                paging = true
+                heading = "\(relation.name) · Page \(target + 1)"
+            }
+            status = relation != nil && result.1 == nil ? committed + ". Reload the table to see the changes." : committed
+        }
+    }
+
     private func resetOutput() {
+        selectedRows = []
         heading = "Results"
         paging = false
         page = 0
@@ -449,6 +603,8 @@ struct SqliteView: View {
 
     private func disconnect() {
         session = nil
+        edits.reset()
+        editTable = nil
         overview = nil
         selected = nil
         sql = ""
@@ -482,7 +638,7 @@ struct SqliteView: View {
         select(table.id, in: session)
         await operation?.value
         guard paging, page == 0, !canGoPrevious, canGoNext, output.rows.count == 100,
-              output.isNull(row: 0, column: 1) else {
+              output.isNull(row: 0, column: 1), !edits.enabled, !canInsertRow, output.rowKeys.count == 100 else {
             throw EngineStartupProbe.Failure("The first SQLite page did not show the expected rows or paging controls.")
         }
         browse(session, target: page + 1)

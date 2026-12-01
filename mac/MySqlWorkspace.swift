@@ -1149,6 +1149,10 @@ struct MySqlWorkspace: Sendable {
               first.truncated, first.isNull(row: 0, column: 1), first.rows[0][2] == "X'FF0009' · 3 bytes",
               !second.truncated, second.rows.count == 21, second.rows.first?.first == "101"
         else { throw Failure("MySQL or MariaDB generated columns, paging or values failed.") }
+        let firstKey: [String] = first.rowKeys.first ?? []
+        guard first.rowKeys.count == 100, firstKey == ["1"], first.columns.count == 4 else {
+            throw Failure("MySQL or MariaDB pages lost their row keys for staged edits.")
+        }
         let result = try session.query("WITH sample AS (SELECT id,note FROM outbound WHERE id=2) SELECT id AS value,note AS value FROM sample",
                                        explain: false)
         let plan = try session.query("SELECT * FROM shipments WHERE id=9", explain: true)

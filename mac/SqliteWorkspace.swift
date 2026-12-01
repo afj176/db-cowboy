@@ -1059,6 +1059,7 @@ struct SqliteWorkspace: Sendable {
               first.isNull(row: 0, column: 1), first.rows[0][2] == "X'FF0009' · 3 bytes",
               !second.truncated, second.rows.count == 21, second.rows.first?.first == "101"
         else { throw Failure("SQLite structure, paging or typed preview checks failed.") }
+        guard first.rowKeys.count == 100, first.columns.count == structure.rows.count else { throw Failure("SQLite pages lost their row keys for staged edits.") }
         let read = try session.query("SELECT id AS value,note AS value FROM outbound WHERE id = 2; -- one statement", explain: false)
         let plan = try session.query("SELECT * FROM outbound WHERE id = 9", explain: true)
         guard read.columns == ["value", "value"], read.rows.first?.last == "Shipment 2", plan.rows.count == 1
