@@ -6,9 +6,8 @@
 <title>DB Cowboy · One workspace for every database</title>
 <meta name="description" content="DB Cowboy is a free, native app for Windows, macOS and Linux that opens PostgreSQL, MongoDB, Redis, SQLite, MySQL, MariaDB, ArangoDB, Cassandra and ScyllaDB in one workspace.">
 <link rel="canonical" href="https://dbcowboy.site/">
-<meta name="theme-color" content="#F7F5EF" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#111C18" media="(prefers-color-scheme: dark)">
-<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#FBB324">
+<meta name="color-scheme" content="light">
 <link rel="icon" href="favicon.ico" sizes="any">
 <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
 <meta property="og:type" content="website">
@@ -25,142 +24,74 @@
 <meta name="twitter:description" content="A free, native database app for Windows, macOS and Linux.">
 <meta name="twitter:image" content="https://dbcowboy.site/assets/og-image.png">
 <link rel="preload" href="assets/Manrope.ttf" as="font" type="font/ttf" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bowlby+One&display=swap">
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
-
-<header class="top">
-  <div class="wrap top-inner">
-    <a class="brand" href="#top" aria-label="DB Cowboy, back to top">
-      <img src="assets/apple-touch-icon.png" width="30" height="30" alt="">
-      <span>DB Cowboy</span>
-    </a>
-    <nav aria-label="Sections" class="top-nav">
-      <a href="#databases">Databases</a>
-      <a href="#features">Features</a>
-      <a href="#download">Download</a>
-      <a class="gh" href="https://github.com/afj176/db-cowboy">
-        <svg aria-hidden="true" viewBox="0 0 16 16" width="18" height="18"><path fill="currentColor" d="M8 0a8 8 0 0 0-2.53 15.59c.4.07.55-.17.55-.38v-1.33c-2.23.48-2.7-1.07-2.7-1.07-.36-.92-.89-1.17-.89-1.17-.73-.5.06-.49.06-.49.8.06 1.23.83 1.23.83.72 1.23 1.88.87 2.34.67.07-.52.28-.87.5-1.07-1.78-.2-3.65-.89-3.65-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.28.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48v2.2c0 .21.15.46.55.38A8 8 0 0 0 8 0Z"/></svg>
-        <span>GitHub</span>
-      </a>
-    </nav>
-  </div>
-</header>
-
 <main id="main">
-  <section class="hero" id="top" aria-labelledby="hero-title">
-    <div class="wrap hero-grid">
-      <div class="hero-copy">
-        <p class="eyebrow">Free · open source · native</p>
-        <h1 id="hero-title">One workspace for every database.</h1>
-        <p class="lede">Browse PostgreSQL, MongoDB, Redis, SQLite, MySQL, ArangoDB and Cassandra in a fast native app for Windows, macOS and Linux. Read-only until you say otherwise.</p>
-        <div class="ctas">
-          <a class="btn primary" href="https://github.com/afj176/db-cowboy/releases/latest" data-release-asset="DbCowboy-Setup-x64.exe" data-platform-name="Windows">Windows</a>
-          <a class="btn primary" href="https://github.com/afj176/db-cowboy/releases/latest" data-release-asset="DbCowboy-mac-arm64.dmg" data-release-fallback="DbCowboy-mac-arm64.zip" data-platform-name="macOS">macOS</a>
-          <a class="btn primary" href="https://github.com/afj176/db-cowboy/releases/latest" data-release-asset="DbCowboy-linux-amd64.deb" data-platform-name="Linux">Linux</a>
-        </div>
-        <p class="fine">Windows x64 · macOS on Apple silicon · Ubuntu 24.04 amd64</p>
-      </div>
-      <img class="hero-rowdy" src="assets/rowdy-welcome.png" width="300" height="300" alt="Rowdy, a database in a copper cowboy hat, tipping his hat">
-    </div>
-    <div class="wrap">
-      <figure class="window hero-shot">
-        <picture>
+<section class="hero" id="top" aria-labelledby="hero-title">
+  <canvas id="sun" aria-hidden="true"></canvas>
+  <div class="w">
+  <header class="top"><a class="logo" href="#top">DB Cowboy</a>
+    <nav aria-label="Sections"><a href="#databases">Databases</a><a href="#features">Features</a><a href="#download">Download</a><a class="gh" href="https://github.com/afj176/db-cowboy">GitHub</a></nav></header>
+  <div class="hg"><div class="hc">
+  <h1 id="hero-title">One workspace for <b>every database.</b></h1>
+  <p class="lede">Browse PostgreSQL, MongoDB, Redis, SQLite, MySQL, ArangoDB and Cassandra in a fast native app for Windows, macOS and Linux. Read-only until you say otherwise.</p>
+  <div class="tix">
+    <a class="tk" href="https://github.com/afj176/db-cowboy/releases/latest" data-release-asset="DbCowboy-Setup-x64.exe" data-platform-name="Windows" data-runs="x64" aria-label="Download for Windows, x64">Windows</a>
+    <a class="tk" href="https://github.com/afj176/db-cowboy/releases/latest" data-release-asset="DbCowboy-mac-arm64.dmg" data-release-fallback="DbCowboy-mac-arm64.zip" data-platform-name="macOS" data-runs="Apple silicon" aria-label="Download for macOS, Apple silicon">macOS</a>
+    <a class="tk" href="https://github.com/afj176/db-cowboy/releases/latest" data-release-asset="DbCowboy-linux-amd64.deb" data-platform-name="Linux" data-runs="Ubuntu 24.04 amd64" aria-label="Download for Linux, Ubuntu 24.04 amd64">Linux</a>
+  </div>
+  </div>
+  <img class="hr" src="assets/rowdy-hero.webp" width="683" height="900" alt="Rowdy, a database in a copper cowboy hat, tipping his hat"></div>
+  </div>
+</section>
+<div class="mq" aria-hidden="true"><div><span>PostgreSQL</span><span>★</span><span>MongoDB</span><span>★</span><span>Redis</span><span>★</span><span>SQLite</span><span>★</span><span>MySQL and MariaDB</span><span>★</span><span>ArangoDB</span><span>★</span><span>Cassandra and ScyllaDB</span><span>★</span><span>PostgreSQL</span><span>★</span><span>MongoDB</span><span>★</span><span>Redis</span><span>★</span><span>SQLite</span><span>★</span><span>MySQL and MariaDB</span><span>★</span><span>ArangoDB</span><span>★</span><span>Cassandra and ScyllaDB</span><span>★</span><span>PostgreSQL</span><span>★</span><span>MongoDB</span><span>★</span><span>Redis</span><span>★</span><span>SQLite</span><span>★</span><span>MySQL and MariaDB</span><span>★</span><span>ArangoDB</span><span>★</span><span>Cassandra and ScyllaDB</span><span>★</span><span>PostgreSQL</span><span>★</span><span>MongoDB</span><span>★</span><span>Redis</span><span>★</span><span>SQLite</span><span>★</span><span>MySQL and MariaDB</span><span>★</span><span>ArangoDB</span><span>★</span><span>Cassandra and ScyllaDB</span><span>★</span></div></div>
+<div class="w shot"><figure class="sh" style="margin:0"><picture>
           <source media="(prefers-color-scheme: dark)" srcset="assets/shot-table-dark.png">
           <img src="assets/shot-table.png" width="1600" height="955" alt="DB Cowboy with the shipments table of a PostgreSQL database open: saved connections on the left, the table list, a rows grid and the selected row in the inspector">
-        </picture>
-      </figure>
-    </div>
-  </section>
-
-  <section id="databases" class="section" aria-labelledby="databases-title">
-    <div class="wrap">
-      <h2 id="databases-title">Seven databases, one way of working</h2>
-      <p class="lede small">Every connection gets the same layout: the database's objects on the left, each table, collection, key or query in its own tab, and an inspector for whatever you pick.</p>
-      <ul class="engines">
-        <li><span class="glyph" style="--c:#3B5B7A">PG</span><div><h3>PostgreSQL</h3><p>Rows, structure, relationships, SQL with charts and plans, reviewed edits, extensions and pgvector.</p></div></li>
-        <li><span class="glyph" style="--c:#3E7B4F">MG</span><div><h3>MongoDB</h3><p>Collections and views, Extended JSON filters, aggregation previews, typed BSON, indexes, validation and a schema map of every field and its types.</p></div></li>
-        <li><span class="glyph" style="--c:#B23A2E">RD</span><div><h3>Redis</h3><p>Keys grouped by prefix; hashes, lists, sets, sorted sets, streams and strings with TTL, and a memory treemap of where the space goes.</p></div></li>
-        <li><span class="glyph" style="--c:#2D6E8E">SQ</span><div><h3>SQLite</h3><p>Local files, tables and views, read-only SQL, query plans, integrity checks and a map of the space each table and index takes.</p></div></li>
-        <li><span class="glyph" style="--c:#A06A1F">MY</span><div><h3>MySQL and MariaDB</h3><p>Read-only SQL, JSON plans, indexes and foreign keys, statement digests, row history, and health: slow statements, unused and redundant indexes, lock waits.</p></div></li>
-        <li><span class="glyph" style="--c:#5E7D1F">AR</span><div><h3>ArangoDB</h3><p>Document and edge collections, named graphs drawn and explored from any document, shortest paths, and read-only AQL with bind parameters and readable plans.</p></div></li>
-        <li><span class="glyph" style="--c:#5A4E8C">CQ</span><div><h3>Cassandra and ScyllaDB</h3><p>Keyspaces and tables with partition and clustering keys, TTL, indexes and paged CQL, a data model card, query tracing on a timeline, and a WHERE check before a query runs.</p></div></li>
-      </ul>
-    </div>
-  </section>
-
-  <section id="features" class="section alt" aria-labelledby="features-title">
-    <div class="wrap">
-      <h2 id="features-title" class="visually-hidden">Features</h2>
-
-      <div class="feature">
-        <div class="feature-copy">
-          <p class="eyebrow">SQL</p>
-          <h3>Write a query, chart the answer</h3>
-          <p>Tabs that remember their drafts, completion from your schema, formatting, history and saved queries. Turn any result into a bar, line, area, scatter or donut chart, and export it.</p>
-        </div>
-        <figure class="window"><img src="assets/shot-query.png" width="1600" height="955" loading="lazy" decoding="async" alt="A SQL tab with a grouped query and a stacked bar chart of packages per week"></figure>
-      </div>
-
-      <div class="feature flip">
-        <div class="feature-copy">
-          <p class="eyebrow">Documents and keys</p>
-          <h3>Not just SQL</h3>
-          <p>MongoDB documents open as a typed field tree. Redis keys group by prefix with their type and expiry. ArangoDB edges link straight to their documents.</p>
-        </div>
-        <figure class="window"><img src="assets/shot-mongo.png" width="1600" height="955" loading="lazy" decoding="async" alt="A MongoDB collection: a list of shipment documents and the selected document's fields with their BSON types"></figure>
-      </div>
-
-      <div class="feature">
-        <div class="feature-copy">
-          <p class="eyebrow">Connections</p>
-          <h3>Paste a connection string, you're in</h3>
-          <p>One dialog for every engine. DB Cowboy checks each step (host, TLS, sign-in, database) and tells you which one failed. Passwords go to your system's credential store, never into a settings file.</p>
-        </div>
-        <figure class="window"><img src="assets/shot-connect.png" width="1600" height="955" loading="lazy" decoding="async" alt="The New connection dialog with the engine list on the left and a filled-in PostgreSQL connection"></figure>
-      </div>
-
-      <div class="feature flip">
-        <div class="feature-copy">
-          <p class="eyebrow">Safe by default</p>
-          <h3>Read-only until you say so</h3>
-          <p>New connections open read-only, and production ones carry a badge you can't miss. When you turn on editing, PostgreSQL changes are staged, shown in full and applied in one transaction. SSH bastions show their fingerprint before you trust them.</p>
-        </div>
-        <figure class="window"><img src="assets/shot-redis-dark.png" width="1600" height="955" loading="lazy" decoding="async" alt="A Redis hash in the dark appearance on a connection marked Production"></figure>
-      </div>
-    </div>
-  </section>
-
-  <section id="download" class="section" aria-labelledby="download-title">
-    <div class="wrap download">
-      <img src="assets/rowdy-ready.png" width="220" height="220" loading="lazy" alt="Rowdy waving a flag">
-      <div>
-        <h2 id="download-title">Download DB Cowboy</h2>
-        <p class="lede small">Free and open source under the MIT license.</p>
-        <div class="ctas">
-          <a class="btn primary" href="https://github.com/afj176/db-cowboy/releases/latest" data-release-asset="DbCowboy-Setup-x64.exe" data-platform-name="Windows">Windows</a>
-          <a class="btn primary" href="https://github.com/afj176/db-cowboy/releases/latest" data-release-asset="DbCowboy-mac-arm64.dmg" data-release-fallback="DbCowboy-mac-arm64.zip" data-platform-name="macOS">macOS</a>
-          <a class="btn primary" href="https://github.com/afj176/db-cowboy/releases/latest" data-release-asset="DbCowboy-linux-amd64.deb" data-platform-name="Linux">Linux</a>
-        </div>
-        <p class="fine" id="download-release" hidden></p>
-        <dl class="facts">
+        </picture></figure></div>
+<section class="sec" id="databases" aria-labelledby="databases-title"><div class="w">
+  <h2 id="databases-title">Seven databases, one way of working</h2>
+  <div class="posters">
+    <article class="p" style="--c:#3B5B7A"><i aria-hidden="true">PG</i><h3>PostgreSQL</h3><p>Rows, structure, relationships, SQL with charts and plans, reviewed edits, extensions and pgvector.</p></article>
+    <article class="p" style="--c:#3E7B4F"><i aria-hidden="true">MG</i><h3>MongoDB</h3><p>Collections and views, Extended JSON filters, aggregation previews, typed BSON, indexes, validation and a schema map of every field and its types.</p></article>
+    <article class="p" style="--c:#B23A2E"><i aria-hidden="true">RD</i><h3>Redis</h3><p>Keys grouped by prefix; hashes, lists, sets, sorted sets, streams and strings with TTL, and a memory treemap of where the space goes.</p></article>
+    <article class="p" style="--c:#2D6E8E"><i aria-hidden="true">SQ</i><h3>SQLite</h3><p>Local files, tables and views, read-only SQL, query plans, integrity checks and a map of the space each table and index takes.</p></article>
+    <article class="p" style="--c:#A06A1F"><i aria-hidden="true">MY</i><h3>MySQL and MariaDB</h3><p>Read-only SQL, JSON plans, indexes and foreign keys, statement digests, row history, and health: slow statements, unused and redundant indexes, lock waits.</p></article>
+    <article class="p" style="--c:#5E7D1F"><i aria-hidden="true">AR</i><h3>ArangoDB</h3><p>Document and edge collections, named graphs drawn and explored from any document, shortest paths, and read-only AQL with bind parameters and readable plans.</p></article>
+    <article class="p" style="--c:#5A4E8C"><i aria-hidden="true">CQ</i><h3>Cassandra and ScyllaDB</h3><p>Keyspaces and tables with partition and clustering keys, TTL, indexes and paged CQL, a data model card, query tracing on a timeline, and a WHERE check before a query runs.</p></article>
+  </div>
+</div></section>
+<section id="features" aria-labelledby="features-title"><h2 id="features-title" class="hid">Features</h2>
+<div>
+  <div class="band b1"><div class="w bg"><div class="bc"><h3>Write a query, chart the answer</h3><p>Tabs that remember their drafts, completion from your schema, formatting, history and saved queries. Turn any result into a bar, line, area, scatter or donut chart, and export it.</p></div><div class="sh"><img src="assets/shot-query.png" width="1600" height="955" loading="lazy" decoding="async" alt="A SQL tab with a grouped query and a stacked bar chart of packages per week"></div></div></div>
+  <div class="band b2"><div class="w bg"><div class="bc"><h3>Not just SQL</h3><p>MongoDB documents open as a typed field tree. Redis keys group by prefix with their type and expiry. ArangoDB edges link straight to their documents.</p></div><div class="sh"><img src="assets/shot-mongo.png" width="1600" height="955" loading="lazy" decoding="async" alt="A MongoDB collection: a list of shipment documents and the selected document's fields with their BSON types"></div></div></div>
+  <div class="band b3"><div class="w bg"><div class="bc"><h3>Paste a connection string, you're in</h3><p>One dialog for every engine. DB Cowboy checks each step (host, TLS, sign-in, database) and tells you which one failed. Passwords go to your system's credential store, never into a settings file.</p></div><div class="sh"><img src="assets/shot-connect.png" width="1600" height="955" loading="lazy" decoding="async" alt="The New connection dialog with the engine list on the left and a filled-in PostgreSQL connection"></div></div></div>
+  <div class="band b4"><div class="w bg"><div class="bc"><h3>Read-only until you say so</h3><p>New connections open read-only, and production ones carry a badge you can't miss. When you turn on editing, PostgreSQL changes are staged, shown in full and applied in one transaction. SSH bastions show their fingerprint before you trust them.</p></div><div class="sh"><img src="assets/shot-redis-dark.png" width="1600" height="955" loading="lazy" decoding="async" alt="A Redis hash in the dark appearance on a connection marked Production"></div></div></div>
+</div></section>
+<section class="end sec" id="download" aria-labelledby="download-title"><div class="w eg">
+  <img src="assets/rowdy-ready.png" width="440" height="440" loading="lazy" alt="Rowdy waving a flag">
+  <div><h2 id="download-title">Saddle up.</h2>
+  <p>Free and open source under the MIT license. No account, no telemetry.</p>
+  <div class="tix">
+    <a class="tk" href="https://github.com/afj176/db-cowboy/releases/latest" data-release-asset="DbCowboy-Setup-x64.exe" data-platform-name="Windows" data-runs="x64" aria-label="Download for Windows, x64">Windows</a>
+    <a class="tk" href="https://github.com/afj176/db-cowboy/releases/latest" data-release-asset="DbCowboy-mac-arm64.dmg" data-release-fallback="DbCowboy-mac-arm64.zip" data-platform-name="macOS" data-runs="Apple silicon" aria-label="Download for macOS, Apple silicon">macOS</a>
+    <a class="tk" href="https://github.com/afj176/db-cowboy/releases/latest" data-release-asset="DbCowboy-linux-amd64.deb" data-platform-name="Linux" data-runs="Ubuntu 24.04 amd64" aria-label="Download for Linux, Ubuntu 24.04 amd64">Linux</a>
+  </div>
+  <p id="download-release" hidden></p>
+  <dl class="facts">
           <div><dt>Windows</dt><dd>Installer for Windows 11 x64, or the <a href="https://github.com/afj176/db-cowboy/releases/latest" data-release-asset="DbCowboy-win-x64.zip">portable ZIP</a> for Windows 10 version 2004 and later.</dd></div>
           <div><dt>macOS</dt><dd>Apple silicon. Drag DB Cowboy to Applications. If macOS says it can't check the app, Control-click it and choose Open the first time.</dd></div>
           <div><dt>Linux</dt><dd>Debian package for Ubuntu 24.04 amd64.</dd></div>
           <div><dt>Checksums</dt><dd><a href="https://github.com/afj176/db-cowboy/releases/latest" data-release-asset="SHA256SUMS.txt">SHA-256 for every file</a> · <a href="https://github.com/afj176/db-cowboy/releases">all releases</a></dd></div>
         </dl>
-      </div>
-    </div>
-  </section>
-</main>
-
-<footer class="foot">
-  <div class="wrap foot-inner">
-    <p>DB Cowboy runs on your computer and talks only to the databases you connect to. No account, no telemetry.</p>
-    <p><a href="https://github.com/afj176/db-cowboy">github.com/afj176/db-cowboy</a> · <a href="https://github.com/afj176/db-cowboy/blob/main/LICENSE">MIT License</a></p>
   </div>
-</footer>
+</div></section>
+</main>
+<footer><div class="w"><p>DB Cowboy runs on your computer and talks only to the databases you connect to. No account, no telemetry.</p><p><a href="https://github.com/afj176/db-cowboy">github.com/afj176/db-cowboy</a> · <a href="https://github.com/afj176/db-cowboy/blob/main/LICENSE">MIT License</a></p></div></footer>
 <script src="app.js" defer></script>
+<script src="sun.js" defer></script>
 </body>
 </html>
