@@ -326,7 +326,7 @@ jobs:
           tags: dbcowboy-checks-linux
           load: true
           cache-from: type=gha,scope=checks-linux
-          cache-to: type=gha,scope=checks-linux,mode=max
+          cache-to: type=gha,scope=checks-linux,mode=max,ignore-error=true
       - uses: docker/build-push-action@v6
         with:
           context: dev/checks
@@ -334,7 +334,7 @@ jobs:
           tags: dbcowboy-checks-swift
           load: true
           cache-from: type=gha,scope=checks-swift
-          cache-to: type=gha,scope=checks-swift,mode=max
+          cache-to: type=gha,scope=checks-swift,mode=max,ignore-error=true
       # Every engine's run builds the Linux edition (the macOS CQL harness links its Cassandra driver).
       - uses: actions/cache@v4
         with:

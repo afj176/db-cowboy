@@ -291,6 +291,8 @@ public sealed partial class MainWindow
             grids[1].Table is not { Rows.Count: 1 } flag || !flag.Columns.Contains("read_only") || !Equals(flag.Rows[0][0], "on"))
             throw new InvalidOperationException("Run all did not retain both fixture result sets from a read-only transaction.");
         tab.Outputs.SelectedIndex = 1;
+        // The result tab switches through the selection-changed handler, which a busy machine can run a moment later.
+        for (int attempt = 0; attempt < 100 && !ReferenceEquals(tab.Results, grids[1]); attempt++) await Task.Delay(20);
         if (!ReferenceEquals(tab.Results, grids[1]))
             throw new InvalidOperationException("Selecting the second result did not display that grid.");
 
