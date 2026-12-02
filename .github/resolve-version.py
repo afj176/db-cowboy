@@ -8,7 +8,7 @@ import subprocess
 
 
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
-BUMP_LABELS = {"version:major", "version:minor", "version:patch"}
+BUMP_LABELS = {"release: major", "release: minor", "release: patch"}
 
 
 def merged_pull(repository, sha, branch):
@@ -35,8 +35,8 @@ def resolve(override, event, merged=None):
     pull = event.get("pull_request") or merged or {}
     selected = BUMP_LABELS.intersection(label["name"] for label in pull.get("labels", []))
     if len(selected) > 1:
-        raise ValueError("Use one version label per pull request.")
-    bump = next(iter(selected), "version:patch")
+        raise ValueError("Use one release label per pull request.")
+    bump = next(iter(selected), "release: patch")
     base = "HEAD" if merged is not None else pull.get("base", {}).get("sha", "HEAD")
     if base != "HEAD" and not re.fullmatch(r"[0-9a-f]{40}", base):
         raise ValueError("Invalid pull request base commit.")
@@ -44,9 +44,9 @@ def resolve(override, event, merged=None):
     versions = [tuple(map(int, match.groups())) for tag in tags.splitlines()
                 if (match := VERSION.fullmatch(tag[1:]))]
     major, minor, patch = max(versions, default=(0, 0, 0))
-    if bump == "version:major":
+    if bump == "release: major":
         return f"{major + 1}.0.0"
-    if bump == "version:minor":
+    if bump == "release: minor":
         return f"{major}.{minor + 1}.0"
     return f"{major}.{minor}.{patch + 1}"
 

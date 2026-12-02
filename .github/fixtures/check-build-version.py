@@ -59,17 +59,17 @@ class BuildVersionChecks(unittest.TestCase):
         return {"pull_request": {"base": {"sha": self.base}, "labels": [{"name": label} for label in labels]}}
 
     def test_pull_request_uses_reachable_base_tags_and_pins_checkout(self):
-        for label, expected in (("version:major", "2.0.0"), ("version:minor", "1.11.0"),
-                                ("version:patch", "1.10.5"), ("unrelated", "1.10.5")):
+        for label, expected in (("release: major", "2.0.0"), ("release: minor", "1.11.0"),
+                                ("release: patch", "1.10.5"), ("unrelated", "1.10.5")):
             with self.subTest(label=label):
                 process, outputs = self.run_resolver(event=self.pull_event(label))
                 self.assertEqual(process.returncode, 0, process.stderr)
                 self.assertEqual(outputs, [f"value={expected}", f"source={self.source}"])
 
     def test_ambiguous_request_does_not_emit_build_outputs(self):
-        process, outputs = self.run_resolver(event=self.pull_event("version:minor", "version:major"))
+        process, outputs = self.run_resolver(event=self.pull_event("release: minor", "release: major"))
         self.assertNotEqual(process.returncode, 0)
-        self.assertIn("Use one version label", process.stderr)
+        self.assertIn("Use one release label", process.stderr)
         self.assertEqual(outputs, [])
 
     def test_explicit_version_and_non_pr_tag_lookup(self):
@@ -84,7 +84,7 @@ class BuildVersionChecks(unittest.TestCase):
         merged_pull = runpy.run_path(str(RESOLVER))["merged_pull"]
         pull = {"merged_at": "fixture", "merge_commit_sha": self.source,
                 "base": {"ref": "main", "repo": {"full_name": "Owner/Repo"}},
-                "labels": [{"name": "version:minor"}]}
+                "labels": [{"name": "release: minor"}]}
         wrong_branch = dict(pull, base=dict(pull["base"], ref="release"))
         wrong_commit = dict(pull, merge_commit_sha=self.base)
         open_request = dict(pull, merged_at=None)
@@ -98,7 +98,7 @@ class BuildVersionChecks(unittest.TestCase):
         output = self.directory / "dispatch-output"
         pull = {"merged_at": "fixture", "merge_commit_sha": self.source,
                 "base": {"ref": "main", "repo": {"full_name": "owner/repo"}},
-                "labels": [{"name": "version:minor"}]}
+                "labels": [{"name": "release: minor"}]}
         check_output = subprocess.check_output
         requests = []
 
