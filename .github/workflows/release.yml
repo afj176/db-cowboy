@@ -7,6 +7,17 @@ on:
       version:
         description: Override the version (for example 1.2.3). Leave blank to use the PR label or selected tag.
         type: string
+  # release-on-merge.yml, after it tags the merged pull request's commit.
+  workflow_call:
+    inputs:
+      version:
+        description: The version to release, such as 1.2.3
+        required: true
+        type: string
+      ref:
+        description: Its tag, such as v1.2.3
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -24,6 +35,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.ref || '' }}
           fetch-depth: 0
           persist-credentials: false
       - id: labels
@@ -87,7 +99,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.workflow_sha }}
+          ref: ${{ inputs.ref || github.workflow_sha }}
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
@@ -162,7 +174,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.workflow_sha }}
+          ref: ${{ inputs.ref || github.workflow_sha }}
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:

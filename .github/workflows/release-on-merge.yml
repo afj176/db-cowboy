@@ -1,0 +1,76 @@
+# Every pull request merged into main becomes a release. Its label says how the version moves:
+#   release: patch   1.0.0 → 1.0.1 (the default when a pull request has no release label)
+#   release: minor   1.0.0 → 1.1.0
+#   release: major   1.0.0 → 2.0.0
+#   release: skip    no new version and no release (documentation, CI and similar changes)
+# DB Cowboy's version lives only in its tags, so the merge commit is tagged vX.Y.Z and release.yml builds Windows,
+# macOS and Linux from that tag, checks them and publishes them. The website reads the latest release.
+name: Release on merge
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+# One release at a time, in merge order, so two merges never take the same version number.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    if: "github.event.pull_request.merged == true && !contains(github.event.pull_request.labels.*.name, 'release: skip')"
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.bump.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+      - id: bump
+        env:
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          TITLE: ${{ github.event.pull_request.title }}
+          MERGE: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          set -euo pipefail
+          part=patch
+          case ",$LABELS," in
+            *",release: major,"*) part=major ;;
+            *",release: minor,"*) part=minor ;;
+          esac
+          # The highest stable vX.Y.Z tag in the repository, whichever merge it came from.
+          before=$(git tag --list 'v*' | sed -n 's/^v\(\(0\|[1-9][0-9]*\)\.\(0\|[1-9][0-9]*\)\.\(0\|[1-9][0-9]*\)\)$/\1/p' |
+            sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
+          IFS=. read -r major minor patch <<< "${before:-0.0.0}"
+          case $part in
+            major) next="$((major + 1)).0.0" ;;
+            minor) next="$major.$((minor + 1)).0" ;;
+            patch) next="$major.$minor.$((patch + 1))" ;;
+          esac
+          if git rev-parse -q --verify "refs/tags/v$next" >/dev/null; then echo "::error::Tag v$next already exists."; exit 1; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git tag -a "v$next" -m "DB Cowboy $next" -m "Released by #$NUMBER ($TITLE): $part bump from ${before:-0.0.0}." "$MERGE"
+          git push origin "v$next"
+          echo "version=$next" >> "$GITHUB_OUTPUT"
+          echo "### DB Cowboy $next" >> "$GITHUB_STEP_SUMMARY"
+          echo "#$NUMBER, $part bump from ${before:-0.0.0}. Tagged v$next; the release builds next." >> "$GITHUB_STEP_SUMMARY"
+
+  # A tag pushed with the workflow's own token does not start other workflows, so the release is called directly.
+  release:
+    needs: version
+    uses: ./.github/workflows/release.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+      ref: v${{ needs.version.outputs.version }}
+    permissions:
+      contents: write
+      pull-requests: read

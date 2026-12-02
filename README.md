@@ -190,10 +190,12 @@ The macOS app runs `--check-*` and `--startup-check` the same way, and `mac/test
 
 ### Releases
 
-Label a pull request `version:patch`, `version:minor` or `version:major` to choose the next version; unlabeled changes
-are a patch. Pushing a `v1.2.3` tag runs [Release](.github/workflows/release.yml), which builds all three editions,
-uploads them with `SHA256SUMS.txt` to a draft, checks every upload and publishes it. The
-[website](https://dbcowboy.site) links to the latest release's files.
+Every pull request merged into `main` is released by [Release on merge](.github/workflows/release-on-merge.yml). Its
+label picks the version: `release: patch` (the default with no label), `release: minor` or `release: major`, or
+`release: skip` for changes that shouldn't ship, such as documentation or CI. The merge commit is tagged `vX.Y.Z`, and
+[Release](.github/workflows/release.yml) builds all three editions from that tag with every check, uploads them with
+`SHA256SUMS.txt` to a draft, checks every upload and publishes it. The [website](https://dbcowboy.site) links to the
+latest release's files. Release also runs from a pushed `v1.2.3` tag or by hand from the Actions tab with a version.
 
 To sign and notarize the macOS app, add the repository secrets `MAC_SIGNING_CERTIFICATE` (base64 Developer ID
 Application `.p12`), `MAC_SIGNING_PASSWORD`, `MAC_NOTARY_KEY` (base64 App Store Connect API key), `MAC_NOTARY_KEY_ID`
