@@ -41,8 +41,7 @@
   for (const link of downloads) {
     const url = assetURL(release, link);
     link.href = url ?? release.releasePage;
-    if (url && link.dataset.platformName) link.textContent = `Download for ${link.dataset.platformName}`;
-    else if (url && link.dataset.releaseAsset === "SHA256SUMS.txt") link.textContent = "Download SHA-256 checksums";
+    if (url && link.dataset.releaseAsset === "SHA256SUMS.txt") link.textContent = "Download SHA-256 checksums";
   }
 
   const status = document.getElementById("download-release");
