@@ -82,4 +82,37 @@ var lightScene=ChartLayout.Build(d,ChartModel.Build(t,d),1000,500).LightSurface(
 Check(lightScene.Background=="#FFFFFF"&&lightScene.Svg().Contains("fill=\"#FFFFFF\"")&&!lightScene.Marks.Any(m=>m.Color.Equals("#DCE5EF",StringComparison.OrdinalIgnoreCase)),"light chart native/export scene retains readable ink and matching background");
 var earlier=JsonSerializer.Deserialize<List<Profile>>(JsonSerializer.Serialize(new[]{new Profile{Name="Earlier",Identity="Dot"}}).Replace("\"Identity\"","\"Portrait\""))!.Single();
 Check(earlier.Identity=="Dot"&&earlier.Leftovers==null&&JsonSerializer.Serialize(earlier).Contains("\"Identity\":\"Dot\"")&&!JsonSerializer.Serialize(earlier).Contains("Portrait")&&JsonSerializer.Deserialize<Profile>("{\"Name\":\"Plain one\",\"Later\":\"Rowdy 2\"}")!.Identity=="Plain"&&JsonSerializer.Deserialize<Profile>("{\"Identity\":\"Dash\",\"Other\":\"Dot\"}")!.Identity=="Dash","a connection identity saved under an earlier property name is adopted and saved under the current one");
+// Recoloring only what an edit changed must leave the same colors as recoloring everything.
+{
+    var random = new Random(7);
+    string[] pieces = ["SELECT ", "'text'", "'", "--", "\r", "/*", "*/", "$$", "42", " name", "\"id\"", ";", " ", "x"];
+    static void Paint(int[] colors, List<SqlToken> tokens, int first, int end, int from, int to)
+    {
+        Array.Fill(colors, -1, from, to - from);
+        for (int i = first; i < end; i++) Array.Fill(colors, (int)tokens[i].Kind, tokens[i].Start, tokens[i].Length);
+    }
+    string text = string.Concat(Enumerable.Range(0, 40).Select(i => $"SELECT {i}, 'v{i}' FROM t{i}; -- note\r"));
+    var tokens = SqlLanguage.Tokens(text);
+    var colors = new int[text.Length]; Paint(colors, tokens, 0, tokens.Count, 0, text.Length);
+    bool same = true;
+    for (int step = 0; step < 4000 && same; step++)
+    {
+        bool deleting = text.Length > 600 && random.Next(2) == 0;
+        int at = random.Next(text.Length + 1), cut = deleting ? Math.Min(random.Next(1, 12), text.Length - at) : 0;
+        string insert = deleting ? "" : pieces[random.Next(pieces.Length)];
+        string next = text[..at] + insert + text[(at + cut)..];
+        // New characters arrive in no known color.
+        int[] edited = [.. colors[..at], .. Enumerable.Repeat(99, insert.Length), .. colors[(at + cut)..]], expected = new int[next.Length];
+        var after = SqlLanguage.Tokens(next);
+        var (first, end, from, to) = SqlTokenChanges.Between(text, tokens, next, after);
+        // An edit that leaves the same text is skipped by the editor.
+        if (next != text) { Paint(edited, after, first, end, from, to); Paint(expected, after, 0, after.Count, 0, next.Length); same = edited.SequenceEqual(expected); }
+        else edited = colors;
+        (text, tokens, colors) = (next, after, edited);
+    }
+    Check(same, "recoloring an edit matches recoloring the whole script");
+    var big = string.Concat(Enumerable.Range(0, 1000).Select(i => $"SELECT {i} FROM t;\r"));
+    var typed = big.Insert(9000, "x"); var small = SqlTokenChanges.Between(big, SqlLanguage.Tokens(big), typed, SqlLanguage.Tokens(typed));
+    Check(small.End - small.First <= 3 && small.To - small.From < 40, "one typed character recolors only the tokens beside it");
+}
 Console.WriteLine($"{checks} chart checks passed.");

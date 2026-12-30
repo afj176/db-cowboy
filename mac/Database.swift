@@ -3013,8 +3013,9 @@ enum Database {
             let columns = draftCatalogue.filter { $0.table == "dbcowboy_vector_lab" }
             let footprint = try extensionFootprint("vector", uri: uri, password: "")
             let settings = try extensionSettings("vector", uri: uri, password: "")
+            // pgvector 1.0 reports -1 for ivfflat.probes: it picks the number from the index.
             guard ["hnsw.ef_search", "ivfflat.probes"].allSatisfy({ name in
-                settings.rows.contains(where: { $0[0] == name && (Int($0[1]) ?? 0) > 0 })
+                settings.rows.contains(where: { $0[0] == name && (Int($0[1]) ?? 0) != 0 })
             }) else {
                 throw DatabaseError(message: "The vector tuning defaults were absent from the diagnostic session.")
             }
