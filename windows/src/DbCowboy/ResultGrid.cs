@@ -275,7 +275,7 @@ public sealed class ResultGrid : Grid
         emptyTitle.Text = initialTitle; emptyTitle.Visibility = initial && initialTitle.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         artWanted = initial && initialArt != null; FitEmptyArt();
         if (initial && initialArt != null && emptyArt.Source == null)
-            emptyArt.Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "Rowdy", initialArt + ".png")));
+            emptyArt.Source = MainWindow.Asset("Rowdy/" + initialArt + ".png", emptyArt.Width);
         // With nothing loaded there is nothing to search, copy or count, so the toolbar and footer stay out of the way.
         if (toolsRow != null && footerRow != null) toolsRow.Visibility = footerRow.Visibility = initial ? Visibility.Collapsed : Visibility.Visible;
     }

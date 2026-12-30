@@ -104,6 +104,14 @@ static class BrandUi
         return element;
     }
 
+    /// <summary>Runs a search once typing pauses, instead of on every key. Clearing the box applies at once.</summary>
+    public static void WhenTypingSettles(TextBox box, Action apply)
+    {
+        var settle = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
+        settle.Tick += (_, _) => { settle.Stop(); apply(); };
+        box.TextChanged += (_, _) => { settle.Stop(); if (box.Text.Length == 0) apply(); else settle.Start(); };
+    }
+
     public static SolidColorBrush LineBrush(bool dark) => new(Trail.Of(dark).Line);
     public static SolidColorBrush RowLineBrush(bool dark) => new(Trail.Of(dark).RowLine);
     public static SolidColorBrush StrongBrush(bool dark) => new(Trail.Of(dark).Strong);

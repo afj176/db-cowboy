@@ -11,7 +11,20 @@ public sealed partial class MainWindow
     SurveyAppearance appearance;
     static readonly string[] IdentityNames = Profile.Identities;
     static readonly string[] IdentityFiles = ["", "01-rowdy.png", "02-dash.png", "03-dot.png"];
-    static BitmapImage Asset(string name) => new(new Uri(System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", name)));
+    static readonly Dictionary<(string Name, int Pixels), BitmapImage> assets = [];
+    /// <summary>
+    /// Artwork decoded for the size it is shown at (twice over, so it stays sharp when display scaling changes) and
+    /// shared by every place that shows it. The files are up to 1254px square, about 6 MB each at full size.
+    /// </summary>
+    internal static BitmapImage Asset(string name, double size)
+    {
+        int pixels = (int)Math.Ceiling(size * 2);
+        if (assets.TryGetValue((name, pixels), out var shared)) return shared;
+        // The decode size only applies when it is set before the source.
+        var image = new BitmapImage { DecodePixelType = DecodePixelType.Logical, DecodePixelWidth = pixels };
+        image.UriSource = new Uri(System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", name));
+        return assets[(name, pixels)] = image;
+    }
 
     void ApplyAppearance(SurveyAppearance chosen)
     {

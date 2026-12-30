@@ -277,7 +277,7 @@ public sealed partial class MainWindow
     /// <summary>Rowdy's transparent poses use the same artwork in both themes.</summary>
     static Image Mascot(string name, double size = 120)
     {
-        var image = new Image { Width = size, Height = size, Stretch = Stretch.Uniform, Source = Asset("Rowdy/" + name + ".png") };
+        var image = new Image { Width = size, Height = size, Stretch = Stretch.Uniform, Source = Asset("Rowdy/" + name + ".png", size) };
         AutomationProperties.SetAccessibilityView(image, Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw);
         return image;
     }

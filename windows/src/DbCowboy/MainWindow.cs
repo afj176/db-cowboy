@@ -103,7 +103,7 @@ public sealed partial class MainWindow : Window
         Grid.SetRow(shell, 1); root.Children.Add(shell);
         ShowUnreadableFiles(unreadable);
         ShowPage("Home");
-        filter.TextChanged += (_, _) => RenderObjects();
+        BrandUi.WhenTypingSettles(filter, RenderObjects);
         tableGrid.Inspect += InspectCell;
         root.KeyboardAccelerators.Add(Shortcut(VirtualKey.Enter, VirtualKeyModifiers.Control, () =>
         {
@@ -150,6 +150,7 @@ public sealed partial class MainWindow : Window
         if (extensionModeChanged) RefreshExtensionChangeControls();
         if(name == "Extensions" && db?.SessionIdentity != extensionSession) _ = reloadExtensions?.Invoke();
         if(name == "Home") refreshHome?.Invoke();
+        if(name == "Connections") RenderConnectionLibrary();
         if(name == "Overview") refreshOverview?.Invoke();
         if(name is "Query" or "Table" or "Vector lab" or "Activity")lastWorkspacePage=name;
         // Pages other than SQL and tables become tabs of the PostgreSQL workspace while they are open.

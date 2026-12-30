@@ -16,6 +16,34 @@ public sealed record Completion(string Label, string Insert, string Kind)
     public override string ToString() => $"{Label}   ·   {Kind}";
 }
 
+/// <summary>Finds what an edit left alone, so an editor only has to recolor the rest.</summary>
+internal static class SqlTokenChanges
+{
+    /// <summary>
+    /// The new tokens [First, End) and the text range [From, To) that differ from the previous text. Tokens outside it
+    /// are the same as before, apart from moving with the edit. The range always covers every changed character.
+    /// </summary>
+    public static (int First, int End, int From, int To) Between(string before, IReadOnlyList<SqlToken> old, string after, IReadOnlyList<SqlToken> now)
+    {
+        int shared = Math.Min(before.Length, after.Length);
+        int head = before.AsSpan().CommonPrefixLength(after);
+        int matching = 0;
+        while (matching < shared && before[^(matching + 1)] == after[^(matching + 1)]) matching++;
+        int tail = Math.Min(matching, shared - head), moved = after.Length - before.Length;
+        // Text inserted beside an identical copy could be either one, so start from the earliest place it can be.
+        head = Math.Min(head, Math.Max(0, after.Length - matching - Math.Max(0, moved)));
+
+        int first = 0, most = Math.Min(old.Count, now.Count);
+        while (first < most && now[first].Start + now[first].Length <= head && now[first] == old[first]) first++;
+        int kept = 0;
+        while (kept < most - first && now[^(kept + 1)] is var token && token.Start >= after.Length - tail &&
+               old[^(kept + 1)] is var prior && token.Kind == prior.Kind && token.Length == prior.Length && token.Start == prior.Start + moved) kept++;
+
+        int end = now.Count - kept;
+        return (first, end, first == 0 ? 0 : now[first - 1].Start + now[first - 1].Length, kept == 0 ? after.Length : now[end].Start);
+    }
+}
+
 /// <summary>PostgreSQL-aware lexical services. Strings, nested comments and dollar bodies remain opaque.</summary>
 public static class SqlLanguage
 {

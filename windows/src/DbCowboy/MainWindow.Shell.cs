@@ -149,7 +149,7 @@ public sealed partial class MainWindow
 
     FrameworkElement BuildRail()
     {
-        var logoArt = new Border { Width = 38, Height = 38, CornerRadius = new CornerRadius(10), Background = new ImageBrush { ImageSource = Asset("Rowdy/rowdy-review.png"), Stretch = Stretch.UniformToFill } };
+        var logoArt = new Border { Width = 38, Height = 38, CornerRadius = new CornerRadius(10), Background = new ImageBrush { ImageSource = Asset("Rowdy/rowdy-review.png", 38), Stretch = Stretch.UniformToFill } };
         var logo = RailButton(logoArt, "Home");
         logo.Click += (_, _) => Navigate("Home");
         logo.Margin = new Thickness(0, 0, 0, 10);

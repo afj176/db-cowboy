@@ -68,7 +68,8 @@ public sealed partial class MainWindow
         AutomationProperties.SetName(connect, selected == null ? "Create PostgreSQL connection" : (SavedSettingsAreActive(selected) ? "Open active workspace " : "Connect to ") + selected.Name);
         ToolTipService.SetToolTip(connect, selected == null ? "Save the details of a PostgreSQL database" : action + " · " + selected.Name);
         connect.IsEnabled = connections.IsEnabled = !busy;
-        RenderConnectionLibrary();
+        // Opening the page renders it, so its cards are only rebuilt here while it is showing.
+        if (currentRoute == "Connections") RenderConnectionLibrary();
     }
 
     void RenderConnectionLibrary()
@@ -96,7 +97,7 @@ public sealed partial class MainWindow
         int identity = Array.IndexOf(IdentityNames, profile.Identity);
         if (identity > 0)
         {
-            var art = new Image { Width = size, Height = size, Stretch = Stretch.Uniform, Source = Asset(IdentityFiles[identity]), VerticalAlignment = VerticalAlignment.Top };
+            var art = new Image { Width = size, Height = size, Stretch = Stretch.Uniform, Source = Asset(IdentityFiles[identity], size), VerticalAlignment = VerticalAlignment.Top };
             AutomationProperties.SetName(art, profile.Identity);
             return art;
         }

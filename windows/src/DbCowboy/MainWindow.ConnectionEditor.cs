@@ -163,7 +163,7 @@ public sealed partial class MainWindow
         var artInitial = new TextBlock { FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, FontSize = 14 };
         var artTiles = IdentityNames.Select((identity, i) =>
         {
-            var tile = new ToggleButton { Width = 36, Height = 36, Padding = new Thickness(0), Content = i == 0 ? artInitial : new Image { Width = 26, Height = 26, Source = Asset(IdentityFiles[i]) } };
+            var tile = new ToggleButton { Width = 36, Height = 36, Padding = new Thickness(0), Content = i == 0 ? artInitial : new Image { Width = 26, Height = 26, Source = Asset(IdentityFiles[i], 26) } };
             AutomationProperties.SetName(tile, i == 0 ? "No art, show the initial" : identity + " art"); ToolTipService.SetToolTip(tile, i == 0 ? "Initial" : identity);
             return BrandControl(tile);
         }).ToArray();
