@@ -17,8 +17,9 @@ if (args.Contains("--restricted-fixture"))
     await using var reader = new Db(profile with { Username = "dbcowboy_restricted" }, credential);
     await using var noSchema = new Db(profile with { Username = "dbcowboy_empty" }, credential);
     var tuning = await reader.ExtensionSettings("vector", ct);
+    // pgvector 1.0 reports -1 for ivfflat.probes: it picks the number from the index.
     Check(new[] { "hnsw.ef_search", "ivfflat.probes" }.All(name =>
-        tuning.Any(setting => setting.Name == name && int.TryParse(setting.Value, out var value) && value > 0)),
+        tuning.Any(setting => setting.Name == name && int.TryParse(setting.Value, out var value) && value != 0)),
         "the first settings read loads pgvector from its permitted non-default schema");
     Check((await noSchema.ExtensionSettings("vector", ct)).Count == 0,
         "the tuning read handles a role without permission to use the vector schema");

@@ -448,9 +448,10 @@ int runPostgresCheck() {
                 const auto columns = Database(uri).vectorInventory();
                 const auto footprint = Database(uri).extensionFootprint("vector");
                 const auto settings = Database(uri).extensionSettings("vector");
+                // pgvector 1.0 reports -1 for ivfflat.probes: it picks the number from the index.
                 for (const std::string_view name : {"hnsw.ef_search", "ivfflat.probes"})
                     if (!std::ranges::any_of(settings.rows, [name](const auto& row) {
-                        return row[0] == name && std::stoi(row[1]) > 0;
+                        return row[0] == name && std::stoi(row[1]) != 0;
                     }))
                         throw std::runtime_error("The vector tuning defaults were absent from the diagnostic session.");
                 if (!std::ranges::any_of(footprint.counts.rows, [](const auto& row) {
